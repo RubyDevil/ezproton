@@ -252,8 +252,11 @@ def ask(prompt, choices):
 class Phase:
     """One step of a run, such as "Listing Drive", with a count and optionally bytes."""
 
-    def __init__(self, progress, label, total=None, total_bytes=None, unit="files"):
+    def __init__(self, progress, label, total=None, total_bytes=None, unit="files", open_ended=False):
         self.progress, self.label, self.unit = progress, label, unit
+        # open_ended: the total keeps growing as work is discovered (listing Drive), so there's no
+        # honest bar or time-left estimate until the end.
+        self.open_ended = open_ended
         self.total, self.total_bytes = total, total_bytes
         self.done = self.done_bytes = 0
         self.started = time.time()
@@ -287,6 +290,17 @@ class Phase:
             done, total, done_bytes, total_bytes = self.done, self.total, self.done_bytes, self.total_bytes
         elapsed = time.time() - self.started
         parts = []
+        if self.open_ended:
+            if final:
+                unit = self.unit[:-1] if done == 1 and self.unit.endswith("s") else self.unit
+                parts.append(f"{done} {unit}")
+            else:
+                parts.append(f"{done} listed")
+                parts.append(f"{total or 0} found so far")
+                parts.append(duration(elapsed))
+            if final and elapsed >= 1:
+                parts.append(f"took {duration(elapsed)}")
+            return "  ·  ".join(parts)
         if total_bytes:
             parts.append(f"{human(done_bytes)} / {human(total_bytes)}")
         if total:
@@ -307,6 +321,8 @@ class Phase:
         return "  ·  ".join(parts)
 
     def fraction(self):
+        if self.open_ended:
+            return None
         with self.lock:
             if self.total_bytes:
                 return min(1.0, self.done_bytes / self.total_bytes)
@@ -336,8 +352,8 @@ class Progress:
             self.clear()
             print(f"{BOLD}{text}{RESET}" if self.mode == "tty" else text, file=sys.stderr, flush=True)
 
-    def phase(self, label, total=None, total_bytes=None, unit="files"):
-        phase = Phase(self, label, total, total_bytes, unit)
+    def phase(self, label, total=None, total_bytes=None, unit="files", open_ended=False):
+        phase = Phase(self, label, total, total_bytes, unit, open_ended)
         with self.lock:
             self.current = phase
         if self.mode == "tty" and self.ticker is None:
@@ -370,9 +386,9 @@ class Progress:
     def draw(self, phase, final=False):
         columns = self.width()
         label = f"  {phase.label:<17} "
-        fraction = 1.0 if final else phase.fraction()
+        fraction = phase.fraction() if not final else (None if phase.open_ended else 1.0)
         if fraction is None:
-            bar = self.SPINNER[self.spin % len(self.SPINNER)] + " "
+            bar = ("✓ " if final else self.SPINNER[self.spin % len(self.SPINNER)] + " ")
         else:
             size = max(4, min(20, columns - len(label) - 30))
             filled = int(round(fraction * size))
@@ -851,7 +867,7 @@ class Drive:
         """Everything below a Drive folder as {rel: Remote}, listing folders in parallel.
         Folders whose name `prune(name)` accepts are recorded but not opened."""
         found = {}
-        with PROGRESS.phase("Listing Drive", total=1, unit="folders") as phase, \
+        with PROGRESS.phase("Listing Drive", total=1, unit="folders", open_ended=True) as phase, \
                 concurrent.futures.ThreadPoolExecutor(LIST_WORKERS) as pool:
             pending = {pool.submit(self.list, base): ""}
             while pending:
