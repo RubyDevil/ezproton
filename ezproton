@@ -107,6 +107,9 @@ LIST_WORKERS = list_workers()
 # Temporary errors (throttling, network blips) are retried with growing pauses.
 RETRY_DELAY = float(os.environ.get("EZPROTON_RETRY_DELAY") or 2)
 RETRIES = 5
+# A pair's first sync is announced when it's at least this big.
+WARN_FILES = int(os.environ.get("EZPROTON_WARN_FILES") or 20000)
+WARN_BYTES = int(float(os.environ.get("EZPROTON_WARN_GB") or 20) * 1024 ** 3)
 TRANSIENT = ("too many requests", "429", "rate limit", "try again", "fetch failed", "econnreset",
              "etimedout", "network", "502", "503", "504", "timed out")
 # Quick proton-drive calls (info, list, trash...) that take longer than this count as hung.
@@ -1280,6 +1283,8 @@ def plan_sync(entry, config, drive):
     scan = scan_local(entry.local, config)
     plan.scan = scan
     state = load_state(entry)
+    if state is None:
+        warn_big_first_sync(entry, scan)
     if drive.info(entry.remote) is None:
         if state:
             raise EzError(
@@ -1422,6 +1427,22 @@ def plan_sync(entry, config, drive):
     actions = compact("mkdir_local", "download_dir", "download", remote_dirty, remote)
     plan.actions.extend(actions)
     return plan
+
+
+def warn_big_first_sync(entry, scan):
+    files = [e for e in scan.entries.values() if e.type == "file"]
+    folders = sum(1 for e in scan.entries.values() if e.type == "dir")
+    size = sum(e.size for e in files)
+    if len(files) < WARN_FILES and size < WARN_BYTES:
+        return
+    per_second = max(1.0, LIST_WORKERS * 0.39)   # measured: 32 at once lists about 12.5 folders/s
+    PROGRESS.pause()
+    warn(f"This is the first sync of {show(entry.local)}: {plural(len(files), 'file')} in "
+         f"{plural(folders, 'folder')}, {human(size)}.\n"
+         f"  Listing a Drive copy of that size can take about {duration(folders / per_second)}, and files that "
+         f"exist on both sides\n  are read to compare them (up to {human(size)}). Later syncs are much faster.\n"
+         f"  To make it lighter, exclude tool folders (\"ezproton edit exclude\": node_modules, .venv…), "
+         f"and run \"ezproton preview\" first.")
 
 
 def excluded_path(rel, config):
