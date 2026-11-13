@@ -1572,6 +1572,60 @@ class PlanningFailureTests(EzTestCase):
 
 
 # --------------------------------------------------------------------------------------------
+# Read-only folders and unexpected errors (issue #14)
+# --------------------------------------------------------------------------------------------
+
+
+class ReadOnlyTests(EzTestCase):
+    def setUp(self):
+        super().setUp()
+        self.sync("~/Music : /my-files/Music")
+        self.mkfile("Music/locked/song.mp3", "laptop")
+        self.mkfile("Music/open/other.mp3", "O")
+        self.drive_put("/my-files/Music/locked/song.mp3", "drive")       # a conflict...
+        self.drive_put("/my-files/Music/locked/new.mp3", "N")            # ...and a download
+        (self.home / "Music/locked").chmod(0o555)                         # ...in a read-only folder
+
+    def test_a_read_only_folder_is_reported_not_a_crash(self):
+        result = self.run_ez("sync")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertNotIn("Traceback", result.stdout + result.stderr)
+        self.assertIn("read-only", (result.stdout + result.stderr).lower())
+        # The rest went through.
+        self.assertEqual(self.drive_read("/my-files/Music/open/other.mp3"), "O")
+
+    def test_a_conflict_that_cant_be_renamed_is_left_alone(self):
+        self.run_ez("sync")
+        names = sorted(p.name for p in (self.home / "Music/locked").iterdir())
+        self.assertEqual(names, ["song.mp3"])
+        self.assertEqual(self.read("Music/locked/song.mp3"), "laptop")
+        with self.drive() as d:
+            remote = sorted(n["name"] for n in d.children(d.resolve_live("/my-files/Music/locked")))
+        self.assertEqual(remote, ["new.mp3", "song.mp3"])
+
+    def test_the_run_is_recorded(self):
+        self.run_ez("sync")
+        out = self.ok("last", "sync").stdout.lower()
+        self.assertIn("partial", out)
+        self.assertNotIn("running", out)
+
+    def test_an_unexpected_error_is_a_short_message_and_a_recorded_failure(self):
+        # After the 3 listings of planning, Drive listings come back malformed, so the run fails
+        # in a way ezproton can't plan for, partway through.
+        (self.home / "Music/locked").chmod(0o755)
+        bad = self.tmp / "bin" / "proton-drive"
+        counter = self.tmp / "lists"
+        trap = (f'case "$*" in *" list "*) n=$(cat {counter} 2>/dev/null || echo 0); n=$((n+1)); '
+                f'echo $n > {counter}; if [ $n -gt 3 ]; then echo \'[{{"name": 5}}]\'; exit 0; fi;; esac\n')
+        bad.write_text(bad.read_text().replace('exec "', trap + 'exec "', 1))
+        result = self.run_ez("sync")
+        self.assertEqual(result.returncode, 1)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertIn("sync.log", result.stderr)
+        self.assertNotIn("running", self.ok("last", "sync").stdout.lower())
+
+
+# --------------------------------------------------------------------------------------------
 # README (issue #2)
 # --------------------------------------------------------------------------------------------
 

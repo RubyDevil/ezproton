@@ -357,6 +357,10 @@ and checks it before restoring:
 - **Temporary files:** sync downloads into a hidden `.ezproton-tmp` folder inside the pair, then
   moves each file into place. If a sync is killed before it can clean up, the next sync removes
   the leftover folder, and `check` points it out in the meantime.
+- **Read-only folders:** if ezproton can't change something on the laptop (a read-only folder, for
+  example), it skips that item, says why, and carries on; the run ends as partial. A conflict it
+  can't rename is left exactly as it is. An unexpected error ends the run with a short message,
+  records it as failed (so `undo last` still works) and keeps the details in the log.
 - **Files changed during a run** (between scanning and transferring) are left for the next run.
 - **Interrupted runs:** on Ctrl-C or shutdown, ezproton abandons the current transfer and saves
   what it finished, so `last` shows the run as interrupted and `undo last` can reverse it. Even if
