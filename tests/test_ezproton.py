@@ -1363,6 +1363,37 @@ class ListingSpeedTests(EzTestCase):
 
 
 # --------------------------------------------------------------------------------------------
+# Warning for a huge first sync (issue #9)
+# --------------------------------------------------------------------------------------------
+
+
+class BigFirstSyncTests(EzTestCase):
+    def setUp(self):
+        super().setUp()
+        self.sync("~/Music : /my-files/Music")
+        for n in range(6):
+            self.mkfile(f"Music/album{n % 2}/song{n}.mp3", "s" * 100)
+        self.small = {"EZPROTON_WARN_FILES": "5"}
+
+    def test_a_big_first_sync_is_announced(self):
+        result = self.ok("sync", env=self.small)
+        self.assertIn("first sync", result.stderr.lower())
+        self.assertIn("6 files", result.stderr)
+        self.assertIn("exclude", result.stderr.lower())
+
+    def test_preview_announces_it_too(self):
+        self.assertIn("first sync", self.ok("preview", env=self.small).stderr.lower())
+
+    def test_a_small_first_sync_is_not_announced(self):
+        self.assertNotIn("first sync", self.ok("sync", env={"EZPROTON_WARN_FILES": "100"}).stderr.lower())
+
+    def test_only_the_first_sync_is_announced(self):
+        self.ok("sync", env=self.small)
+        self.mkfile("Music/album0/new.mp3", "n")
+        self.assertNotIn("first sync", self.ok("sync", env=self.small).stderr.lower())
+
+
+# --------------------------------------------------------------------------------------------
 # README (issue #2)
 # --------------------------------------------------------------------------------------------
 

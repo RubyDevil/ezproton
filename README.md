@@ -281,7 +281,10 @@ the laptop and Drive against that memory:
 
 - **First sync of a pair:** it only merges. Whatever is missing on either side is copied over,
   identical files are matched up, and files with the same name but different content become
-  conflicts. Nothing is deleted.
+  conflicts. Nothing is deleted. It's also the slowest sync: the whole Drive folder is listed,
+  and files present on both sides are read to compare them. When a pair is big (20,000 files or
+  20 GiB and up), `sync` and `preview` say so before starting, with a rough time for the
+  listing and a reminder to exclude tool folders first.
 - **Content check:** files are compared by size and modification time first. When those differ,
   by SHA-1, the fingerprint Drive stores for every file. So a file touched without being changed
   isn't transferred.
