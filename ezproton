@@ -847,8 +847,9 @@ class Drive:
         node = self.info(drive_join("/trash", name))
         return node.get("uid") if node else None
 
-    def walk(self, base):
-        """Everything below a Drive folder as {rel: Remote}, listing folders in parallel."""
+    def walk(self, base, prune=None):
+        """Everything below a Drive folder as {rel: Remote}, listing folders in parallel.
+        Folders whose name `prune(name)` accepts are recorded but not opened."""
         found = {}
         with PROGRESS.phase("Listing Drive", total=1, unit="folders") as phase, \
                 concurrent.futures.ThreadPoolExecutor(LIST_WORKERS) as pool:
@@ -865,8 +866,9 @@ class Drive:
                         rel = f"{prefix}/{name}" if prefix else name
                         if item.get("type") == "folder":
                             found[rel] = Remote(rel, "dir", item.get("uid", ""))
-                            pending[pool.submit(self.list, f"{DRIVE_ROOT}/{item['uid']}")] = rel
-                            phase.grow(1)
+                            if prune is None or not prune(name):
+                                pending[pool.submit(self.list, f"{DRIVE_ROOT}/{item['uid']}")] = rel
+                                phase.grow(1)
                         elif item.get("type") == "file":
                             rev = item.get("activeRevision") or {}
                             found[rel] = Remote(
@@ -1164,7 +1166,7 @@ def plan_backup(entry, config, drive):
     remote = None
     if entry.mode == "mirror":
         remote_base = config.backup_root if single else entry.remote
-        remote = drive.walk(remote_base) if drive.info(remote_base) else {}
+        remote = drive.walk(remote_base, prune=config.excluded_by) if drive.info(remote_base) else {}
         if single:
             remote = {k: v for k, v in remote.items() if k == entry.name}
         plan.remote = remote
@@ -1238,7 +1240,7 @@ def plan_sync(entry, config, drive):
         everything = {}
         plan.actions.append(Action("mkdir_remote", ""))
     else:
-        everything = drive.walk(entry.remote)
+        everything = drive.walk(entry.remote, prune=config.excluded_by)
     remote, remote_dirty = {}, set()
     for rel, r in everything.items():
         if excluded_path(rel, config):
