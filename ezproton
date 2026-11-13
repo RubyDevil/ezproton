@@ -13,6 +13,7 @@ import fnmatch
 import hashlib
 import json
 import os
+import random
 import shlex
 import shutil
 import stat
@@ -284,6 +285,7 @@ class Phase:
         # open_ended: the total keeps growing as work is discovered (listing Drive), so there's no
         # honest bar or time-left estimate until the end.
         self.open_ended = open_ended
+        self.note = ""
         self.total, self.total_bytes = total, total_bytes
         self.done = self.done_bytes = 0
         self.started = time.time()
@@ -292,6 +294,7 @@ class Phase:
 
     def advance(self, count=1, nbytes=0):
         with self.lock:
+            self.note = ""
             self.done += count
             self.done_bytes += nbytes
         self.progress.tick(self)
@@ -327,6 +330,8 @@ class Phase:
                 parts.append(duration(elapsed))
             if final and elapsed >= 1:
                 parts.append(f"took {duration(elapsed)}")
+            if self.note and not final:
+                parts.append(self.note)
             return "  ·  ".join(parts)
         if total_bytes:
             parts.append(f"{human(done_bytes)} / {human(total_bytes)}")
@@ -345,6 +350,8 @@ class Phase:
                 parts.append(duration(elapsed))
         if final and elapsed >= 1:
             parts.append(f"took {duration(elapsed)}")
+        if self.note and not final:
+            parts.append(self.note)
         return "  ·  ".join(parts)
 
     def fraction(self):
@@ -441,6 +448,18 @@ class Progress:
                     self.draw(phase, final=True)
             elif self.mode == "plain":
                 print(f"  {phase.label}: {summary or phase.detail(final=True)}", file=sys.stderr, flush=True)
+
+    def notice(self, text):
+        """Something worth knowing about the current step, such as a retry. In a terminal it
+        shows on the live line until the step moves on; otherwise as a line (at most every 30 s)."""
+        with self.lock:
+            phase = self.current
+            if phase is None or self.mode == "quiet":
+                return
+            phase.note = text
+            if self.mode == "plain" and time.time() - getattr(self, "last_notice", 0) >= 30:
+                self.last_notice = time.time()
+                print(f"  {phase.label}: {text}", file=sys.stderr, flush=True)
 
     def pause(self):
         """Hide the live line while a prompt is on screen."""
@@ -770,11 +789,54 @@ class Remote:
     mtime: float = 0.0
 
 
+class Gate:
+    """How many listings may run at once. Halved when Proton throttles, then raised by one each
+    time that many listings succeed in a row."""
+
+    def __init__(self, limit):
+        self.most = self.limit = limit
+        self.active = self.successes = 0
+        self.last_cut = 0.0
+        self.cond = threading.Condition()
+
+    def __enter__(self):
+        with self.cond:
+            while self.active >= self.limit:
+                self.cond.wait()
+            self.active += 1
+
+    def __exit__(self, *exc):
+        with self.cond:
+            self.active -= 1
+            self.cond.notify_all()
+
+    def throttled(self):
+        with self.cond:
+            # One cut per wave: many listings refused at the same moment count once.
+            if time.time() - self.last_cut > 1.0:
+                self.limit = max(1, self.limit // 2)
+                self.last_cut = time.time()
+            self.successes = 0
+
+    def succeeded(self):
+        with self.cond:
+            self.successes += 1
+            if self.limit < self.most and self.successes >= self.limit:
+                self.limit += 1
+                self.successes = 0
+                self.cond.notify_all()
+
+
+GATE = Gate(LIST_WORKERS)
+THROTTLE_WORDS = ("too many requests", "429", "rate limit", "slow down")
+
+
 class Drive:
     """Calls Proton's CLI. Every call is logged, so 'last --log' can show it."""
 
     def __init__(self):
         self.log = []
+        self.stop = threading.Event()   # set to make retrying listings give up at once
 
     def run(self, *args, timeout=CALL_TIMEOUT):
         try:
@@ -818,17 +880,30 @@ class Drive:
 
     def list(self, path):
         for attempt in range(RETRIES + 1):
+            if self.stop.is_set():
+                raise DriveError("stopped")
             try:
-                result = self.run("filesystem", "list", "--json", path)
+                with GATE:
+                    result = self.run("filesystem", "list", "--json", path)
                 error = (result.stderr or result.stdout).strip() if result.returncode != 0 else ""
             except DriveError as timeout:
                 result, error = None, str(timeout)
             if not error:
+                GATE.succeeded()
                 break
-            if attempt == RETRIES or not any(word in error.lower() for word in TRANSIENT):
+            lowered = error.lower()
+            if attempt == RETRIES or not any(word in lowered for word in TRANSIENT):
                 raise DriveError(f"can't list {path} on Drive"
                                  + (f" (gave up after {RETRIES} retries)" if attempt else "") + f": {error}")
-            time.sleep(RETRY_DELAY * 2 ** attempt)
+            throttled = any(word in lowered for word in THROTTLE_WORDS)
+            if throttled:
+                GATE.throttled()
+            # Random spread, so parallel listings don't all retry at the same moment.
+            delay = RETRY_DELAY * 2 ** attempt * random.uniform(0.75, 1.25)
+            reason = "Proton is slowing requests" if throttled else "a listing failed"
+            PROGRESS.notice(f"{reason}: retrying in {duration(delay)}")
+            if self.stop.wait(delay):
+                raise DriveError("stopped")
         try:
             return json.loads(result.stdout or "[]")
         except ValueError:
@@ -903,33 +978,46 @@ class Drive:
         """Everything below a Drive folder as {rel: Remote}, listing folders in parallel.
         Folders whose name `prune(name)` accepts are recorded but not opened."""
         found = {}
-        with PROGRESS.phase("Listing Drive", total=1, unit="folders", open_ended=True) as phase, \
-                concurrent.futures.ThreadPoolExecutor(LIST_WORKERS) as pool:
-            pending = {pool.submit(self.list, base): ""}
-            while pending:
-                done, _ = concurrent.futures.wait(pending, return_when=concurrent.futures.FIRST_COMPLETED)
-                for future in done:
-                    prefix = pending.pop(future)
-                    phase.advance()
-                    for item in future.result():
-                        name = (item.get("name") or {}).get("value")
-                        if not (item.get("name") or {}).get("ok", True) or not name:
-                            continue
-                        rel = f"{prefix}/{name}" if prefix else name
-                        if item.get("type") == "folder":
-                            found[rel] = Remote(rel, "dir", item.get("uid", ""))
-                            if prune is None or not prune(name):
-                                pending[pool.submit(self.list, f"{DRIVE_ROOT}/{item['uid']}")] = rel
-                                phase.grow(1)
-                        elif item.get("type") == "file":
-                            rev = item.get("activeRevision") or {}
-                            found[rel] = Remote(
-                                rel, "file", item.get("uid", ""), rev.get("uid", ""),
-                                int(rev.get("claimedSize") or item.get("totalStorageSize") or 0),
-                                ((rev.get("claimedDigests") or {}).get("sha1") or "").lower(),
-                                parse_time(rev.get("claimedModificationTime")) or parse_time(item.get("modificationTime")) or 0,
-                            )
+        pool = concurrent.futures.ThreadPoolExecutor(LIST_WORKERS)
+        pending = {}
+        try:
+            with PROGRESS.phase("Listing Drive", total=1, unit="folders", open_ended=True) as phase:
+                pending[pool.submit(self.list, base)] = ""
+                self._walk(pool, pending, found, phase, prune)
+        except BaseException:
+            # Stop now: cancel everything queued, and make retrying listings give up.
+            self.stop.set()
+            for future in pending:
+                future.cancel()
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
+        pool.shutdown(wait=True)
         return found
+
+    def _walk(self, pool, pending, found, phase, prune):
+        while pending:
+            done, _ = concurrent.futures.wait(pending, return_when=concurrent.futures.FIRST_COMPLETED)
+            for future in done:
+                prefix = pending.pop(future)
+                phase.advance()
+                for item in future.result():
+                    name = (item.get("name") or {}).get("value")
+                    if not (item.get("name") or {}).get("ok", True) or not name:
+                        continue
+                    rel = f"{prefix}/{name}" if prefix else name
+                    if item.get("type") == "folder":
+                        found[rel] = Remote(rel, "dir", item.get("uid", ""))
+                        if prune is None or not prune(name):
+                            pending[pool.submit(self.list, f"{DRIVE_ROOT}/{item['uid']}")] = rel
+                            phase.grow(1)
+                    elif item.get("type") == "file":
+                        rev = item.get("activeRevision") or {}
+                        found[rel] = Remote(
+                            rel, "file", item.get("uid", ""), rev.get("uid", ""),
+                            int(rev.get("claimedSize") or item.get("totalStorageSize") or 0),
+                            ((rev.get("claimedDigests") or {}).get("sha1") or "").lower(),
+                            parse_time(rev.get("claimedModificationTime")) or parse_time(item.get("modificationTime")) or 0,
+                        )
 
 
 # --------------------------------------------------------------------------------------------
@@ -2192,13 +2280,17 @@ def describe(outcome, kind):
 
 
 def cmd_check(kind, paths):
+    drive = Drive()
+    return kept_log("check", drive, lambda: check(kind, paths, drive))
+
+
+def check(kind, paths, drive):
     config = load_config()
     problems = list(config.problems)
     for message in config.warnings:
         warn(message)
     backups, pairs = select(config, kind, paths) if not problems else (
         config.backups if kind in (None, "backup") else [], config.pairs if kind in (None, "sync") else [])
-    drive = Drive()
     try:
         drive.check_login()
         login = f"{GREEN}logged in{RESET}"
@@ -2267,13 +2359,32 @@ def last_line(entry):
     return f"{record['result']} {when(record['started'])}"
 
 
+def kept_log(name, drive, run):
+    """Run a command, then save everything proton-drive said to ~/.local/state/ezproton/<name>.log.
+    On an error, say where that log is."""
+    path = os.path.join(STATE_DIR, f"{name}.log")
+    try:
+        return run()
+    except EzError as error:
+        raise EzError(f"{error}\n  Full proton-drive output: {show(path)}", error.code)
+    finally:
+        try:
+            atomic_write(path, "\n".join(drive.log))
+        except OSError:
+            pass
+
+
 def cmd_preview(kind, paths, excluded):
+    drive = Drive()
+    return kept_log("preview", drive, lambda: preview(kind, paths, excluded, drive))
+
+
+def preview(kind, paths, excluded, drive):
     config = config_or_die()
     backups, pairs = select(config, kind, paths)
     if not backups and not pairs:
         print("Nothing is set up. Add folders with \"ezproton edit backup\" or \"ezproton edit sync\".")
         return OK
-    drive = Drive()
     preflight(config, backups, pairs, drive, True)
     total_backup = total_sync = 0
     for entry in backups:
