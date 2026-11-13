@@ -1452,6 +1452,35 @@ class StuckWalkTests(EzTestCase):
 
 
 # --------------------------------------------------------------------------------------------
+# A locked proton-drive cache (issue #11)
+# --------------------------------------------------------------------------------------------
+
+
+class LockedCacheTests(EzTestCase):
+    def setUp(self):
+        super().setUp()
+        self.backup("~/Documents")
+        self.sync("~/Music : /my-files/Music")
+        self.mkfile("Documents/a.txt", "A")
+        (self.home / "Music").mkdir()
+        self.drive_put("/my-files/Music/album/song.mp3", "S")
+
+    def test_a_locked_cache_is_retried_for_any_command(self):
+        env = {"FAKE_PD_LOCKED": "3", "EZPROTON_RETRY_DELAY": "0.05"}
+        self.ok("backup", env=env)
+        self.assertEqual(self.drive_read(f"{BACKUP_ROOT}/Documents/a.txt"), "A")
+        (self.drive_root / "locked.count").unlink()
+        self.ok("sync", env=env)
+        self.assertEqual(self.read("Music/album/song.mp3"), "S")
+
+    def test_errors_show_the_meaningful_line(self):
+        result = self.run_ez("sync", env={"FAKE_PD_LOCKED": "100000", "EZPROTON_RETRY_DELAY": "0.01"})
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("database is locked", result.stderr)
+        self.assertNotIn("=====", result.stderr)
+
+
+# --------------------------------------------------------------------------------------------
 # README (issue #2)
 # --------------------------------------------------------------------------------------------
 
@@ -1690,6 +1719,14 @@ def fake_main(argv):
         command, _, seconds = rule.partition("=")
         if argv[1:2] == [command] or argv[:1] == [command]:
             time.sleep(float(seconds))
+    locked = int(os.environ.get("FAKE_PD_LOCKED") or 0)
+    if locked and argv[:1] != ["version"] and fake_counter(root, "locked", 1) <= locked:
+        # What proton-drive 0.9.0 prints when its local cache is locked by another call.
+        print('SQLiteError: database is locked\n      errno: 5,\n       code: "SQLITE_BUSY"\n'
+              "      at setEntity (src/cache/sqliteCache.ts:26:15)\n"
+              "Error details:\n{ code: 'SQLITE_BUSY', errno: 5, byteOffset: -1 }")
+        print("=" * 47, file=sys.stderr)
+        return 1
     if argv[1:2] == ["list"]:
         return fake_tracked_list(root, argv)
     if os.environ.get("FAKE_PD_OFFLINE"):

@@ -111,6 +111,7 @@ RETRIES = 5
 # A pair's first sync is announced when it's at least this big.
 WARN_FILES = int(os.environ.get("EZPROTON_WARN_FILES") or 20000)
 WARN_BYTES = int(float(os.environ.get("EZPROTON_WARN_GB") or 20) * 1024 ** 3)
+LOCK_RETRIES = 8
 TRANSIENT = ("too many requests", "429", "rate limit", "try again", "fetch failed", "econnreset",
              "etimedout", "network", "502", "503", "504", "timed out")
 # Quick proton-drive calls (info, list, trash...) that take longer than this count as hung.
@@ -778,6 +779,18 @@ class DriveError(EzError):
     pass
 
 
+def explain(result):
+    """The meaningful line of a failed proton-drive call. Its errors can be on stdout or stderr,
+    around stack-trace lines and separator lines such as ======."""
+    lines = [line.strip() for line in (result.stderr + "\n" + result.stdout).splitlines()]
+    useful = [line for line in lines if line and not set(line) <= set("=-_*~ ")
+              and not line.startswith(("{", "}", "[", "]", "at ", "errno", "code:", "byteOffset"))]
+    for line in useful:
+        if "error" in line.lower() or "not found" in line.lower():
+            return line
+    return useful[-1] if useful else f"proton-drive exited with code {result.returncode}"
+
+
 @dataclass
 class Remote:
     rel: str
@@ -839,17 +852,26 @@ class Drive:
         self.stop = threading.Event()   # set to make retrying listings give up at once
 
     def run(self, *args, timeout=CALL_TIMEOUT):
-        try:
-            result = subprocess.run(
-                ["proton-drive", *args], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=timeout
-            )
-        except FileNotFoundError:
-            raise DriveError("proton-drive is not installed. Install it with ezproton's install.sh, "
-                             "or from https://proton.me/download/drive/cli")
-        except subprocess.TimeoutExpired:
-            raise DriveError(f"proton-drive {' '.join(args[:2])} timed out after {timeout:g} s "
-                             "(check the internet connection)")
-        self.log.append(f"$ proton-drive {shlex.join(args)}\n{result.stdout}{result.stderr}")
+        # proton-drive keeps a local SQLite cache. With many calls at once, one sometimes starts while
+        # another holds it and fails at start-up ("database is locked"), before doing anything,
+        # so it's safe to try again.
+        for attempt in range(LOCK_RETRIES + 1):
+            try:
+                result = subprocess.run(
+                    ["proton-drive", *args], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=timeout
+                )
+            except FileNotFoundError:
+                raise DriveError("proton-drive is not installed. Install it with ezproton's install.sh, "
+                                 "or from https://proton.me/download/drive/cli")
+            except subprocess.TimeoutExpired:
+                raise DriveError(f"proton-drive {' '.join(args[:2])} timed out after {timeout:g} s "
+                                 "(check the internet connection)")
+            self.log.append(f"$ proton-drive {shlex.join(args)}\n{result.stdout}{result.stderr}")
+            output = (result.stdout + result.stderr).lower()
+            if result.returncode == 0 or not ("database is locked" in output or "sqlite_busy" in output):
+                return result
+            if attempt < LOCK_RETRIES:
+                time.sleep(min(RETRY_DELAY, 2) * 0.25 * (attempt + 1) * random.uniform(0.5, 1.5))
         return result
 
     @staticmethod
@@ -860,11 +882,9 @@ class Drive:
     def check_login(self):
         result = self.run("filesystem", "info", "--json", DRIVE_ROOT)
         if result.returncode != 0:
-            detail = (result.stderr or result.stdout).strip().splitlines()
             raise DriveError(
                 "can't reach Proton Drive (not logged in, or offline). Log in with \"proton-drive auth login\", "
-                "and check the internet connection."
-                + (f"\n  {detail[-1]}" if detail else "")
+                "and check the internet connection.\n  " + explain(result)
             )
 
     def info(self, path):
@@ -872,7 +892,7 @@ class Drive:
         if result.returncode != 0:
             if self.not_found(result):
                 return None
-            raise DriveError(f"can't read {path} on Drive: {(result.stderr or result.stdout).strip()}")
+            raise DriveError(f"can't read {path} on Drive: {explain(result)}")
         try:
             return json.loads(result.stdout)
         except ValueError:
@@ -885,7 +905,7 @@ class Drive:
             try:
                 with GATE:
                     result = self.run("filesystem", "list", "--json", path)
-                error = (result.stderr or result.stdout).strip() if result.returncode != 0 else ""
+                error = explain(result) if result.returncode != 0 else ""
             except DriveError as timeout:
                 result, error = None, str(timeout)
             if not error:
@@ -912,7 +932,7 @@ class Drive:
     def create_folder(self, parent, name):
         result = self.run("filesystem", "create-folder", parent, name)
         if result.returncode != 0 and "already exists" not in (result.stdout + result.stderr):
-            raise DriveError(f"can't create {drive_join(parent, name)} on Drive: {(result.stderr or result.stdout).strip()}")
+            raise DriveError(f"can't create {drive_join(parent, name)} on Drive: {explain(result)}")
 
     def mkdirs(self, path):
         """Make sure a Drive folder exists, creating each missing level."""
