@@ -30,7 +30,7 @@ USAGE = """Usage:
   ezproton backup  [PATH...] [--yes] [--quiet]
   ezproton sync    [PATH...] [--yes] [--quiet]
   ezproton check   [backup|sync] [PATH...]
-  ezproton preview [backup|sync] [PATH...] [--excluded]
+  ezproton preview [backup|sync] [PATH...] [--list] [--excluded]
   ezproton last    [backup|sync] [PATH...] [--log]
   ezproton undo last [backup|sync] [PATH...] [--yes] [--quiet]
   ezproton edit    [backup|sync|exclude|settings] [--editor COMMAND]
@@ -58,6 +58,7 @@ backup folder or the laptop folder of a sync pair.
 Options:
   --yes             Go past the deletion limit (backup, sync), or don't ask
                     before undoing
+  --list            preview: print every path, not a summary
   --excluded        preview: also list every skipped path and why
   --log             last: print the full output of the last run
   --quiet           backup, sync, undo: no progress, only the summary and errors
@@ -2183,35 +2184,87 @@ def select(config, kind, paths):
 # --------------------------------------------------------------------------------------------
 
 
-def print_plan(plan, config):
+EXAMPLES = 5
+KIND_ORDER = ("conflict", "trash on Drive", "trash locally", "upload", "upload (new version)",
+              "download", "download (replace)", "create folder on Drive", "create folder locally")
+
+
+def plan_lines(plan):
+    """Every path a plan touches, as (kind, shown path, size or None, files affected)."""
     entry = plan.entry
     base = os.path.dirname(entry.local) if entry.kind == "backup" and os.path.isfile(entry.local) else entry.local
-    label = f"{show(entry.local)}" + (f" : {entry.remote}" if entry.kind == "sync" else f"  →  {entry.remote}")
-    print(f"{BOLD}{entry.kind} {label}{RESET}")
-    if not plan.actions:
-        print(f"  {DIM}nothing to do{RESET}")
     lines = []
     for action in plan.actions:
-        what = LABELS[action.op]
+        kind = LABELS[action.op]
         if action.op in ("upload_dir", "download_dir"):
-            # Whole folders are listed file by file, so the preview shows everything.
             items = plan.scan.entries if action.op == "upload_dir" else (plan.remote or {})
-            inside = sorted(r for r, e in items.items() if is_under(r, action.rel) and e.type == "file")
-            lines.extend((what, r) for r in inside)
+            inside = sorted((r, e) for r, e in items.items() if is_under(r, action.rel) and e.type == "file")
+            lines.extend((kind, show(rel_join(base, r)), e.size, 1) for r, e in inside)
             if not inside:
-                lines.append(("create folder on Drive" if action.op == "upload_dir" else "create folder locally",
-                              action.rel))
+                kind = "create folder on Drive" if action.op == "upload_dir" else "create folder locally"
+                lines.append((kind, show(rel_join(base, action.rel)), None, 0))
             continue
         if action.op in ("upload", "download") and not action.new:
-            what += " (new version)" if action.op == "upload" else " (replace)"
-        if action.op in ("trash_remote", "trash_local") and action.count > 1:
-            what += f" ({plural(action.count, 'file')})"
-        lines.append((what, action.rel))
-    for what, rel in sorted(lines, key=lambda x: (x[0], x[1])):
-        shown_path = show(rel_join(base, rel)) if rel else show(base)
-        print(f"  {what:<28} {shown_path}")
+            kind += " (new version)" if action.op == "upload" else " (replace)"
+        size = None
+        if action.op in ("upload", "conflict") and action.local is not None:
+            size = action.local.size
+        elif action.op == "download" and action.remote is not None:
+            size = action.remote.size
+        files = action.count if action.op in ("trash_remote", "trash_local") else 1
+        lines.append((kind, show(rel_join(base, action.rel)) if action.rel else show(base), size, files))
+    return sorted(lines, key=lambda line: (KIND_ORDER.index(line[0]) if line[0] in KIND_ORDER else 99, line[1]))
+
+
+def print_plan(plan, config, full=False):
+    """Print a plan: every path with full=True, otherwise a summary per kind of action with a few
+    example paths. Returns (whether paths were left out, the full list as text)."""
+    entry = plan.entry
+    label = f"{show(entry.local)}" + (f" : {entry.remote}" if entry.kind == "sync" else f"  →  {entry.remote}")
+    title = f"{entry.kind} {label}"
+    print(f"{BOLD}{title}{RESET}")
+    lines = plan_lines(plan)
+    everything = [title] + [f"  {kind:<28} {path}" for kind, path, _, _ in lines] + [""]
+    if not lines:
+        print(f"  {DIM}nothing to do{RESET}")
+    truncated = False
+    if full:
+        for text in everything[1:-1]:
+            print(text)
+    else:
+        groups = {}
+        for line in lines:
+            groups.setdefault(line[0], []).append(line)
+        for kind, group in groups.items():
+            count = len(group)
+            files = sum(f for _, _, _, f in group)
+            sizes = [s for _, _, s, _ in group if s is not None]
+            if kind.startswith("trash"):
+                amount = plural(count, "item") + (f" ({plural(files, 'file')})" if files != count else "")
+            elif kind.startswith("create folder"):
+                amount = plural(count, "folder")
+            else:
+                amount = plural(count, "file")
+            if sizes:
+                amount += f", {human(sum(sizes))}"
+            if count == 1:
+                print(f"  {kind:<24} {amount:<24} {group[0][1]}")
+                continue
+            print(f"  {kind:<24} {amount}")
+            for _, path, _, _ in group[:EXAMPLES]:
+                print(f"  {'':<24}   {path}")
+            if count > EXAMPLES:
+                print(f"  {'':<24}   {DIM}… and {count - EXAMPLES} more{RESET}")
+                truncated = True
     for note in plan.notes:
         print(f"  {YELLOW}{note}{RESET}")
+    return truncated, "\n".join(everything)
+
+
+def save_plan_list(texts):
+    path = os.path.join(STATE_DIR, "preview.txt")
+    atomic_write(path, "\n".join(texts))
+    return path
 
 
 def preflight(config, backups, pairs, drive, need_drive):
@@ -2245,9 +2298,15 @@ def cmd_run(kind, paths, yes):
             plans.append(plan_backup(entry, config, drive) if kind == "backup" else plan_sync(entry, config, drive))
         total = sum(p.deletions for p in plans)
         if total > config.delete_limit and not yes:
+            texts, cut = [], False
             for plan in plans:
                 if plan.deletions:
-                    print_plan(plan, config)
+                    truncated, text = print_plan(plan, config)
+                    texts.append(text)
+                    cut = cut or truncated
+            listing = save_plan_list(texts)
+            if cut:
+                print(f"Every path: {show(listing)}")
             print(f"\n{RED}This run would delete {plural(total, 'item')}, more than the limit of "
                   f"{config.delete_limit}. Nothing was changed.{RESET}")
             print("Check the list above (or run \"ezproton preview\"), then repeat with --yes to go ahead.")
@@ -2394,12 +2453,12 @@ def kept_log(name, drive, run):
             pass
 
 
-def cmd_preview(kind, paths, excluded):
+def cmd_preview(kind, paths, excluded, full=False):
     drive = Drive()
-    return kept_log("preview", drive, lambda: preview(kind, paths, excluded, drive))
+    return kept_log("preview", drive, lambda: preview(kind, paths, excluded, drive, full))
 
 
-def preview(kind, paths, excluded, drive):
+def preview(kind, paths, excluded, drive, full=False):
     config = config_or_die()
     backups, pairs = select(config, kind, paths)
     if not backups and not pairs:
@@ -2407,10 +2466,13 @@ def preview(kind, paths, excluded, drive):
         return OK
     preflight(config, backups, pairs, drive, True)
     total_backup = total_sync = 0
+    texts, cut = [], False
     for entry in backups:
         PROGRESS.header(f"backup {show(entry.local)}: checking")
         plan = plan_backup(entry, config, drive)
-        print_plan(plan, config)
+        truncated, text = print_plan(plan, config, full)
+        texts.append(text)
+        cut = cut or truncated
         total_backup += plan.deletions
         if excluded:
             print_excluded(plan)
@@ -2418,11 +2480,16 @@ def preview(kind, paths, excluded, drive):
     for pair in pairs:
         PROGRESS.header(f"sync {show(pair.local)}: checking")
         plan = plan_sync(pair, config, drive)
-        print_plan(plan, config)
+        truncated, text = print_plan(plan, config, full)
+        texts.append(text)
+        cut = cut or truncated
         total_sync += plan.deletions
         if excluded:
             print_excluded(plan)
         print()
+    listing = save_plan_list(texts)
+    if cut:
+        print(f"Every path is in {show(listing)} (or run: ezproton preview --list)")
     for label, total in (("backup", total_backup), ("sync", total_sync)):
         if total > config.delete_limit:
             print(f"{YELLOW}A {label} run would delete {plural(total, 'item')}, more than the limit of "
@@ -2765,7 +2832,7 @@ def main(argv):
     if command not in ("backup", "sync", "check", "preview", "last", "undo", "edit"):
         raise UsageError(f"unknown command \"{command}\"")
 
-    flags = {"--yes": False, "--excluded": False, "--log": False, "--quiet": False}
+    flags = {"--yes": False, "--excluded": False, "--log": False, "--quiet": False, "--list": False}
     editor = None
     positional = []
     i = 0
@@ -2792,7 +2859,7 @@ def main(argv):
         i += 1
 
     allowed = {"backup": {"--yes", "--quiet"}, "sync": {"--yes", "--quiet"}, "check": set(),
-               "preview": {"--excluded"}, "last": {"--log"}, "undo": {"--yes", "--quiet"}, "edit": set()}[command]
+               "preview": {"--excluded", "--list"}, "last": {"--log"}, "undo": {"--yes", "--quiet"}, "edit": set()}[command]
     for flag, value in flags.items():
         if value and flag not in allowed:
             raise UsageError(f"{flag} doesn't apply to {command}")
@@ -2828,7 +2895,7 @@ def main(argv):
     if command == "check":
         return cmd_check(kind, positional)
     if command == "preview":
-        return cmd_preview(kind, positional, flags["--excluded"])
+        return cmd_preview(kind, positional, flags["--excluded"], flags["--list"])
     if command == "last":
         return cmd_last(kind, positional, flags["--log"])
     return cmd_undo(kind, positional, flags["--yes"])

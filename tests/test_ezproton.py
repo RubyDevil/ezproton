@@ -1481,6 +1481,56 @@ class LockedCacheTests(EzTestCase):
 
 
 # --------------------------------------------------------------------------------------------
+# A short preview (issue #12)
+# --------------------------------------------------------------------------------------------
+
+
+class PreviewSummaryTests(EzTestCase):
+    def setUp(self):
+        super().setUp()
+        self.sync("~/Music : /my-files/Music")
+        for n in range(300):
+            self.mkfile(f"Music/album{n % 10}/song{n:03}.mp3", "x" * 10)
+
+    def test_preview_shows_a_summary_with_a_few_examples(self):
+        out = self.ok("preview").stdout
+        self.assertLess(len(out.splitlines()), 40, out)
+        self.assertRegex(out, r"upload\s+300 files, 2\.9 KiB")
+        self.assertIn("song", out)
+        self.assertIn("preview.txt", out)
+
+    def test_the_full_list_is_saved(self):
+        self.ok("preview")
+        text = (self.state / "preview.txt").read_text()
+        for n in range(300):
+            self.assertIn(f"song{n:03}.mp3", text)
+
+    def test_preview_list_prints_every_path(self):
+        out = self.ok("preview", "--list").stdout
+        for n in range(300):
+            self.assertIn(f"song{n:03}.mp3", out)
+
+    def test_small_runs_still_show_every_path(self):
+        self.sync("~/Small : /my-files/Small")
+        self.mkfile("Small/one.txt")
+        self.mkfile("Small/two.txt")
+        out = self.ok("preview").stdout
+        self.assertRegex(out, r"one\.txt")
+        self.assertRegex(out, r"two\.txt")
+        self.assertNotIn("preview.txt", out)
+
+    def test_the_deletion_limit_stop_shows_a_summary(self):
+        self.settings(f"backup-root = {BACKUP_ROOT}\ndelete-limit = 5\n")
+        self.ok("sync")
+        shutil.rmtree(self.home / "Music")
+        (self.home / "Music").mkdir()
+        result = self.run_ez("sync")
+        self.assertEqual(result.returncode, 3)
+        self.assertLess(len(result.stdout.splitlines()), 40, result.stdout)
+        self.assertRegex(result.stdout, r"trash on Drive\s+10 items")
+
+
+# --------------------------------------------------------------------------------------------
 # README (issue #2)
 # --------------------------------------------------------------------------------------------
 
