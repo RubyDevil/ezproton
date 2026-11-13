@@ -422,7 +422,9 @@ A run stopped by the deletion limit exits with code 3 and waits for you to run i
   throttles the listings ("too many requests") or the network blips, ezproton waits and retries
   a few times (2, 4, 8… seconds, set with `EZPROTON_RETRY_DELAY`, with some randomness), says so
   on the progress line, and halves how many it lists at once before ramping back up. A listing
-  that fails for good stops the whole walk straight away. Large libraries still take a
+  that fails for good stops the whole walk straight away. `proton-drive` keeps a local cache in
+  `~/.cache/proton-drive-cli/`; when many calls run at once, one occasionally finds it locked
+  ("database is locked") as it starts, and ezproton simply tries that call again. Large libraries still take a
   while on the first sync, and the first upload of video and music collections takes as long as
   your connection needs.
 - **No time limit on transfers:** uploads and downloads take as long as your connection needs.
