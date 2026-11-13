@@ -1822,7 +1822,11 @@ def run_sync(plan, config, drive, outcome):
             remember(action.rel, {"type": "dir"})
         for action in sorted((a for a in actions if a.op == "mkdir_local"), key=lambda a: a.rel.count("/")):
             if not os.path.isdir(lpath(action.rel)):
-                os.makedirs(lpath(action.rel))
+                try:
+                    os.makedirs(lpath(action.rel))
+                except OSError as error:
+                    outcome.skipped.append(f"{show(lpath(action.rel))} (couldn't create the folder: {local_problem(error)})")
+                    continue
                 outcome.add({"op": "mkdir_local", "local": lpath(action.rel)})
             remember(action.rel, {"type": "dir"})
 
@@ -1835,7 +1839,12 @@ def run_sync(plan, config, drive, outcome):
                 outcome.skipped.append(f"{show(path)} (changed during the run; left for next time)")
                 continue
             renamed = conflict_name(path)
-            os.rename(path, renamed)
+            try:
+                os.rename(path, renamed)
+            except OSError as error:
+                # Nothing renamed, so nothing is uploaded or downloaded for this conflict.
+                outcome.skipped.append(f"{show(path)} (a conflict, left as it is: {local_problem(error)})")
+                continue
             outcome.add({"op": "rename_local", "from": path, "to": renamed})
             new_rel = os.path.relpath(renamed, base)
             info = os.stat(renamed)
@@ -1968,8 +1977,12 @@ def run_sync(plan, config, drive, outcome):
                     if os.path.lexists(target):
                         outcome.skipped.append(f"{show(target)} (appeared during the run; left for next time)")
                         continue
-                    os.makedirs(os.path.dirname(target), exist_ok=True)
-                    os.rename(fetched, target)
+                    try:
+                        os.makedirs(os.path.dirname(target), exist_ok=True)
+                        os.rename(fetched, target)
+                    except OSError as error:
+                        outcome.skipped.append(f"{show(target)} (not downloaded: {local_problem(error)})")
+                        continue
                     remember(action.rel, {"type": "dir"})
                     count = 0
                     for rel, r in remote.items():
@@ -2022,7 +2035,7 @@ def run_sync(plan, config, drive, outcome):
             try:
                 record = trash_local(path)
             except OSError as error:
-                outcome.failed.append(f"{show(path)} (couldn't be moved to the trash: {error.strerror})")
+                outcome.failed.append(f"{show(path)} (couldn't be moved to the trash: {local_problem(error)})")
                 continue
             outcome.trashed_local += action.count
             outcome.add({"op": "trash_local", "local": path, "trashed": record})
@@ -2067,15 +2080,28 @@ def place_download(action, fetched, path, outcome, remember, ok):
         outcome.failed.append(f"{show(path)} (download failed)")
         return
     record = None
-    if os.path.lexists(path):
-        if action.local is None or not stat_matches(path, action.local.size, action.local.mtime_ns):
-            outcome.skipped.append(f"{show(path)} (changed during the run; left for next time)")
-            return
-        record = trash_local(path)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    os.replace(fetched, path)
+    folder = os.path.dirname(path)
+    if os.path.isdir(folder) and not os.access(folder, os.W_OK):
+        outcome.skipped.append(f"{show(path)} (not downloaded: {local_problem(PermissionError(errno.EACCES, ''))})")
+        return
+    try:
+        if os.path.lexists(path):
+            if action.local is None or not stat_matches(path, action.local.size, action.local.mtime_ns):
+                outcome.skipped.append(f"{show(path)} (changed during the run; left for next time)")
+                return
+            record = trash_local(path)
+        os.makedirs(folder, exist_ok=True)
+        os.replace(fetched, path)
+    except OSError as error:
+        if record and not os.path.lexists(path):
+            untrash_local(record, path)   # put the laptop copy back
+        outcome.skipped.append(f"{show(path)} (not downloaded: {local_problem(error)})")
+        return
     if r.mtime:
-        os.utime(path, (r.mtime, r.mtime))
+        try:
+            os.utime(path, (r.mtime, r.mtime))
+        except OSError:
+            pass
     info = os.stat(path)
     outcome.downloaded += 1
     if record:
@@ -2086,6 +2112,13 @@ def place_download(action, fetched, path, outcome, remember, ok):
                                 "mtime_ns": info.st_mtime_ns})
     rel = action.rel
     remember(rel, {"type": "file", "size": info.st_size, "mtime_ns": info.st_mtime_ns, "sha1": r.sha1, "rev": r.rev})
+
+
+def local_problem(error):
+    """A local file error, in words."""
+    if getattr(error, "errno", None) in (errno.EACCES, errno.EPERM, errno.EROFS):
+        return "the folder is read-only (permission denied)"
+    return getattr(error, "strerror", None) or str(error)
 
 
 def conflict_name(path):
@@ -2362,6 +2395,15 @@ def run_command(kind, paths, yes, run_log):
             except EzError as error:
                 write_record(entry, "failed", started, outcome, entry_drive, prev, str(error))
                 raise
+            except Exception as error:
+                # Something ezproton didn't plan for: record it as failed, keep the traceback in
+                # the log, and say so briefly.
+                import traceback
+                run_log.append("ezproton stopped on an unexpected error:\n" + traceback.format_exc())
+                message = f"unexpected error: {type(error).__name__}: {error}"
+                write_record(entry, "failed", started, outcome, entry_drive, prev, message)
+                raise EzError(f"{kind} {show(entry.local)} stopped on an {message}. What finished is saved; "
+                              "\"ezproton undo last\" can reverse it.")
             except Interrupted:
                 write_record(entry, "interrupted", started, outcome, entry_drive, prev,
                              "interrupted (Ctrl-C or shutdown); what finished is saved")
@@ -2957,6 +2999,17 @@ def entry_point():
     except KeyboardInterrupt:
         print("\nezproton: interrupted.", file=sys.stderr)
         sys.exit(INTERRUPTED)
+    except Exception as error:
+        import traceback
+        path = os.path.join(STATE_DIR, "crash.log")
+        try:
+            atomic_write(path, traceback.format_exc())
+        except OSError:
+            path = None
+        print(f"{RED}ezproton: unexpected error: {type(error).__name__}: {error}{RESET}", file=sys.stderr)
+        if path:
+            print(f"  Details: {show(path)}", file=sys.stderr)
+        sys.exit(ERROR)
 
 
 if __name__ == "__main__":
