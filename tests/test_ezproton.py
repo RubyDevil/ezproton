@@ -1394,6 +1394,64 @@ class BigFirstSyncTests(EzTestCase):
 
 
 # --------------------------------------------------------------------------------------------
+# A failing or throttled Drive walk (issue #10)
+# --------------------------------------------------------------------------------------------
+
+
+class StuckWalkTests(EzTestCase):
+    def setUp(self):
+        super().setUp()
+        self.sync("~/Big : /my-files/Big")
+        (self.home / "Big").mkdir()
+        with self.drive() as d:
+            for a in range(12):
+                for b in range(5):
+                    d.mkdir_path(f"/my-files/Big/a{a}/b{b}")
+
+    def test_the_first_real_failure_stops_the_walk(self):
+        started = time.time()
+        result = self.run_ez("sync", env={"EZPROTON_LIST_WORKERS": "4", "FAKE_PD_LIST_FAIL_AFTER": "15",
+                                          "FAKE_PD_LIST_DELAY": "0.05"})
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Internal server error", result.stderr)
+        self.assertLessEqual(len(self.calls_of("list")), 15 + 4 + 2)
+        self.assertLess(time.time() - started, 15)
+
+    def test_ctrl_c_stops_the_walk_quickly(self):
+        flag = self.drive_root / "signalled"
+        hook = (f'n=$(grep -c \'"list"\' {self.drive_root}/calls.log); '
+                f'if [ "$n" -ge 12 ] && mkdir {flag} 2>/dev/null; then kill -INT "$FAKE_PD_PARENT"; fi; true')
+        started = time.time()
+        result = self.run_ez("sync", env={"EZPROTON_LIST_WORKERS": "4", "FAKE_PD_LIST_DELAY": "0.2",
+                                          "FAKE_PD_HOOK": hook})
+        self.assertEqual(result.returncode, 130, result.stderr)
+        self.assertLessEqual(len(self.calls_of("list")), 12 + 4 + 2)
+        self.assertLess(time.time() - started, 15)
+
+    def test_retries_are_shown_while_they_happen(self):
+        env = {"FAKE_PD_THROTTLE": "2", "EZPROTON_RETRY_DELAY": "0.8", "EZPROTON_LIST_WORKERS": "4"}
+        self.assertIn("retrying", self.ok("sync", env=env).stderr)
+        (self.drive_root / "throttled.count").unlink()
+        shutil.rmtree(self.state)
+        code, out = self.run_tty("sync", env=dict(env, COLUMNS="140"))
+        self.assertEqual(code, 0, out)
+        self.assertIn("slowing requests", out)
+
+    def test_throttling_halves_the_number_of_listings_at_once(self):
+        # The first listings are refused; afterwards fewer run at once, then it ramps back up.
+        self.ok("sync", env={"FAKE_PD_THROTTLE": "4", "EZPROTON_RETRY_DELAY": "0.3",
+                             "EZPROTON_LIST_WORKERS": "8", "FAKE_PD_LIST_DELAY": "0.1"})
+        levels = [int(x) for x in (self.drive_root / "concurrency.log").read_text().split()]
+        self.assertLessEqual(max(levels[:4]), 4, levels[:12])
+
+    def test_preview_keeps_a_log_of_the_error(self):
+        result = self.run_ez("preview", env={"FAKE_PD_LIST_FAIL_AFTER": "0"})
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("preview.log", result.stderr)
+        self.assertIn("Internal server error", (self.state / "preview.log").read_text())
+
+
+# --------------------------------------------------------------------------------------------
 # README (issue #2)
 # --------------------------------------------------------------------------------------------
 
@@ -1690,7 +1748,13 @@ def fake_tracked_list(root, argv):
     if throttle and fake_counter(root, "throttled", 1) <= throttle:
         print("Error: Too many requests (429). Please slow down.", file=sys.stderr)
         return 1
-    fake_counter(root, "running", 1)
+    fail_after = os.environ.get("FAKE_PD_LIST_FAIL_AFTER")
+    if fail_after is not None and fake_counter(root, "listed", 1) > int(fail_after):
+        print("Error: Internal server error", file=sys.stderr)
+        return 1
+    running = fake_counter(root, "running", 1)
+    with open(Path(root) / "concurrency.log", "a") as log:
+        log.write(f"{running}\n")
     try:
         time.sleep(float(os.environ.get("FAKE_PD_LIST_DELAY") or 0))
         if os.environ.get("FAKE_PD_OFFLINE"):

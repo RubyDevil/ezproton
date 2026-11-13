@@ -420,7 +420,9 @@ A run stopped by the deletion limit exits with code 3 and waits for you to run i
   the same time, about 12 folders a second. Each of those calls uses about 100 MB of memory, so
   it lists fewer at once when memory is short; set `EZPROTON_LIST_WORKERS` to choose. If Proton
   throttles the listings ("too many requests") or the network blips, ezproton waits and retries
-  a few times (2, 4, 8… seconds, set with `EZPROTON_RETRY_DELAY`). Large libraries still take a
+  a few times (2, 4, 8… seconds, set with `EZPROTON_RETRY_DELAY`, with some randomness), says so
+  on the progress line, and halves how many it lists at once before ramping back up. A listing
+  that fails for good stops the whole walk straight away. Large libraries still take a
   while on the first sync, and the first upload of video and music collections takes as long as
   your connection needs.
 - **No time limit on transfers:** uploads and downloads take as long as your connection needs.
@@ -431,6 +433,9 @@ A run stopped by the deletion limit exits with code 3 and waits for you to run i
   your user. Revoke it with `proton-drive auth logout`, or in your Proton account's session list.
 - **`proton-drive` is young** (0.x). If an update changes its behaviour, ezproton fails with an
   error rather than reporting success. Tested with 0.9.0.
+- **Logs:** everything `proton-drive` said during the last run is shown by `ezproton last --log`;
+  for `preview` and `check` it's saved in `~/.local/state/ezproton/preview.log` and `check.log`,
+  and an error message points there.
 - **Your files:** ezproton writes config to `~/.config/ezproton/`, its records to
   `~/.local/state/ezproton/`, and nothing else outside your folders and your Drive.
 
