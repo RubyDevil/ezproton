@@ -1323,6 +1323,46 @@ class ListingProgressTests(EzTestCase):
 
 
 # --------------------------------------------------------------------------------------------
+# Faster listing, coping with throttling (issue #8)
+# --------------------------------------------------------------------------------------------
+
+
+class ListingSpeedTests(EzTestCase):
+    def setUp(self):
+        super().setUp()
+        self.sync("~/Music : /my-files/Music")
+        (self.home / "Music").mkdir()
+        for n in range(12):
+            self.drive_put(f"/my-files/Music/album{n}/song.mp3", f"s{n}")
+
+    def peak(self):
+        path = self.drive_root / "peak.count"
+        return int(path.read_text()) if path.exists() else 0
+
+    def test_many_folders_are_listed_at_the_same_time(self):
+        self.ok("sync", env={"FAKE_PD_LIST_DELAY": "0.5"})
+        self.assertGreaterEqual(self.peak(), 10)
+
+    def test_the_number_listed_at_once_can_be_set(self):
+        self.ok("sync", env={"FAKE_PD_LIST_DELAY": "0.2", "EZPROTON_LIST_WORKERS": "2"})
+        self.assertLessEqual(self.peak(), 2)
+        self.assertEqual(self.read("Music/album11/song.mp3"), "s11")
+
+    def test_throttled_listings_are_retried(self):
+        result = self.run_ez("sync", env={"FAKE_PD_THROTTLE": "4", "EZPROTON_RETRY_DELAY": "0.05"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for n in range(12):
+            self.assertEqual(self.read(f"Music/album{n}/song.mp3"), f"s{n}")
+
+    def test_throttling_that_never_stops_fails_cleanly(self):
+        started = time.time()
+        result = self.run_ez("sync", env={"FAKE_PD_THROTTLE": "100000", "EZPROTON_RETRY_DELAY": "0.05"})
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("too many requests", result.stderr.lower())
+        self.assertLess(time.time() - started, 30)
+
+
+# --------------------------------------------------------------------------------------------
 # README (issue #2)
 # --------------------------------------------------------------------------------------------
 
@@ -1561,6 +1601,8 @@ def fake_main(argv):
         command, _, seconds = rule.partition("=")
         if argv[1:2] == [command] or argv[:1] == [command]:
             time.sleep(float(seconds))
+    if argv[1:2] == ["list"]:
+        return fake_tracked_list(root, argv)
     if os.environ.get("FAKE_PD_OFFLINE"):
         print("Error: fetch failed (network unreachable)", file=sys.stderr)
         return 1
@@ -1593,6 +1635,43 @@ def fake_main(argv):
 
     with FakeDrive(root) as d:
         return FAKE_COMMANDS[command](d, args, options, as_json)
+
+
+def fake_counter(root, name, change):
+    """A small shared counter file, for counting calls across fake processes."""
+    path = Path(root) / f"{name}.count"
+    with open(Path(root) / "counter.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        value = int(path.read_text()) if path.exists() else 0
+        value += change
+        path.write_text(str(value))
+        if name == "running":
+            peak = Path(root) / "peak.count"
+            if value > (int(peak.read_text()) if peak.exists() else 0):
+                peak.write_text(str(value))
+        return value
+
+
+def fake_tracked_list(root, argv):
+    """list, with FAKE_PD_THROTTLE (refuse the first N listings) and a record of how many
+    listings ran at the same time (peak.count)."""
+    throttle = int(os.environ.get("FAKE_PD_THROTTLE") or 0)
+    if throttle and fake_counter(root, "throttled", 1) <= throttle:
+        print("Error: Too many requests (429). Please slow down.", file=sys.stderr)
+        return 1
+    fake_counter(root, "running", 1)
+    try:
+        time.sleep(float(os.environ.get("FAKE_PD_LIST_DELAY") or 0))
+        if os.environ.get("FAKE_PD_OFFLINE"):
+            print("Error: fetch failed (network unreachable)", file=sys.stderr)
+            return 1
+        rest = argv[2:]
+        as_json = "--json" in rest or "-j" in rest
+        args = [a for a in rest if a not in ("--json", "-j")]
+        with FakeDrive(root) as d:
+            return fake_list(d, args, {}, as_json)
+    finally:
+        fake_counter(root, "running", -1)
 
 
 def fake_info(d, args, options, as_json):

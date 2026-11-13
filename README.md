@@ -413,9 +413,13 @@ A run stopped by the deletion limit exits with code 3 and waits for you to run i
 
 ## Good to know
 
-- **Speed:** listing a Drive folder takes about 3 seconds, so ezproton lists many folders in
-  parallel. Large libraries still take a while on the first sync, and the first upload of video
-  and music collections takes as long as your connection needs.
+- **Speed:** listing a Drive folder takes about 3 seconds, so ezproton lists up to 32 folders at
+  the same time, about 12 folders a second. Each of those calls uses about 100 MB of memory, so
+  it lists fewer at once when memory is short; set `EZPROTON_LIST_WORKERS` to choose. If Proton
+  throttles the listings ("too many requests") or the network blips, ezproton waits and retries
+  a few times (2, 4, 8… seconds, set with `EZPROTON_RETRY_DELAY`). Large libraries still take a
+  while on the first sync, and the first upload of video and music collections takes as long as
+  your connection needs.
 - **No time limit on transfers:** uploads and downloads take as long as your connection needs.
   Quick calls to `proton-drive` (listing, checking, trashing) count as hung after 300 seconds;
   change that with the `EZPROTON_CALL_TIMEOUT` environment variable.
