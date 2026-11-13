@@ -207,6 +207,17 @@ class EzTestCase(unittest.TestCase):
     def calls_of(self, command):
         return [c for c in self.calls() if c[1:2] == [command] or c[:2] == ["filesystem", command]]
 
+    def listed_folders(self):
+        """Names of the Drive folders ezproton listed (by name or by ID)."""
+        with self.drive() as d:
+            names = []
+            for call in self.calls_of("list"):
+                path = call[-1]
+                last = d.split(path)[-1] if d.split(path) else ""
+                node = d.db["nodes"].get(last)
+                names.append(node["name"] if node else last)
+            return names
+
     def clear_calls(self):
         log = self.drive_root / "calls.log"
         if log.exists():
@@ -1238,6 +1249,40 @@ class LeftoverTests(EzTestCase):
         self.assertIn(".ezproton-tmp", out)
         self.assertRegex(out, r"4\.9 KiB|5\.0 KiB|5000 B")
         self.assertTrue((self.home / "Music/.ezproton-tmp").exists())
+
+
+# --------------------------------------------------------------------------------------------
+# Excluded folders on Drive aren't opened (issue #6)
+# --------------------------------------------------------------------------------------------
+
+
+class ExcludedWalkTests(EzTestCase):
+    def test_sync_does_not_open_excluded_drive_folders(self):
+        self.exclude("node_modules")
+        self.sync("~/Code : /my-files/Code")
+        (self.home / "Code").mkdir()
+        self.drive_put("/my-files/Code/proj/src/app.js", "app")
+        self.drive_put("/my-files/Code/proj/node_modules/lib/deep/x.js", "dep")
+        self.ok("sync")
+        listed = self.listed_folders()
+        self.assertIn("src", listed)
+        for name in ("node_modules", "lib", "deep"):
+            self.assertNotIn(name, listed)
+        self.assertEqual(self.read("Code/proj/src/app.js"), "app")
+        self.assertFalse((self.home / "Code/proj/node_modules").exists())
+        self.assertTrue(self.drive_exists("/my-files/Code/proj/node_modules/lib/deep/x.js"))
+
+    def test_mirror_backup_trashes_an_excluded_drive_folder_without_opening_it(self):
+        self.backup("~/Documents : mirror")
+        self.mkfile("Documents/a.txt")
+        self.ok("backup")
+        self.drive_put(f"{BACKUP_ROOT}/Documents/node_modules/deep/x.js", "dep")
+        self.exclude("node_modules")
+        self.clear_calls()
+        self.ok("backup")
+        self.assertIn("node_modules", self.drive_trash_names())
+        self.assertNotIn("node_modules", self.listed_folders())
+        self.assertNotIn("deep", self.listed_folders())
 
 
 # --------------------------------------------------------------------------------------------

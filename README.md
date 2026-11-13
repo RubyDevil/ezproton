@@ -188,7 +188,8 @@ node_modules
 Names or wildcards (`*`, `?`, `[...]`) matched against file and folder names, anywhere inside
 backup folders and sync pairs. These are names, not paths, so a line containing `/` is ignored
 with a warning. An excluded name is never uploaded. In sync it's never downloaded, and it's never
-deleted on either side.
+deleted on either side. Excluded folders on Drive aren't even opened, so excluding big tool
+folders (`node_modules`, `.venv`…) also makes listing Drive much faster.
 
 ### `settings`
 
