@@ -435,9 +435,11 @@ A run stopped by the deletion limit exits with code 3 and waits for you to run i
   your user. Revoke it with `proton-drive auth logout`, or in your Proton account's session list.
 - **`proton-drive` is young** (0.x). If an update changes its behaviour, ezproton fails with an
   error rather than reporting success. Tested with 0.9.0.
-- **Logs:** everything `proton-drive` said during the last run is shown by `ezproton last --log`;
-  for `preview` and `check` it's saved in `~/.local/state/ezproton/preview.log` and `check.log`,
-  and an error message points there.
+- **Logs:** everything `proton-drive` said is saved in `~/.local/state/ezproton/`: `backup.log`,
+  `sync.log`, `preview.log` and `check.log` for the latest run of each command, including runs that
+  failed before transferring anything. Error messages quote `proton-drive`'s actual message and
+  point to the log; `ezproton last --log` shows each folder's or pair's part of the last run. A
+  listing that fails with an unfamiliar error is tried twice more before ezproton gives up.
 - **Your files:** ezproton writes config to `~/.config/ezproton/`, its records to
   `~/.local/state/ezproton/`, and nothing else outside your folders and your Drive.
 
