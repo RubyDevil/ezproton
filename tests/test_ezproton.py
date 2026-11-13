@@ -1411,10 +1411,12 @@ class StuckWalkTests(EzTestCase):
     def test_the_first_real_failure_stops_the_walk(self):
         started = time.time()
         result = self.run_ez("sync", env={"EZPROTON_LIST_WORKERS": "4", "FAKE_PD_LIST_FAIL_AFTER": "15",
-                                          "FAKE_PD_LIST_DELAY": "0.05"})
+                                          "FAKE_PD_LIST_DELAY": "0.05", "EZPROTON_RETRY_DELAY": "0.05"})
         self.assertEqual(result.returncode, 1)
         self.assertIn("Internal server error", result.stderr)
-        self.assertLessEqual(len(self.calls_of("list")), 15 + 4 + 2)
+        # An unfamiliar error is tried 3 times per folder; the 4 busy workers stop with it, and the
+        # other ~40 queued folders are never listed.
+        self.assertLessEqual(len(self.calls_of("list")), 15 + 4 * 3 + 2)
         self.assertLess(time.time() - started, 15)
 
     def test_ctrl_c_stops_the_walk_quickly(self):
@@ -1528,6 +1530,45 @@ class PreviewSummaryTests(EzTestCase):
         self.assertEqual(result.returncode, 3)
         self.assertLess(len(result.stdout.splitlines()), 40, result.stdout)
         self.assertRegex(result.stdout, r"trash on Drive\s+10 items")
+
+
+# --------------------------------------------------------------------------------------------
+# Logs and messages for failures while planning (issue #13)
+# --------------------------------------------------------------------------------------------
+
+
+class PlanningFailureTests(EzTestCase):
+    def setUp(self):
+        super().setUp()
+        self.sync("~/Music : /my-files/Music")
+        (self.home / "Music").mkdir()
+        self.drive_put("/my-files/Music/album/song.mp3", "S")
+
+    def test_a_failure_while_listing_is_logged_and_the_log_named(self):
+        result = self.run_ez("sync", env={"FAKE_PD_LIST_FAIL_AFTER": "0"})
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("sync.log", result.stderr)
+        self.assertIn("Internal server error", (self.state / "sync.log").read_text())
+
+    def test_the_real_message_is_quoted_not_error_details(self):
+        result = self.run_ez("sync", env={"FAKE_PD_FLAKY": "1000", "EZPROTON_RETRY_DELAY": "0.01"})
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("socket connection was closed unexpectedly", result.stderr)
+        self.assertIn("ECONNRESET", result.stderr)
+        self.assertNotIn("Error details:", result.stderr)
+
+    def test_an_unfamiliar_listing_error_is_retried(self):
+        self.ok("sync", env={"FAKE_PD_FLAKY": "2", "EZPROTON_RETRY_DELAY": "0.01"})
+        self.assertEqual(self.read("Music/album/song.mp3"), "S")
+
+    def test_backup_keeps_a_log_too(self):
+        self.backup("~/Documents : mirror")
+        self.mkfile("Documents/a.txt")
+        self.drive_put(f"{BACKUP_ROOT}/Documents/x.txt", "x")
+        result = self.run_ez("backup", env={"FAKE_PD_LIST_FAIL_AFTER": "0"})
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("backup.log", result.stderr)
+        self.assertTrue((self.state / "backup.log").exists())
 
 
 # --------------------------------------------------------------------------------------------
@@ -1834,6 +1875,13 @@ def fake_tracked_list(root, argv):
     throttle = int(os.environ.get("FAKE_PD_THROTTLE") or 0)
     if throttle and fake_counter(root, "throttled", 1) <= throttle:
         print("Error: Too many requests (429). Please slow down.", file=sys.stderr)
+        return 1
+    flaky = int(os.environ.get("FAKE_PD_FLAKY") or 0)
+    if flaky and fake_counter(root, "flaky", 1) <= flaky:
+        # An unfamiliar error, printed the way proton-drive 0.9.0 prints errors.
+        print("SocketClosedUnexpectedly: The socket connection was closed unexpectedly\n"
+              "      at fetch (unknown:1:1)\nError details:\n{ code: 'ECONNRESET', errno: 0 }")
+        print("=" * 47, file=sys.stderr)
         return 1
     fail_after = os.environ.get("FAKE_PD_LIST_FAIL_AFTER")
     if fail_after is not None and fake_counter(root, "listed", 1) > int(fail_after):

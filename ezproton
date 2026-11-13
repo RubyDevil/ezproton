@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import random
+import re
 import shlex
 import shutil
 import stat
@@ -113,6 +114,8 @@ RETRIES = 5
 WARN_FILES = int(os.environ.get("EZPROTON_WARN_FILES") or 20000)
 WARN_BYTES = int(float(os.environ.get("EZPROTON_WARN_GB") or 20) * 1024 ** 3)
 LOCK_RETRIES = 8
+UNFAMILIAR_RETRIES = 2
+PERMANENT = ("not found", "permission", "not logged", "log in", "unauthorized", "forbidden", "invalid")
 TRANSIENT = ("too many requests", "429", "rate limit", "try again", "fetch failed", "econnreset",
              "etimedout", "network", "502", "503", "504", "timed out")
 # Quick proton-drive calls (info, list, trash...) that take longer than this count as hung.
@@ -781,15 +784,21 @@ class DriveError(EzError):
 
 
 def explain(result):
-    """The meaningful line of a failed proton-drive call. Its errors can be on stdout or stderr,
-    around stack-trace lines and separator lines such as ======."""
-    lines = [line.strip() for line in (result.stderr + "\n" + result.stdout).splitlines()]
+    """The meaningful part of a failed proton-drive call. It prints errors as a stack trace, often
+    on stdout, followed by "Error details:" and a line such as { code: 'ECONNRESET', ... }, with
+    separator lines like ====== around it."""
+    text = result.stderr + "\n" + result.stdout
+    lines = [line.strip() for line in text.splitlines()]
     useful = [line for line in lines if line and not set(line) <= set("=-_*~ ")
-              and not line.startswith(("{", "}", "[", "]", "at ", "errno", "code:", "byteOffset"))]
-    for line in useful:
-        if "error" in line.lower() or "not found" in line.lower():
-            return line
-    return useful[-1] if useful else f"proton-drive exited with code {result.returncode}"
+              and not line.startswith(("{", "}", "[", "]", "at ", "errno", "code:", "byteOffset"))
+              and line.lower().rstrip(":") != "error details"]
+    chosen = next((line for line in useful if re.match(r"^[A-Za-z]+: \S", line)), None)
+    chosen = chosen or next((line for line in useful if "error" in line.lower() or "not found" in line.lower()), None)
+    chosen = chosen or (useful[-1] if useful else f"proton-drive exited with code {result.returncode}")
+    code = re.search(r"code:\s*['\"]?([A-Z][A-Z0-9_]{2,})", text)
+    if code and code.group(1) not in chosen:
+        chosen += f" ({code.group(1)})"
+    return chosen
 
 
 @dataclass
@@ -848,8 +857,9 @@ THROTTLE_WORDS = ("too many requests", "429", "rate limit", "slow down")
 class Drive:
     """Calls Proton's CLI. Every call is logged, so 'last --log' can show it."""
 
-    def __init__(self):
+    def __init__(self, also=None):
         self.log = []
+        self.also = also   # a shared list that also receives every call, for the command's log file
         self.stop = threading.Event()   # set to make retrying listings give up at once
 
     def run(self, *args, timeout=CALL_TIMEOUT):
@@ -867,7 +877,10 @@ class Drive:
             except subprocess.TimeoutExpired:
                 raise DriveError(f"proton-drive {' '.join(args[:2])} timed out after {timeout:g} s "
                                  "(check the internet connection)")
-            self.log.append(f"$ proton-drive {shlex.join(args)}\n{result.stdout}{result.stderr}")
+            entry = f"$ proton-drive {shlex.join(args)}\n{result.stdout}{result.stderr}"
+            self.log.append(entry)
+            if self.also is not None:
+                self.also.append(entry)
             output = (result.stdout + result.stderr).lower()
             if result.returncode == 0 or not ("database is locked" in output or "sqlite_busy" in output):
                 return result
@@ -913,7 +926,11 @@ class Drive:
                 GATE.succeeded()
                 break
             lowered = error.lower()
-            if attempt == RETRIES or not any(word in lowered for word in TRANSIENT):
+            transient = any(word in lowered for word in TRANSIENT)
+            permanent = any(word in lowered for word in PERMANENT)
+            # Listing is read-only, so an unfamiliar error gets two more tries; known permanent
+            # errors (not found, not logged in…) get none.
+            if attempt == RETRIES or permanent or (not transient and attempt >= UNFAMILIAR_RETRIES):
                 raise DriveError(f"can't list {path} on Drive"
                                  + (f" (gave up after {RETRIES} retries)" if attempt else "") + f": {error}")
             throttled = any(word in lowered for word in THROTTLE_WORDS)
@@ -2278,6 +2295,25 @@ def preflight(config, backups, pairs, drive, need_drive):
 
 
 def cmd_run(kind, paths, yes):
+    """backup or sync, keeping everything proton-drive said in ~/.local/state/ezproton/<kind>.log,
+    including failures while planning (before a run record exists)."""
+    run_log = []
+    path = os.path.join(STATE_DIR, f"{kind}.log")
+    try:
+        return run_command(kind, paths, yes, run_log)
+    except EzError as error:
+        if run_log:
+            raise EzError(f"{error}\n  Full proton-drive output: {show(path)}", error.code)
+        raise
+    finally:
+        if run_log:
+            try:
+                atomic_write(path, "\n".join(run_log))
+            except OSError:
+                pass
+
+
+def run_command(kind, paths, yes, run_log):
     config = config_or_die()
     backups, pairs = select(config, kind, paths)
     entries = backups if kind == "backup" else pairs
@@ -2285,7 +2321,7 @@ def cmd_run(kind, paths, yes):
         print(f"Nothing is set up for {kind}. Add some with \"ezproton edit {kind}\".")
         return OK
     with Lock():
-        drive = Drive()
+        drive = Drive(also=run_log)
         preflight(config, backups if kind == "backup" else [], pairs if kind == "sync" else [], drive, True)
         if kind == "sync":
             for pair in entries:
@@ -2317,7 +2353,7 @@ def cmd_run(kind, paths, yes):
             started = time.time()
             prev = load_state(entry)
             outcome = Outcome()
-            entry_drive = Drive()
+            entry_drive = Drive(also=run_log)
             start_record(entry, started, outcome, prev)
             if plan.actions:
                 PROGRESS.header(f"{kind} {show(entry.local)}: running")
