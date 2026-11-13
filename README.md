@@ -86,7 +86,7 @@ The Proton login is stored in your desktop keyring.
 ezproton backup  [PATH...] [--yes] [--quiet]
 ezproton sync    [PATH...] [--yes] [--quiet]
 ezproton check   [backup|sync] [PATH...]
-ezproton preview [backup|sync] [PATH...] [--excluded]
+ezproton preview [backup|sync] [PATH...] [--list] [--excluded]
 ezproton last    [backup|sync] [PATH...] [--log]
 ezproton undo last [backup|sync] [PATH...] [--yes] [--quiet]
 ezproton edit    [backup|sync|exclude|settings] [--editor COMMAND]
@@ -102,7 +102,7 @@ else.
 | `backup` | Runs the backup. |
 | `sync` | Runs the sync. |
 | `check` | Shows what's set up, and changes nothing. One line per backup folder: whether it exists, file count, size, excluded paths, its Drive folder, and the last backup. One line per sync pair: both folders, whether each exists, and the last sync. Before those it shows the login status and any config problems. It exits with 1 when it finds a problem (such as a missing folder), so scripts can rely on it. |
-| `preview` | A dry run. It reads Drive but changes nothing. Lists exactly what `backup` or `sync` would do: uploads, downloads, conflicts, and what would go to which trash. Warns if the deletion limit would be hit. `--excluded` also lists every skipped path and why. |
+| `preview` | A dry run. It reads Drive but changes nothing. Shows what `backup` or `sync` would do: for each kind of action (upload, download, conflict, what goes to which trash) the number of files, their size and a few example paths. `--list` prints every path instead; the full list is also saved in `~/.local/state/ezproton/preview.txt`. Warns if the deletion limit would be hit. `--excluded` also lists every skipped path and why. |
 | `last` | How the last run went for each folder or pair: the result, when, how long, what was transferred, and what was skipped. `--log` prints the full output of that run. |
 | `undo last` | Reverses the last run, as far as possible (see [Undo](#undo)). It shows what it will do and asks first, unless `--yes` is given. Without a terminal to ask in, `--yes` is required. |
 | `edit` | Opens a config file in a terminal editor (see [Editing the config](#editing-the-config)). With no file named, it shows a short menu (in a terminal). |
