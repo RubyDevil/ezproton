@@ -119,12 +119,14 @@ with progress bars where the total is known:
 ```
 sync ~/Music  →  /my-files/Music: checking
   Scanning laptop   [████████████████████] 12340 files
-  Listing Drive     [██████████░░░░░░░░░░] 248/500 folders  ·  1 min 10 s left
+  Listing Drive     ⠹ 248 listed  ·  512 found so far  ·  1 min 10 s
 sync ~/Music: running
   Uploading         [███████░░░░░░░░░░░░░] 1.2 GiB / 3.4 GiB  ·  14/37 files  ·  2 min 5 s left
 ```
 
-`proton-drive` sends a whole batch of files in one go, so a bar moves when a batch finishes;
+How many folders Drive holds is only known once they've all been opened, so "Listing Drive"
+shows what's been found so far and the elapsed time, but no bar or time left. `proton-drive`
+sends a whole batch of files in one go, so a bar moves when a batch finishes;
 in between, the elapsed time keeps counting. Without a terminal (a timer, or `| tee`), each step
 gets one plain line instead, with no bars or redrawing. **`--quiet`** shows only errors and the
 final summary.

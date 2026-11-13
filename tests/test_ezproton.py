@@ -1286,6 +1286,43 @@ class ExcludedWalkTests(EzTestCase):
 
 
 # --------------------------------------------------------------------------------------------
+# Honest "Listing Drive" line (issue #7)
+# --------------------------------------------------------------------------------------------
+
+
+class ListingProgressTests(EzTestCase):
+    def setUp(self):
+        super().setUp()
+        self.sync("~/Music : /my-files/Music")
+        (self.home / "Music").mkdir()
+        for n in range(4):
+            self.drive_put(f"/my-files/Music/a{n}/b{n}/c{n}/song.mp3", "s")
+
+    def listing_lines(self, out):
+        """Every state the live "Listing Drive" line was drawn in."""
+        lines = []
+        for chunk in out.replace("\r\n", "\n").replace("\n", "\r").split("\r"):
+            clean = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", chunk)
+            if "Listing Drive" in clean:
+                lines.append(clean)
+        return lines
+
+    def test_listing_says_found_so_far_and_never_guesses_time_left(self):
+        code, out = self.run_tty("sync", env={"COLUMNS": "120", "FAKE_PD_SLOW": "list=0.6"})
+        self.assertEqual(code, 0, out)
+        lines = self.listing_lines(out)
+        live = [l for l in lines if "found so far" in l]
+        self.assertTrue(live, lines)
+        for line in lines:
+            self.assertNotIn("left", line)
+            self.assertNotIn("░", line)
+
+    def test_the_final_listing_line_reports_the_count(self):
+        result = self.ok("sync")
+        self.assertRegex(result.stderr, r"Listing Drive: 13 folders")
+
+
+# --------------------------------------------------------------------------------------------
 # README (issue #2)
 # --------------------------------------------------------------------------------------------
 
