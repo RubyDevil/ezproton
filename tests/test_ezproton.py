@@ -1692,6 +1692,25 @@ class TimeLeftTests(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------------------------
+# One quiet check of uploaded folders (issue #16)
+# --------------------------------------------------------------------------------------------
+
+
+class UploadCheckTests(EzTestCase):
+    def test_uploaded_folders_are_checked_under_one_line(self):
+        self.sync("~/Music : /my-files/Music")
+        for n in range(6):
+            self.mkfile(f"Music/album{n}/song.mp3", f"s{n}")
+        self.drive_put("/my-files/Music/placeholder.txt", "p")
+        result = self.ok("sync")
+        self.assertEqual(result.stderr.count("Listing Drive"), 1, result.stderr)
+        self.assertEqual(result.stderr.count("Checking uploads"), 1, result.stderr)
+        self.clear_calls()
+        self.ok("sync")
+        self.assertEqual(self.calls_of("upload"), [])
+
+
+# --------------------------------------------------------------------------------------------
 # README (issue #2)
 # --------------------------------------------------------------------------------------------
 
