@@ -1711,6 +1711,38 @@ class UploadCheckTests(EzTestCase):
 
 
 # --------------------------------------------------------------------------------------------
+# Thumbnails that can't be made (issue #17)
+# --------------------------------------------------------------------------------------------
+
+
+class ThumbnailTests(EzTestCase):
+    def test_sync_uploads_files_proton_cant_make_a_thumbnail_for(self):
+        self.sync("~/Pics : /my-files/Pics")
+        self.mkfile("Pics/real.jpg", "jpg")
+        self.mkfile("Pics/odd.png", "not really a png")
+        self.mkfile("Pics/sub/odd2.png", "nope")
+        self.drive_put("/my-files/Pics/placeholder.txt", "p")
+        result = self.run_ez("sync", env={"FAKE_PD_THUMB_FAIL": "*.png"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.drive_read("/my-files/Pics/odd.png"), "not really a png")
+        self.assertEqual(self.drive_read("/my-files/Pics/sub/odd2.png"), "nope")
+
+    def test_backup_too(self):
+        self.backup("~/Pics")
+        self.mkfile("Pics/odd.png", "x")
+        self.ok("backup", env={"FAKE_PD_THUMB_FAIL": "*.png"})
+        self.assertEqual(self.drive_read(f"{BACKUP_ROOT}/Pics/odd.png"), "x")
+
+    def test_other_files_keep_their_thumbnails(self):
+        self.backup("~/Pics")
+        self.mkfile("Pics/fine.jpg", "j")
+        self.ok("backup")
+        uploads = self.calls_of("upload")
+        self.assertTrue(uploads)
+        self.assertFalse(any("--skip-thumbnails" in call for call in uploads))
+
+
+# --------------------------------------------------------------------------------------------
 # README (issue #2)
 # --------------------------------------------------------------------------------------------
 
@@ -1986,7 +2018,7 @@ def fake_main(argv):
             options[OPTION_KEYS[arg]] = rest[i + 1]
             i += 1
         elif arg == "--skip-thumbnails":
-            pass
+            options["skip_thumbnails"] = True
         else:
             args.append(arg)
         i += 1
@@ -2159,10 +2191,16 @@ def fake_upload(d, args, options, as_json):
     fail_pattern = os.environ.get("FAKE_PD_FAIL")
     stats = {"uploaded": 0, "bytes": 0, "skipped": 0, "failed": []}
 
+    thumb_fail = os.environ.get("FAKE_PD_THUMB_FAIL")
+
     def upload_file(folder, path):
         name = os.path.basename(path)
         if fail_pattern and fnmatch.fnmatch(name, fail_pattern):
             stats["failed"].append(f"{name}: Error: simulated upload failure")
+            return
+        if thumb_fail and fnmatch.fnmatch(name, thumb_fail) and not options.get("skip_thumbnails"):
+            stats["failed"].append(f"{name}: ValidationError: Failed to generate thumbnails (use --skip-thumbnails "
+                                   "to upload without thumbnails): Image: unrecognised format")
             return
         try:
             data = Path(path).read_bytes()
