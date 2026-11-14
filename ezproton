@@ -1088,15 +1088,18 @@ class Drive:
         node = self.info(drive_join("/trash", name))
         return node.get("uid") if node else None
 
-    def walk(self, base, prune=None):
+    def walk(self, base, prune=None, label="Listing Drive"):
         """Everything below a Drive folder as {rel: Remote}, listing folders in parallel.
-        Folders whose name `prune(name)` accepts are recorded but not opened."""
+        Folders whose name `prune(name)` accepts are recorded but not opened. `base` can also be
+        {prefix: Drive folder}, to walk several folders at once (results keyed "prefix/rel")."""
         found = {}
+        bases = base if isinstance(base, dict) else {"": base}
         pool = concurrent.futures.ThreadPoolExecutor(LIST_WORKERS)
         pending = {}
         try:
-            with PROGRESS.phase("Listing Drive", total=1, unit="folders", open_ended=True) as phase:
-                pending[pool.submit(self.list, base)] = ""
+            with PROGRESS.phase(label, total=len(bases), unit="folders", open_ended=True) as phase:
+                for prefix, path in bases.items():
+                    pending[pool.submit(self.list, path)] = prefix
                 self._walk(pool, pending, found, phase, prune)
         except BaseException:
             # Stop now: cancel everything queued, and make retrying listings give up.
@@ -1991,7 +1994,10 @@ def run_sync(plan, config, drive, outcome):
                     name = (node.get("name") or {}).get("value")
                     if name:
                         seen[f"{parent}/{name}" if parent else name] = node
-            trees = {rel: drive.walk(rpath(rel)) for kind, rel, _, _ in uploaded if kind == "dir"}
+            new_folders = {rel: rpath(rel) for kind, rel, _, _ in uploaded if kind == "dir"}
+            checked = drive.walk(new_folders, label="Checking uploads") if new_folders else {}
+            trees = {rel: {key[len(rel) + 1:]: r for key, r in checked.items() if key.startswith(rel + "/")}
+                     for rel in new_folders}
             for kind, rel, data, is_new in uploaded:
                 if kind == "dir":
                     remember(rel, {"type": "dir"})
