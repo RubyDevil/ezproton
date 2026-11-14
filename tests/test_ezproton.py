@@ -1626,6 +1626,72 @@ class ReadOnlyTests(EzTestCase):
 
 
 # --------------------------------------------------------------------------------------------
+# Downloads: parallel, stall detection, honest progress (issue #15)
+# --------------------------------------------------------------------------------------------
+
+
+class DownloadTests(EzTestCase):
+    def setUp(self):
+        super().setUp()
+        self.sync("~/Music : /my-files/Music")
+        (self.home / "Music").mkdir()
+        self.ok("sync")   # first sync of an empty pair, so later Drive files are plain downloads
+        for n in range(8):
+            self.drive_put(f"/my-files/Music/album{n}/song.mp3", f"s{n}")
+            self.drive_put(f"/my-files/Music/album{n}/other.mp3", f"o{n}")
+
+    def peak(self):
+        path = self.drive_root / "download-peak.count"
+        return int(path.read_text()) if path.exists() else 0
+
+    def test_several_folders_download_at_once(self):
+        self.ok("sync", env={"FAKE_PD_DOWNLOAD_DELAY": "0.5"})
+        self.assertGreaterEqual(self.peak(), 3)
+        for n in range(8):
+            self.assertEqual(self.read(f"Music/album{n}/song.mp3"), f"s{n}")
+
+    def test_a_stalled_download_is_stopped_and_retried(self):
+        started = time.time()
+        self.ok("sync", env={"FAKE_PD_DOWNLOAD_HANG": "2", "EZPROTON_STALL_TIMEOUT": "1"})
+        self.assertLess(time.time() - started, 30)
+        for n in range(8):
+            self.assertEqual(self.read(f"Music/album{n}/other.mp3"), f"o{n}")
+
+    def test_a_download_that_keeps_stalling_is_reported(self):
+        result = self.run_ez("sync", env={"FAKE_PD_DOWNLOAD_HANG": "1000", "EZPROTON_STALL_TIMEOUT": "1"})
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("stalled", result.stdout)
+
+    def test_progress_moves_while_a_big_file_arrives(self):
+        self.drive_put("/my-files/Music/big/film.mkv", "x" * (2 * 1024 * 1024))
+        code, out = self.run_tty("sync", env={"COLUMNS": "140", "FAKE_PD_CHUNK_DELAY": "0.6"})
+        self.assertEqual(code, 0, out)
+        self.assertRegex(out, r"Downloading.*\b(0\.[5-9]|1\.[0-9]) MiB / 2\.0 MiB")
+
+
+class TimeLeftTests(unittest.TestCase):
+    """Time left weighs files and bytes together."""
+
+    def phase_detail(self, done, total, done_bytes, total_bytes, elapsed):
+        import importlib.machinery, types
+        loader = importlib.machinery.SourceFileLoader("ezproton_module", str(EZPROTON))
+        module = types.ModuleType(loader.name)
+        loader.exec_module(module)
+        phase = module.Phase(module.Progress("quiet"), "Downloading", total, total_bytes)
+        phase.done, phase.done_bytes = done, done_bytes
+        phase.started = time.time() - elapsed
+        return phase.detail()
+
+    def test_many_small_files_dont_give_a_wild_estimate(self):
+        # 10 of 1000 files, but 900 of 1000 bytes, after 100 s: bytes alone say ~11 s left,
+        # files alone say ~2 h 45 min; together it should be in between.
+        text = self.phase_detail(10, 1000, 900, 1000, 100)
+        minutes = re.search(r"(\d+) min", text)
+        self.assertIsNotNone(minutes, text)
+        self.assertNotIn(" h ", text)
+
+
+# --------------------------------------------------------------------------------------------
 # README (issue #2)
 # --------------------------------------------------------------------------------------------
 
@@ -1874,6 +1940,8 @@ def fake_main(argv):
         return 1
     if argv[1:2] == ["list"]:
         return fake_tracked_list(root, argv)
+    if argv[1:2] == ["download"]:
+        return fake_tracked_download(root, argv)
     if os.environ.get("FAKE_PD_OFFLINE"):
         print("Error: fetch failed (network unreachable)", file=sys.stderr)
         return 1
@@ -1956,6 +2024,70 @@ def fake_tracked_list(root, argv):
             return fake_list(d, args, {}, as_json)
     finally:
         fake_counter(root, "running", -1)
+
+
+def fake_tracked_download(root, argv):
+    """download, without holding the fake Drive's lock while "transferring", so several can run at
+    once. FAKE_PD_DOWNLOAD_DELAY slows each call, FAKE_PD_DOWNLOAD_HANG makes the first N calls
+    hang without writing anything, FAKE_PD_CHUNK_DELAY writes files in 4 slow chunks."""
+    rest, options, args = argv[2:], {}, []
+    i = 0
+    while i < len(rest):
+        if rest[i] in OPTION_KEYS:
+            options[OPTION_KEYS[rest[i]]] = rest[i + 1]
+            i += 2
+            continue
+        args.append(rest[i])
+        i += 1
+    *sources, target = args
+    files = []
+    with FakeDrive(root) as d:
+        def collect(node, folder):
+            dest = os.path.join(folder, node["name"])
+            if node["type"] == "folder":
+                files.append((dest, None))
+                for kid in d.children(node):
+                    collect(kid, dest)
+            else:
+                files.append((dest, d.content(node)))
+        for source in sources:
+            node = d.resolve_live(source)
+            if node is None:
+                print(f"Node not found: {source}", file=sys.stderr)
+                return 1
+            collect(node, target)
+    hang = int(os.environ.get("FAKE_PD_DOWNLOAD_HANG") or 0)
+    if hang and fake_counter(root, "hung", 1) <= hang:
+        time.sleep(3600)
+    fake_counter(root, "downloading", 1)
+    try:
+        peak = Path(root) / "download-peak.count"
+        with open(Path(root) / "counter.lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            now = int((Path(root) / "downloading.count").read_text())
+            if now > (int(peak.read_text()) if peak.exists() else 0):
+                peak.write_text(str(now))
+        time.sleep(float(os.environ.get("FAKE_PD_DOWNLOAD_DELAY") or 0))
+        chunk_delay = float(os.environ.get("FAKE_PD_CHUNK_DELAY") or 0)
+        count = 0
+        for dest, data in files:
+            if data is None:
+                os.makedirs(dest, exist_ok=True)
+                continue
+            with open(dest, "wb") as handle:
+                if chunk_delay:
+                    step = max(1, len(data) // 4)
+                    for start in range(0, len(data), step):
+                        handle.write(data[start:start + step])
+                        handle.flush()
+                        time.sleep(chunk_delay)
+                else:
+                    handle.write(data)
+            count += 1
+        print(f"Transfer summary:\n  Downloaded: {count} items")
+        return 0
+    finally:
+        fake_counter(root, "downloading", -1)
 
 
 def fake_info(d, args, options, as_json):
