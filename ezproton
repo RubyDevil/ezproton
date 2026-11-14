@@ -875,6 +875,7 @@ class Drive:
         self.log = []
         self.also = also   # a shared list that also receives every call, for the command's log file
         self.stop = threading.Event()   # set to make retrying listings give up at once
+        self.unusable = []              # (rel, reason): Drive names with / or NUL in them
 
     def run(self, *args, timeout=CALL_TIMEOUT):
         # proton-drive keeps a local SQLite cache. With many calls at once, one sometimes starts while
@@ -1134,6 +1135,11 @@ class Drive:
                     name = (item.get("name") or {}).get("value")
                     if not (item.get("name") or {}).get("ok", True) or not name:
                         continue
+                    if "/" in name or "\0" in name:
+                        self.unusable.append((f"{prefix}/{name}" if prefix else name,
+                                              "its name contains a / or NUL character, which this computer "
+                                              "doesn't allow: rename it on drive.proton.me"))
+                        continue
                     rel = f"{prefix}/{name}" if prefix else name
                     if item.get("type") == "folder":
                         found[rel] = Remote(rel, "dir", item.get("uid", ""))
@@ -1387,6 +1393,7 @@ class Plan:
     scan: Scan = None
     remote: dict = None
     notes: list = field(default_factory=list)
+    unsyncable: list = field(default_factory=list)   # (rel, reason): Drive items this computer can't hold
 
     @property
     def deletions(self):
@@ -1514,12 +1521,33 @@ def plan_sync(entry, config, drive):
     else:
         everything = drive.walk(entry.remote, prune=config.excluded_by)
     remote, remote_dirty = {}, set()
+    try:
+        name_max = os.pathconf(entry.local, "PC_NAME_MAX")
+    except (OSError, ValueError):
+        name_max = 255
+
+    def mark_dirty(rel):
+        parts = rel.split("/")
+        for i in range(len(parts)):
+            remote_dirty.add("/".join(parts[:i]))
+
+    # Names that can't exist on this computer (too long, or containing / or NUL) are left out;
+    # downloading them makes proton-drive hang.
+    for rel in sorted(everything):
+        bad = next((part for part in rel.split("/") if len(part.encode()) > name_max), None)
+        if bad is None:
+            continue
+        if not any(is_under(rel, other) for other, _ in plan.unsyncable):
+            plan.unsyncable.append((rel, f"its name is {len(bad.encode())} bytes on Drive, and this computer "
+                                         f"allows {name_max}: rename it on drive.proton.me"))
+        mark_dirty(rel)
+    for rel, reason in drive.unusable:
+        plan.unsyncable.append((rel, reason))
+        mark_dirty(rel)
     for rel, r in everything.items():
         if excluded_path(rel, config):
-            parts = rel.split("/")
-            for i in range(len(parts)):
-                remote_dirty.add("/".join(parts[:i]))
-        else:
+            mark_dirty(rel)
+        elif not any(is_under(rel, other) for other, _ in plan.unsyncable):
             remote[rel] = r
     plan.remote = remote
     state = state or {}
@@ -1887,6 +1915,8 @@ def run_sync(plan, config, drive, outcome):
 
     for rel in scan.unreadable:
         outcome.skipped.append(f"{show(rel_join(base, rel))} ({scan.unreadable[rel]})")
+    for rel, reason in plan.unsyncable:
+        outcome.skipped.append(f"{show(rel_join(base, rel))} (not synced: {reason})")
 
     def rpath(rel):
         return drive_join(entry.remote, *rel.split("/")) if rel else entry.remote
@@ -2440,6 +2470,15 @@ def print_plan(plan, config, full=False):
                 truncated = True
     for note in plan.notes:
         print(f"  {YELLOW}{note}{RESET}")
+    if plan.unsyncable:
+        base = entry.local
+        print(f"  {YELLOW}{'not synced':<24} {plural(len(plan.unsyncable), 'item')} on Drive this computer can't hold{RESET}")
+        for rel, reason in plan.unsyncable[:EXAMPLES]:
+            print(f"  {'':<24}   {show(rel_join(base, rel))}  {DIM}({reason}){RESET}")
+        if len(plan.unsyncable) > EXAMPLES:
+            print(f"  {'':<24}   {DIM}… and {len(plan.unsyncable) - EXAMPLES} more{RESET}")
+            truncated = True
+        everything[-1:-1] = [f"  not synced: {show(rel_join(base, rel))} ({reason})" for rel, reason in plan.unsyncable]
     return truncated, "\n".join(everything)
 
 
