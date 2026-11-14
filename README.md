@@ -432,6 +432,9 @@ A run stopped by the deletion limit exits with code 3 and waits for you to run i
   while on the first sync, and the first upload of video and music collections takes as long as
   your connection needs.
 - **No time limit on transfers:** uploads and downloads take as long as your connection needs.
+  Up to 6 Drive folders download at the same time, and the progress bar moves as data arrives. A
+  download that stops making progress for 5 minutes (`EZPROTON_STALL_TIMEOUT`) is restarted, up to
+  twice; after that it's reported and tried again on the next run.
   Quick calls to `proton-drive` (listing, checking, trashing) count as hung after 300 seconds;
   change that with the `EZPROTON_CALL_TIMEOUT` environment variable.
 - **Not kept:** permissions, ownership and symlinks. This is a file backup, not a system image.

@@ -85,6 +85,8 @@ Environment:
                          or download) counts as hung (default 300)
   EZPROTON_LIST_WORKERS  How many Drive folders to list at the same time
                          (default 32, fewer when memory is short)
+  EZPROTON_STALL_TIMEOUT Seconds a download may make no progress before it's
+                         restarted (default 300)
   EZPROTON_RETRY_DELAY   Seconds before the first retry of a throttled or failed
                          listing; each retry waits twice as long (default 2)"""
 
@@ -114,6 +116,10 @@ RETRIES = 5
 WARN_FILES = int(os.environ.get("EZPROTON_WARN_FILES") or 20000)
 WARN_BYTES = int(float(os.environ.get("EZPROTON_WARN_GB") or 20) * 1024 ** 3)
 LOCK_RETRIES = 8
+# Downloads: how many Drive folders at once, and when a download that stopped growing is restarted.
+DOWNLOAD_WORKERS = 6
+STALL_TIMEOUT = float(os.environ.get("EZPROTON_STALL_TIMEOUT") or 300)
+STALL_RETRIES = 2
 UNFAMILIAR_RETRIES = 2
 PERMANENT = ("not found", "permission", "not logged", "log in", "unauthorized", "forbidden", "invalid")
 TRANSIENT = ("too many requests", "429", "rate limit", "try again", "fetch failed", "econnreset",
@@ -346,7 +352,13 @@ class Phase:
             unit = self.unit[:-1] if done == 1 and self.unit.endswith("s") else self.unit
             parts.append(f"{done} {unit}")
         if not final and elapsed > 2:
-            if total_bytes and done_bytes:
+            if total_bytes and total and (done or done_bytes):
+                # Time goes both into moving bytes and into each file's own overhead, so weigh
+                # files and bytes equally: many tiny files no longer give absurd estimates.
+                share = (min(1.0, done_bytes / total_bytes) + min(1.0, done / total)) / 2
+                if share > 0:
+                    parts.append(f"{duration(elapsed * (1 - share) / share)} left")
+            elif total_bytes and done_bytes:
                 remaining = elapsed * (total_bytes - done_bytes) / done_bytes
                 parts.append(f"{duration(remaining)} left")
             elif total and done:
@@ -363,8 +375,10 @@ class Phase:
         if self.open_ended:
             return None
         with self.lock:
+            if self.total_bytes and self.total:
+                return (min(1.0, max(0, self.done_bytes) / self.total_bytes) + min(1.0, self.done / self.total)) / 2
             if self.total_bytes:
-                return min(1.0, self.done_bytes / self.total_bytes)
+                return min(1.0, max(0, self.done_bytes) / self.total_bytes)
             if self.total:
                 return min(1.0, self.done / self.total)
         return None
@@ -981,10 +995,72 @@ class Drive:
             failed.add("*")
         return result.returncode == 0, failed
 
-    def download(self, sources, folder):
-        result = self.run("filesystem", "download", "--file-conflict-strategy", "remove", *sources, folder,
-                          timeout=None)
-        return result.returncode == 0
+    def download(self, sources, folder, on_progress=None):
+        """Download into a folder. There's no overall time limit, but a download whose files stop
+        growing for STALL_TIMEOUT seconds is stopped and tried again (up to STALL_RETRIES times).
+        Returns (ok, stalled)."""
+        args = ("filesystem", "download", "--file-conflict-strategy", "remove", *sources, folder)
+        lock_tries = 0
+        attempt = 0
+        while attempt <= STALL_RETRIES:
+            if self.stop.is_set():
+                return False, False
+            with tempfile.TemporaryFile("w+") as out, tempfile.TemporaryFile("w+") as err:
+                try:
+                    process = subprocess.Popen(["proton-drive", *args], stdout=out, stderr=err,
+                                               stdin=subprocess.DEVNULL, text=True)
+                except FileNotFoundError:
+                    raise DriveError("proton-drive is not installed.")
+                size, changed, stalled = folder_size(folder), time.time(), False
+                interval = max(0.25, min(1.0, STALL_TIMEOUT / 4))   # also how often progress moves
+                try:
+                    while True:
+                        try:
+                            process.wait(timeout=interval)
+                            break
+                        except subprocess.TimeoutExpired:
+                            pass
+                        if self.stop.is_set():
+                            process.kill()
+                            process.wait()
+                            return False, False
+                        now_size = folder_size(folder)
+                        if now_size != size:
+                            if on_progress and now_size > size:
+                                on_progress(now_size - size)
+                            size, changed = now_size, time.time()
+                        elif time.time() - changed > STALL_TIMEOUT:
+                            process.kill()
+                            process.wait()
+                            stalled = True
+                            break
+                except BaseException:
+                    process.kill()
+                    process.wait()
+                    raise
+                out.seek(0)
+                err.seek(0)
+                stdout, stderr = out.read(), err.read()
+            entry = f"$ proton-drive {shlex.join(args)}\n{stdout}{stderr}" + (
+                f"\n(no progress for {STALL_TIMEOUT:g} s: stopped)" if stalled else "")
+            self.log.append(entry)
+            if self.also is not None:
+                self.also.append(entry)
+            if stalled:
+                if on_progress and size:
+                    on_progress(-size)   # those bytes will arrive again
+                shutil.rmtree(folder, ignore_errors=True)
+                os.makedirs(folder)
+                attempt += 1
+                continue
+            text = (stdout + stderr).lower()
+            if process.returncode != 0 and ("database is locked" in text or "sqlite_busy" in text) \
+                    and lock_tries < LOCK_RETRIES:
+                lock_tries += 1
+                time.sleep(min(RETRY_DELAY, 2) * 0.25 * lock_tries * random.uniform(0.5, 1.5))
+                continue
+            return process.returncode == 0, False
+        return False, True
 
     def trash(self, paths):
         """Trash several paths; on a failure, retry one by one. Returns the paths that failed."""
@@ -1946,7 +2022,8 @@ def run_sync(plan, config, drive, outcome):
                     # It changed while uploading: forget it, so the next run compares both sides again.
                     forget(rel)
 
-        # 4. Downloads into a temporary folder inside the pair, then moved into place.
+        # 4. Downloads into a temporary folder inside the pair, then moved into place. Several
+        #    Drive folders download at once; files are put in place one at a time, here.
         dir_downloads = [a for a in actions if a.op == "download_dir"]
         if downloads or dir_downloads:
             os.makedirs(tmp_root, exist_ok=True)
@@ -1954,24 +2031,52 @@ def run_sync(plan, config, drive, outcome):
                        if is_under(rel, a.rel) and rel != a.rel and r.type == "file"]
             downloading = PROGRESS.phase("Downloading", total=len(downloads) + len(in_dirs),
                                          total_bytes=sum(a.remote.size for a in downloads) + sum(r.size for r in in_dirs))
+            by_parent = {}
+            for action in downloads:
+                by_parent.setdefault(parent_rel(action.rel), []).append(action)
+            jobs = []   # (kind, actions or action, staging folder, files, bytes)
+            for index, (parent, group) in enumerate(sorted(by_parent.items())):
+                jobs.append(("files", group, os.path.join(tmp_root, f"f{index}"),
+                             len(group), sum(a.remote.size for a in group)))
+            for index, action in enumerate(dir_downloads):
+                inside = [r for rel, r in remote.items() if is_under(rel, action.rel) and r.type == "file"]
+                jobs.append(("dir", action, os.path.join(tmp_root, f"d{index}"), len(inside), sum(r.size for r in inside)))
+            streamed = {}
+
+            def fetch(job):
+                kind, what, staging, _, _ = job
+                os.makedirs(staging)
+                sources = [rpath(a.rel) for a in what] if kind == "files" else [rpath(what.rel)]
+
+                def arrived(delta):
+                    streamed[staging] = streamed.get(staging, 0) + delta
+                    downloading.advance(0, delta)
+
+                return job, drive.download(sources, staging, on_progress=arrived)
+
+            pool = concurrent.futures.ThreadPoolExecutor(DOWNLOAD_WORKERS)
+            futures = []
             try:
-                by_parent = {}
-                for action in downloads:
-                    by_parent.setdefault(parent_rel(action.rel), []).append(action)
-                for index, (parent, group) in enumerate(sorted(by_parent.items())):
-                    staging = os.path.join(tmp_root, f"f{index}")
-                    os.makedirs(staging)
-                    ok = drive.download([rpath(a.rel) for a in group], staging)
-                    for action in group:
-                        place_download(action, os.path.join(staging, os.path.basename(action.rel)),
-                                       lpath(action.rel), outcome, remember, ok)
-                    downloading.advance(len(group), sum(a.remote.size for a in group))
-                for index, action in enumerate(dir_downloads):
-                    staging = os.path.join(tmp_root, f"d{index}")
-                    os.makedirs(staging)
+                futures = [pool.submit(fetch, job) for job in jobs]
+                for future in concurrent.futures.as_completed(futures):
+                    (kind, what, staging, files, nbytes), (ok, stalled) = future.result()
+                    # Count the rest of this job's bytes (some were counted as they arrived).
+                    downloading.advance(files, max(0, nbytes - streamed.get(staging, 0)))
+                    if stalled:
+                        items = what if kind == "files" else [what]
+                        for action in items:
+                            outcome.failed.append(f"{show(lpath(action.rel))} (download stalled; tried "
+                                                  f"{STALL_RETRIES + 1} times, it will be tried again next run)")
+                        continue
+                    if kind == "files":
+                        for action in what:
+                            place_download(action, os.path.join(staging, os.path.basename(action.rel)),
+                                           lpath(action.rel), outcome, remember, ok)
+                        continue
+                    action = what
                     target = lpath(action.rel)
                     fetched = os.path.join(staging, os.path.basename(action.rel))
-                    if not drive.download([rpath(action.rel)], staging) or not os.path.isdir(fetched):
+                    if not ok or not os.path.isdir(fetched):
                         outcome.failed.append(f"{show(target)} (download failed)")
                         continue
                     if os.path.lexists(target):
@@ -1995,16 +2100,24 @@ def run_sync(plan, config, drive, outcome):
                         if not os.path.isfile(path):
                             continue
                         if r.mtime:
-                            os.utime(path, (r.mtime, r.mtime))
+                            try:
+                                os.utime(path, (r.mtime, r.mtime))
+                            except OSError:
+                                pass
                         info = os.stat(path)
                         remember(rel, {"type": "file", "size": info.st_size, "mtime_ns": info.st_mtime_ns,
                                        "sha1": r.sha1, "rev": r.rev})
                         count += 1
                     outcome.downloaded += count
                     outcome.add({"op": "download_new", "local": target, "dir": True})
-                    inside = [r for rel, r in remote.items() if is_under(rel, action.rel) and r.type == "file"]
-                    downloading.advance(len(inside), sum(r.size for r in inside))
+            except BaseException:
+                drive.stop.set()   # stop downloads still running, and don't start queued ones
+                for future in futures:
+                    future.cancel()
+                pool.shutdown(wait=True, cancel_futures=True)
+                raise
             finally:
+                pool.shutdown(wait=True)
                 downloading.finish()
                 shutil.rmtree(tmp_root, ignore_errors=True)
 
