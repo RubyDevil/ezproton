@@ -290,6 +290,10 @@ the laptop and Drive against that memory:
   isn't transferred.
 - **Downloads** keep the original modification time.
 - **Excluded names and symlinks** are ignored on both sides.
+- **Names this computer can't hold:** Linux allows file names up to 255 bytes, without `/`. A
+  Drive item with a longer name (invisible characters can make a short-looking name long) is
+  left out and reported each run, with a suggestion to rename it on drive.proton.me; `preview`
+  lists them too. Downloading them would only hang.
 
 ---
 

@@ -1743,6 +1743,41 @@ class ThumbnailTests(EzTestCase):
 
 
 # --------------------------------------------------------------------------------------------
+# Drive names too long for Linux (issue #18)
+# --------------------------------------------------------------------------------------------
+
+# 158 zero-width spaces make this name 532 bytes, like the real ones; Linux allows 255.
+LONG_NAME = "".join(c + "\u200b" * 4 for c in "Call of Duty HQ 2024-07-23") + ".mp4"
+
+
+class LongNameTests(EzTestCase):
+    def setUp(self):
+        super().setUp()
+        self.assertGreater(len(LONG_NAME.encode()), 255)
+        self.sync("~/Videos : /my-files/Videos")
+        (self.home / "Videos").mkdir()
+        self.drive_put(f"/my-files/Videos/clips/{LONG_NAME}", "video")
+        self.drive_put("/my-files/Videos/clips/fine.mp4", "fine")
+        self.drive_put(f"/my-files/Videos/newfolder/{LONG_NAME}", "video2")
+        self.drive_put("/my-files/Videos/newfolder/also-fine.mp4", "ok")
+
+    def test_names_too_long_for_linux_are_skipped_and_explained(self):
+        result = self.run_ez("sync")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("255", result.stdout)
+        self.assertEqual(self.read("Videos/clips/fine.mp4"), "fine")
+        self.assertEqual(self.read("Videos/newfolder/also-fine.mp4"), "ok")
+        for call in self.calls_of("download"):
+            self.assertFalse(any(LONG_NAME in arg for arg in call), call)
+            self.assertFalse(any(arg.endswith("/newfolder") for arg in call), call)
+
+    def test_preview_points_them_out(self):
+        out = self.ok("preview").stdout
+        self.assertIn("255", out)
+        self.assertIn("drive.proton.me", out)
+
+
+# --------------------------------------------------------------------------------------------
 # README (issue #2)
 # --------------------------------------------------------------------------------------------
 
