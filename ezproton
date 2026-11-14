@@ -980,20 +980,33 @@ class Drive:
         return True
 
     def upload(self, sources, parent):
-        """Upload local files or folders into a Drive folder. Returns (ok, failed names)."""
-        result = self.run("filesystem", "upload", "--file-conflict-strategy", "create-new-revision",
-                          "--folder-conflict-strategy", "merge", *sources, parent, timeout=None)
-        failed = set()
-        in_failed = False
+        """Upload local files or folders into a Drive folder. Returns (ok, failed names).
+        Files proton-drive refuses only because it can't make a thumbnail (an image it can't read)
+        are uploaded again without one; files already uploaded are skipped by proton-drive."""
+        base = ("filesystem", "upload", "--file-conflict-strategy", "create-new-revision",
+                "--folder-conflict-strategy", "merge")
+        result = self.run(*base, *sources, parent, timeout=None)
+        failed = self.upload_failures(result)
+        if failed and any("failed to generate thumbnails" in why.lower() for why in failed.values()):
+            result = self.run(*base, "--skip-thumbnails", *sources, parent, timeout=None)
+            failed = self.upload_failures(result)
+        names = set(failed)
+        if result.returncode != 0 and not names:
+            names.add("*")
+        return result.returncode == 0, names
+
+    @staticmethod
+    def upload_failures(result):
+        """{file name: reason} from proton-drive's "Failed:" list."""
+        failed, in_failed = {}, False
         for line in result.stdout.splitlines():
             stripped = line.strip()
             if stripped.startswith("Failed:"):
                 in_failed = True
             elif in_failed and stripped.startswith("- "):
-                failed.add(stripped[2:].split(": ", 1)[0])
-        if result.returncode != 0 and not failed:
-            failed.add("*")
-        return result.returncode == 0, failed
+                name, _, why = stripped[2:].partition(": ")
+                failed[name] = why
+        return failed
 
     def download(self, sources, folder, on_progress=None):
         """Download into a folder. There's no overall time limit, but a download whose files stop

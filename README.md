@@ -437,6 +437,9 @@ A run stopped by the deletion limit exits with code 3 and waits for you to run i
   twice; after that it's reported and tried again on the next run.
   Quick calls to `proton-drive` (listing, checking, trashing) count as hung after 300 seconds;
   change that with the `EZPROTON_CALL_TIMEOUT` environment variable.
+- **Thumbnails:** Proton makes a preview image for pictures as they upload. If it can't (a file
+  named `.png` that isn't really one, for example), that file is uploaded again without a
+  preview instead of failing.
 - **Not kept:** permissions, ownership and symlinks. This is a file backup, not a system image.
 - **The Proton login** in your keyring can reach your whole Drive, and so can anything running as
   your user. Revoke it with `proton-drive auth logout`, or in your Proton account's session list.
