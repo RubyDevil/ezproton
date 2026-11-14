@@ -2585,11 +2585,30 @@ def run_command(kind, paths, yes, run_log):
             summary = describe(outcome, kind)
             colour = YELLOW if outcome.partial else GREEN
             print(f"{colour}{kind} {show(entry.local)}: {result}{RESET}  {summary}")
-            for line in outcome.skipped + outcome.failed:
-                print(f"  {YELLOW}skipped: {line}{RESET}")
+            print_skipped(outcome.skipped + outcome.failed, kind)
             if outcome.partial:
                 worst = PARTIAL
         return worst
+
+
+def print_skipped(lines, kind, examples=3):
+    """Skipped and failed items, grouped by reason: a count and a few examples each. The full list
+    is in "ezproton last"."""
+    groups = {}
+    for line in lines:
+        path, sep, rest = line.rpartition(" (")
+        reason = rest[:-1] if sep and rest.endswith(")") else ""
+        groups.setdefault(reason or "skipped", []).append(path if sep else line)
+    cut = False
+    for reason, paths in groups.items():
+        print(f"  {YELLOW}{plural(len(paths), 'file')} skipped: {reason}{RESET}")
+        for path in paths[:examples]:
+            print(f"      {path}")
+        if len(paths) > examples:
+            print(f"      {DIM}… and {len(paths) - examples} more{RESET}")
+            cut = True
+    if cut:
+        print(f"  {DIM}Every skipped file: ezproton last {kind}{RESET}")
 
 
 def describe(outcome, kind):

@@ -1778,6 +1778,27 @@ class LongNameTests(EzTestCase):
 
 
 # --------------------------------------------------------------------------------------------
+# A short list of skipped files at the end of a run (issue #19)
+# --------------------------------------------------------------------------------------------
+
+
+class SkippedSummaryTests(EzTestCase):
+    def test_skipped_files_are_grouped_by_reason(self):
+        self.backup("~/Documents")
+        for n in range(20):
+            self.mkfile(f"Documents/f{n:02}.bad", "x")
+        self.mkfile("Documents/good.txt", "g")
+        result = self.run_ez("backup", env={"FAKE_PD_FAIL": "*.bad"})
+        self.assertEqual(result.returncode, 2)
+        self.assertLess(len(result.stdout.splitlines()), 12, result.stdout)
+        self.assertRegex(result.stdout, r"20 files .*upload failed")
+        self.assertIn("ezproton last backup", result.stdout)
+        out = self.ok("last", "backup").stdout
+        for n in range(20):
+            self.assertIn(f"f{n:02}.bad", out)
+
+
+# --------------------------------------------------------------------------------------------
 # README (issue #2)
 # --------------------------------------------------------------------------------------------
 
