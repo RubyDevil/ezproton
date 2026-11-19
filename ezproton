@@ -24,7 +24,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 VERSION = "0.1.0"
 USAGE = """Usage:
@@ -118,6 +118,8 @@ WARN_BYTES = int(float(os.environ.get("EZPROTON_WARN_GB") or 20) * 1024 ** 3)
 LOCK_RETRIES = 8
 # Downloads: how many Drive folders at once, and when a download that stopped growing is restarted.
 DOWNLOAD_WORKERS = 6
+# Moves and renames on Drive made at the same time.
+MOVE_WORKERS = 8
 STALL_TIMEOUT = float(os.environ.get("EZPROTON_STALL_TIMEOUT") or 300)
 STALL_RETRIES = 2
 UNFAMILIAR_RETRIES = 2
@@ -963,9 +965,12 @@ class Drive:
             raise DriveError(f"unexpected output from proton-drive list {path}")
 
     def create_folder(self, parent, name):
+        """Create a Drive folder. Returns its ID when proton-drive shows it (it prints the new node)."""
         result = self.run("filesystem", "create-folder", parent, name)
         if result.returncode != 0 and "already exists" not in (result.stdout + result.stderr):
             raise DriveError(f"can't create {drive_join(parent, name)} on Drive: {explain(result)}")
+        found = re.search(r"""(?m)^\s*["']?uid["']?:\s*["']([^"']+)["']""", result.stdout) if result.returncode == 0 else None
+        return found.group(1) if found else ""
 
     def mkdirs(self, path):
         """Make sure a Drive folder exists, creating each missing level."""
@@ -1090,6 +1095,27 @@ class Drive:
                 failed.append(path)
         return failed
 
+    def move(self, sources, parent):
+        """Move Drive items into a folder. Returns {source: None if moved, else why not}.
+        proton-drive checks every path first (and moves nothing if one is missing), then says
+        per item whether it moved; a name already taken in the folder is refused."""
+        result = self.run("filesystem", "move", *sources, parent)
+        lines = [line.strip() for line in result.stdout.splitlines() if line.strip().startswith(("✅", "❌"))]
+        if result.returncode == 0 and len(lines) == len(sources):
+            return {source: None if line.startswith("✅") else line.partition(": ")[2] or "not moved"
+                    for source, line in zip(sources, lines)}
+        if len(sources) == 1:
+            return {sources[0]: explain(result) if result.returncode else "not moved"}
+        out = {}
+        for source in sources:
+            out.update(self.move([source], parent))
+        return out
+
+    def rename(self, path, name):
+        """Rename a Drive item in place. Returns None, or why it failed."""
+        result = self.run("filesystem", "rename", path, name)
+        return None if result.returncode == 0 else explain(result)
+
     def restore(self, name):
         result = self.run("filesystem", "restore", drive_join("/trash", name))
         text = (result.stdout + result.stderr).strip()
@@ -1167,6 +1193,7 @@ class Local:
     type: str
     size: int = 0
     mtime_ns: int = 0
+    ino: int = 0       # inode: stays the same when the item is moved or renamed
 
 
 @dataclass
@@ -1196,7 +1223,7 @@ def scan_local(root, config, single_file=False):
             if not os.access(root, os.R_OK):
                 scan.unreadable[name] = "can't be read"
             else:
-                scan.entries[name] = Local(name, "file", info.st_size, info.st_mtime_ns)
+                scan.entries[name] = Local(name, "file", info.st_size, info.st_mtime_ns, info.st_ino)
         except OSError as error:
             scan.unreadable[name] = error.strerror
         return scan
@@ -1223,14 +1250,14 @@ def scan_local(root, config, single_file=False):
                     scan.excluded[child] = "(symlink)"
                     scan.mark_dirty(child)
                 elif entry.is_dir(follow_symlinks=False):
-                    scan.entries[child] = Local(child, "dir")
+                    scan.entries[child] = Local(child, "dir", ino=entry.inode())
                     walk(entry.path, child)
                 elif entry.is_file(follow_symlinks=False):
                     info = entry.stat(follow_symlinks=False)
                     if PROGRESS.current is not None:
                         PROGRESS.current.advance()
                     if os.access(entry.path, os.R_OK):
-                        scan.entries[child] = Local(child, "file", info.st_size, info.st_mtime_ns)
+                        scan.entries[child] = Local(child, "file", info.st_size, info.st_mtime_ns, info.st_ino)
                     else:
                         scan.unreadable[child] = "can't be read"
                         scan.mark_dirty(child)
@@ -1378,12 +1405,18 @@ class Lock:
 @dataclass
 class Action:
     op: str            # upload, upload_dir, mkdir_remote, trash_remote, download, download_dir,
-                       # mkdir_local, trash_local, conflict
-    rel: str
+                       # mkdir_local, trash_local, conflict, move_remote, move_local
+    rel: str           # moves: where the item ends up
     new: bool = True   # upload/download: a new item (not a new version / not replacing)
     count: int = 1     # files affected (for deletion counting)
     remote: Remote = None
     local: Local = None
+    # Moves only:
+    source: str = ""          # where it is now, on the side that changes
+    item: str = ""            # its path in the record of the last run
+    uid: str = ""             # move_remote: the Drive node
+    from_parent: str = ""     # move_remote: the Drive ID of the folder it's in now (for undo)
+    rename_only: bool = False # move_remote: stays in the same Drive folder, only the name changes
 
 
 @dataclass
@@ -1394,6 +1427,8 @@ class Plan:
     remote: dict = None
     notes: list = field(default_factory=list)
     unsyncable: list = field(default_factory=list)   # (rel, reason): Drive items this computer can't hold
+    state: dict = None       # the record of the last run, keyed by where things are once moves are done
+    moves: object = None     # Moves, when something was moved or renamed since the last run
 
     @property
     def deletions(self):
@@ -1410,6 +1445,8 @@ LABELS = {
     "mkdir_local": "create folder locally",
     "trash_local": "trash locally",
     "conflict": "conflict",
+    "move_remote": "move on Drive",
+    "move_local": "move locally",
 }
 
 
@@ -1425,6 +1462,238 @@ def topmost(rels):
 def count_under(rel, items):
     files = sum(1 for r, v in items.items() if is_under(r, rel) and (v.get("type") if isinstance(v, dict) else v.type) == "file")
     return max(files, 1)
+
+
+# Moves --------------------------------------------------------------------------------------
+#
+# The record of the last run says what each item was: its inode on the laptop, its node ID on
+# Drive. An item missing from its old path but found by that identity somewhere new was moved
+# or renamed, so the other side can do the same move instead of trashing it and copying it
+# again. Anything unclear (moved to two different places, moved on one side and deleted on the
+# other, a new path that's already taken, two possible matches) isn't treated as a move, and
+# the usual comparison handles it as before: the old path deleted, the new path new.
+
+
+@dataclass
+class Moves:
+    actions: list        # move_remote / move_local Actions, shallowest destination first
+    final: dict          # path in the record -> path once the moves are done
+    state: dict          # the record, keyed by those new paths
+    local_map: object    # laptop path now -> path once the moves are done
+    remote_map: object   # Drive path now -> path once the moves are done
+
+
+class _Tangled(Exception):
+    pass
+
+
+def rel_name(rel):
+    return rel.rsplit("/", 1)[-1]
+
+
+def rel_child(base, name):
+    return f"{base}/{name}" if base else name
+
+
+def find_moves(state, local, remote, local_sha1, two_way=True, banned=None):
+    """What was moved or renamed since the last run (see above), or None.
+    state: {rel: record} from the last run. local: {rel: Local} now. remote: {rel: Remote} now.
+    two_way: look for moves on Drive too (sync). For a backup, Drive is taken to match the record.
+    local_sha1(rel) hashes a laptop file. banned: (side, rel) pairs not to treat as moved."""
+    if not state:
+        return None
+    items = sorted(state, key=lambda r: (r.count("/"), r))
+    remote = remote or {}
+
+    by_ino, by_content = {}, {}
+    known_inos = {rec.get("ino") for rec in state.values() if rec.get("ino")}
+    for rel, e in local.items():
+        if e.ino:
+            by_ino.setdefault((e.type, e.ino), []).append(rel)
+        if e.type == "file" and rel not in state and e.ino not in known_inos:
+            by_content.setdefault((e.size, e.mtime_ns), []).append(rel)
+    by_uid, by_rev = {}, {}
+    if two_way:
+        for rel, r in remote.items():
+            if r.uid:
+                by_uid.setdefault(r.uid, []).append(rel)
+            if r.type == "file" and r.rev:
+                by_rev.setdefault(r.rev, []).append(rel)
+
+    def find_local(rec):
+        kind = rec.get("type")
+        if rec.get("ino"):
+            hits = by_ino.get((kind, rec["ino"]), [])
+            if len(hits) == 1:
+                e = local[hits[0]]
+                if kind == "dir" or (e.size == rec.get("size") and e.mtime_ns == rec.get("mtime_ns")):
+                    return hits[0]
+                if rec.get("sha1") and e.size == rec.get("size") and local_sha1(hits[0]) == rec["sha1"]:
+                    return hits[0]
+        if kind == "file" and rec.get("sha1"):
+            # Records from before inodes were kept: the one new file with the same size,
+            # modification time and content.
+            hits = by_content.get((rec.get("size"), rec.get("mtime_ns")), [])
+            if len(hits) == 1 and local_sha1(hits[0]) == rec["sha1"]:
+                return hits[0]
+        return None
+
+    def find_remote(rec):
+        kind = rec.get("type")
+        for key, index in ((rec.get("uid"), by_uid), (rec.get("rev") if kind == "file" else None, by_rev)):
+            hits = [q for q in index.get(key, []) if remote[q].type == kind] if key else []
+            if len(hits) == 1:
+                return hits[0]
+        return None
+
+    def place(banned):
+        """Where each recorded item is now on each side (None: not there), and which were moved."""
+        lpos, rpos, lmoved, rmoved = {}, {}, set(), set()
+        for p in items:
+            rec, parent, name = state[p], parent_rel(p), rel_name(p)
+            kind = rec.get("type")
+            for side, pos, moved, view, find in (("L", lpos, lmoved, local, find_local),
+                                                  ("R", rpos, rmoved, remote, find_remote)):
+                base = pos.get(parent, parent) if parent else ""
+                expected = None if base is None else rel_child(base, name)
+                if side == "R" and not two_way:
+                    pos[p] = expected
+                    continue
+                here = expected if expected is not None and expected in view and view[expected].type == kind else None
+                if here is None and (side, p) not in banned:
+                    here = find(rec)
+                    if here is not None:
+                        moved.add(p)
+                pos[p] = here
+        # Two items found in one place: whichever of them was "found by identity" isn't trusted.
+        doubtful = set()
+        for side, pos, moved in (("L", lpos, lmoved), ("R", rpos, rmoved)):
+            owners = {}
+            for p, q in pos.items():
+                if q is not None:
+                    owners.setdefault(q, []).append(p)
+            for q, ps in owners.items():
+                if len(ps) > 1:
+                    doubtful.update((side, p) for p in ps if p in moved)
+        return lpos, rpos, lmoved, rmoved, doubtful
+
+    def settle(lpos, rpos, how):
+        """Paths once the moves are done, for the record and for each side."""
+        lowner = {q: p for p, q in lpos.items() if q is not None}
+        rowner = {q: p for p, q in rpos.items() if q is not None}
+        final, busy, lcache, rcache = {}, set(), {}, {}
+
+        def fin(p):
+            if p == "" or p not in state:
+                return p
+            if p in final:
+                return final[p]
+            if p in busy:
+                raise _Tangled()
+            busy.add(p)
+            h = how.get(p)
+            if h in ("L", "both"):
+                q = lpos[p]
+                f = rel_child(map_l(parent_rel(q)), rel_name(q))
+            elif h == "R":
+                q = rpos[p]
+                f = rel_child(map_r(parent_rel(q)), rel_name(q))
+            else:
+                f = rel_child(fin(parent_rel(p)), rel_name(p))
+            busy.discard(p)
+            final[p] = f
+            return f
+
+        def mapper(owner, cache):
+            def map_any(q):
+                if q == "":
+                    return ""
+                if q not in cache:
+                    cache[q] = fin(owner[q]) if q in owner else rel_child(map_any(parent_rel(q)), rel_name(q))
+                return cache[q]
+            return map_any
+
+        map_l, map_r = mapper(lowner, lcache), mapper(rowner, rcache)
+        for p in items:
+            fin(p)
+        return final, map_l, map_r
+
+    banned = set(banned or ())
+    for _ in range(50):
+        lpos, rpos, lmoved, rmoved, doubtful = place(banned)
+        if doubtful:
+            banned |= doubtful
+            continue
+        how, unclear = {}, set()
+        for p in items:
+            ml, mr = p in lmoved, p in rmoved
+            if ml and mr:
+                if lpos[p] == rpos[p]:
+                    how[p] = "both"
+                else:
+                    unclear |= {("L", p), ("R", p)}
+            elif ml:
+                if rpos[p] is None:
+                    unclear.add(("L", p))   # moved on the laptop, deleted on Drive: keep it as new
+                else:
+                    how[p] = "L"
+            elif mr:
+                if lpos[p] is None:
+                    unclear.add(("R", p))
+                else:
+                    how[p] = "R"
+        if unclear:
+            banned |= unclear
+            continue
+        if not how:
+            return None
+        try:
+            final, map_l, map_r = settle(lpos, rpos, how)
+            # Nothing may end up where something else is.
+            clashes = set()
+            for views in ((final[p] for p in items), (map_l(q) for q in local), (map_r(q) for q in remote)):
+                seen = set()
+                for f in views:
+                    (clashes.add(f) if f in seen else seen.add(f))
+        except (_Tangled, RecursionError):
+            return None
+        if clashes:
+            culprits = {p for p in how if any(is_under(c, final[p]) for c in clashes)}
+            if not culprits:
+                return None
+            banned |= {(side, p) for p in culprits for side in ("L", "R")}
+            continue
+        break
+    else:
+        return None
+
+    actions = []
+    for p in items:
+        h = how.get(p)
+        if h == "L":
+            src = rpos[p]
+            mapped_parent = map_r(parent_rel(src))
+            if rel_child(mapped_parent, rel_name(src)) == final[p]:
+                continue
+            r = remote.get(src)
+            actions.append(Action("move_remote", final[p], count=0, source=src, item=p,
+                                  uid=(r.uid if r else "") or state[p].get("uid", ""),
+                                  rename_only=mapped_parent == parent_rel(final[p])))
+        elif h == "R":
+            src = lpos[p]
+            if rel_child(map_l(parent_rel(src)), rel_name(src)) == final[p]:
+                continue
+            actions.append(Action("move_local", final[p], count=0, source=src, item=p))
+    if not actions and all(final[p] == p for p in items):
+        return None
+    actions.sort(key=lambda a: (a.rel.count("/"), a.rel))
+    new_state = {final[p]: state[p] for p in items}
+    return Moves(actions, final, new_state, map_l, map_r)
+
+
+def remap(items, mapping):
+    """{rel: Local or Remote} keyed by where each will be once the moves are done."""
+    return {mapping(rel): replace(item, rel=mapping(rel)) for rel, item in items.items()}
 
 
 # Backup planning ----------------------------------------------------------------------------
@@ -1448,6 +1717,9 @@ def plan_backup(entry, config, drive):
             remote = {k: v for k, v in remote.items() if k == entry.name}
         plan.remote = remote
     local = scan.entries
+    if manifest and not single:
+        manifest, remote = backup_moves(plan, entry, manifest, local, remote, drive)
+    plan.state = manifest
 
     def protected(rel):
         """Items that must not be trashed: unreadable ones, or folders holding one."""
@@ -1498,6 +1770,52 @@ def plan_backup(entry, config, drive):
     return plan
 
 
+def backup_moves(plan, entry, manifest, local, remote, drive):
+    """Items moved or renamed on the laptop since the last backup are moved on Drive too.
+    Each one's Drive copy is looked up first: if it's not there any more, it's uploaded instead.
+    Returns the manifest and the Drive listing (mirror mode) as they'll be after the moves."""
+    hashes = {}
+
+    def local_sha1(rel):
+        if rel not in hashes:
+            try:
+                hashes[rel] = sha1_of(os.path.join(entry.local, rel))
+            except OSError:
+                hashes[rel] = None
+        return hashes[rel]
+
+    banned, found = set(), {}
+    for _ in range(20):
+        moves = find_moves(manifest, local, remote, local_sha1, two_way=False, banned=banned)
+        if not moves:
+            return manifest, remote
+        todo = [a.source for a in moves.actions if a.source not in found]
+        if todo:
+            with concurrent.futures.ThreadPoolExecutor(LIST_WORKERS) as pool:
+                paths = [drive_join(entry.remote, *source.split("/")) for source in todo]
+                found.update(zip(todo, pool.map(drive.info, paths)))
+        missing = set()
+        for action in moves.actions:
+            node = found.get(action.source)
+            wanted = "folder" if manifest[action.item].get("type") == "dir" else "file"
+            if node is None or node.get("type") != wanted:
+                missing.add(("L", action.item))
+        if not missing:
+            break
+        banned |= missing
+    else:
+        return manifest, remote
+    for action in moves.actions:
+        node = found[action.source]
+        action.uid, action.from_parent = node.get("uid", ""), node.get("parentUid", "")
+    plan.moves = moves
+    if remote is not None:
+        remote = remap(remote, moves.remote_map)
+        plan.remote = remote
+    plan.actions.extend(moves.actions)
+    return moves.state, remote
+
+
 # Sync planning ------------------------------------------------------------------------------
 
 
@@ -1510,7 +1828,8 @@ def plan_sync(entry, config, drive):
     state = load_state(entry)
     if state is None:
         warn_big_first_sync(entry, scan)
-    if drive.info(entry.remote) is None:
+    root = drive.info(entry.remote)
+    if root is None:
         if state:
             raise EzError(
                 f"the Drive folder {entry.remote} for {show(entry.local)} is missing. ezproton won't treat that as "
@@ -1549,9 +1868,38 @@ def plan_sync(entry, config, drive):
             mark_dirty(rel)
         elif not any(is_under(rel, other) for other, _ in plan.unsyncable):
             remote[rel] = r
-    plan.remote = remote
     state = state or {}
     local = scan.entries
+    physical = {}   # laptop path once moves are done -> where it is now, for hashing
+    hashes = {}
+
+    def local_sha1(rel):
+        rel = physical.get(rel, rel)
+        if rel not in hashes:
+            try:
+                hashes[rel] = sha1_of(os.path.join(entry.local, rel))
+            except OSError:
+                hashes[rel] = None
+        return hashes[rel]
+
+    moves = find_moves(state, local, remote, local_sha1)
+    if moves:
+        original_remote = remote
+        state, local, remote = moves.state, remap(local, moves.local_map), remap(remote, moves.remote_map)
+        physical = {moves.local_map(rel): rel for rel in scan.entries}
+        scan.entries = local
+        scan.unreadable = {moves.local_map(r): why for r, why in scan.unreadable.items()}
+        scan.excluded = {moves.local_map(r): why for r, why in scan.excluded.items()}
+        scan.dirty = {moves.local_map(r) for r in scan.dirty}
+        remote_dirty = {moves.remote_map(r) for r in remote_dirty}
+        root_uid = (root or {}).get("uid", "")
+        for action in moves.actions:
+            if action.op == "move_remote":
+                parent = parent_rel(action.source)
+                action.from_parent = original_remote[parent].uid if parent else root_uid
+        plan.moves = moves
+    plan.state = state
+    plan.remote = remote
 
     def protected(rel):
         return any(is_under(rel, bad) or is_under(bad, rel) for bad in scan.unreadable)
@@ -1563,16 +1911,6 @@ def plan_sync(entry, config, drive):
     def remote_changed(rel):
         s, r = state.get(rel), remote.get(rel)
         return r is not None and (s is None or s.get("rev") != r.rev)
-
-    hashes = {}
-
-    def local_sha1(rel):
-        if rel not in hashes:
-            try:
-                hashes[rel] = sha1_of(os.path.join(entry.local, rel))
-            except OSError:
-                hashes[rel] = None
-        return hashes[rel]
 
     actions, trash_remote, trash_local = [], [], []
     names = sorted(set(local) | set(remote) | set(state))
@@ -1671,6 +2009,8 @@ def plan_sync(entry, config, drive):
 
     actions = compact("mkdir_remote", "upload_dir", "upload", scan.dirty, local)
     actions = compact("mkdir_local", "download_dir", "download", remote_dirty, remote)
+    if moves:
+        plan.actions.extend(moves.actions)
     plan.actions.extend(actions)
     return plan
 
@@ -1709,6 +2049,8 @@ class Outcome:
     trashed_remote: int = 0
     trashed_local: int = 0
     conflicts: int = 0
+    moved_remote: int = 0
+    moved_local: int = 0
     skipped: list = field(default_factory=list)   # "path (reason)"
     failed: list = field(default_factory=list)
 
@@ -1724,13 +2066,181 @@ class Outcome:
                 handle.write(json.dumps(item) + "\n")
 
 
+def run_moves(plan, drive, outcome, drive_path, local_path, folder_uid, taken_on_drive, settled):
+    """Make the planned moves, shallowest destination first: on Drive by node ID, several at a
+    time; on the laptop one by one. A move that fails, and any move inside it, is left for the
+    next run. Returns the moves that weren't made. `settled` gets the id() of each move that was
+    made or given up, so an interrupted run knows which ones never happened."""
+    moves = [a for a in plan.actions if a.op in ("move_remote", "move_local")]
+    if not moves:
+        return []
+    failed, blocked, done_local = [], [], []
+
+    def give_up(action, why):
+        settled.add(id(action))
+        failed.append(action)
+        blocked.extend([action.rel, action.source])
+        where = "on Drive" if action.op == "move_remote" else "on the laptop"
+        outcome.failed.append(f"{show(local_path(action.rel))} (not moved {where}: {why}; "
+                              "it will be tried again next run)")
+
+    def now_at(source):
+        """Where a laptop item is now, after the moves made so far."""
+        best = None
+        for src, dst in done_local:
+            if is_under(source, src) and (best is None or len(src) > len(best[0])):
+                best = (src, dst)
+        return source if best is None else best[1] + source[len(best[0]):]
+
+    def drive_target(action):
+        parent = parent_rel(action.rel)
+        uid = folder_uid(parent)
+        if uid:
+            return f"{DRIVE_ROOT}/{uid}"
+        path = drive_path(parent)
+        missing = []
+        while path.count("/") > 1 and drive.info(path) is None:
+            missing.append(path)
+            path = path.rsplit("/", 1)[0]
+        for folder in reversed(missing):
+            parent_path, _, name = folder.rpartition("/")
+            drive.create_folder(parent_path, name.replace("\\/", "/"))
+            outcome.add({"op": "mkdir_remote", "remote": folder})
+        return drive_path(parent)
+
+    def drive_one(action, target):
+        node = f"{DRIVE_ROOT}/{action.uid}"
+        old, new = rel_name(action.source), rel_name(action.rel)
+        steps = ([] if action.rename_only else ["move"]) + (["rename"] if old != new else [])
+        if len(steps) == 2 and taken_on_drive(rel_child(parent_rel(action.rel), old)):
+            steps.reverse()   # the old name is taken where it's going: rename it first
+        done = []
+        for step in steps:
+            why = drive.move([node], target)[node] if step == "move" else drive.rename(node, new)
+            if why:
+                for undo in reversed(done):   # put it back as it was
+                    if undo == "rename":
+                        drive.rename(node, old)
+                    elif action.from_parent:
+                        drive.move([node], f"{DRIVE_ROOT}/{action.from_parent}")
+                return why
+            done.append(step)
+        return None
+
+    with PROGRESS.phase("Moving", total=len(moves), unit="items") as phase:
+        levels = {}
+        for action in moves:
+            levels.setdefault(action.rel.count("/"), []).append(action)
+        for depth in sorted(levels):
+            level = levels[depth]
+            # Drive: moves that only change folder go in one call per folder.
+            jobs, batches = [], {}
+            for action in (a for a in level if a.op == "move_remote"):
+                if any(is_under(action.rel, b) or is_under(action.source, b) for b in blocked):
+                    give_up(action, "a move it depends on failed")
+                    phase.advance()
+                    continue
+                if not action.uid:
+                    give_up(action, "its Drive ID is unknown")
+                    phase.advance()
+                    continue
+                try:
+                    target = None if action.rename_only else drive_target(action)
+                except DriveError as error:
+                    give_up(action, str(error))
+                    phase.advance()
+                    continue
+                if not action.rename_only and rel_name(action.source) == rel_name(action.rel):
+                    batches.setdefault(target, []).append(action)
+                else:
+                    jobs.append(([action], target))
+            jobs.extend((group, target) for target, group in batches.items())
+
+            def run_job(job):
+                group, target = job
+                if len(group) == 1 and (group[0].rename_only or rel_name(group[0].source) != rel_name(group[0].rel)):
+                    return {group[0].uid: drive_one(group[0], target)}
+                results = drive.move([f"{DRIVE_ROOT}/{a.uid}" for a in group], target)
+                return {a.uid: results.get(f"{DRIVE_ROOT}/{a.uid}") for a in group}
+
+            if jobs:
+                with concurrent.futures.ThreadPoolExecutor(MOVE_WORKERS) as pool:
+                    for (group, target), results in zip(jobs, pool.map(run_job, jobs)):
+                        for action in group:
+                            phase.advance()
+                            why = results.get(action.uid)
+                            if why:
+                                give_up(action, why)
+                                continue
+                            settled.add(id(action))
+                            outcome.moved_remote += 1
+                            outcome.add({"op": "move_remote", "uid": action.uid, "remote": drive_path(action.rel),
+                                         "from_parent": "" if action.rename_only else action.from_parent,
+                                         "from_name": rel_name(action.source)})
+            # The laptop.
+            for action in (a for a in level if a.op == "move_local"):
+                phase.advance()
+                if any(is_under(action.rel, b) or is_under(action.source, b) for b in blocked):
+                    give_up(action, "a move it depends on failed")
+                    continue
+                source, target = local_path(now_at(action.source)), local_path(action.rel)
+                if not os.path.lexists(source):
+                    give_up(action, f"{show(source)} is no longer there")
+                    continue
+                if os.path.lexists(target):
+                    give_up(action, "something is already there")
+                    continue
+                try:
+                    missing, folder = [], os.path.dirname(target)
+                    while not os.path.isdir(folder):
+                        missing.append(folder)
+                        folder = os.path.dirname(folder)
+                    for folder in reversed(missing):
+                        os.mkdir(folder)
+                        outcome.add({"op": "mkdir_local", "local": folder})
+                    os.rename(source, target)
+                except OSError as error:
+                    give_up(action, local_problem(error))
+                    continue
+                settled.add(id(action))
+                done_local.append((action.source, action.rel))
+                outcome.moved_local += 1
+                outcome.add({"op": "move_local", "from": source, "to": target})
+    return failed
+
+
+def unsettled_moves(plan, settled):
+    return [a for a in plan.actions if a.op in ("move_remote", "move_local") and id(a) not in settled]
+
+
+def undo_moves(plan, failed, state, original):
+    """After moves that failed: their part of the record goes back to how it was. Returns the
+    paths (in both forms) that nothing else should touch this run."""
+    if not failed:
+        return []
+    targets = {action.rel for action in failed}
+    blocked = list(targets)
+    for item, now in plan.moves.final.items():
+        path = now
+        while path not in targets and path:
+            path = parent_rel(path)
+        if path in targets:
+            state.pop(now, None)
+            if item in original:
+                state[item] = original[item]
+            blocked.append(item)
+    return blocked
+
+
 def run_backup(plan, config, drive, outcome):
     entry = plan.entry
     single = os.path.isfile(entry.local) and not os.path.isdir(entry.local)
     local_base = os.path.dirname(entry.local) if single else entry.local
     remote_base = config.backup_root if single else entry.remote
     scan = plan.scan
-    manifest = load_state(entry) or {}
+    original = load_state(entry) or {}
+    manifest = dict(plan.state) if plan.state is not None else original
+    settled = set()
     confirmed = {}   # rel -> manifest record for items now known to be on Drive
     unconfirmed = set()
     actions = plan.actions
@@ -1748,9 +2258,10 @@ def run_backup(plan, config, drive, outcome):
         new = {}
         for rel, item in scan.entries.items():
             if rel in confirmed:
-                new[rel] = confirmed[rel]
+                new[rel] = dict(confirmed[rel], ino=item.ino)
             elif rel in manifest:
-                new[rel] = {"type": "dir"} if item.type == "dir" else manifest[rel]
+                new[rel] = {"type": "dir"} if item.type == "dir" else dict(manifest[rel])
+                new[rel]["ino"] = item.ino
         # Anything not confirmed as trashed stays on record, so a deletion that didn't happen
         # (interrupted, or the trash call failed) is tried again next run.
         for rel, record in manifest.items():
@@ -1764,6 +2275,14 @@ def run_backup(plan, config, drive, outcome):
         root_existed = drive.info(remote_base) is not None if not single else True
         if not whole and not single:
             drive.mkdirs(remote_base)
+
+        # Moves and renames first; anything inside one that fails waits for the next run.
+        failed_moves = run_moves(plan, drive, outcome, rpath, lambda rel: rel_join(local_base, rel), lambda rel: None,
+                                 lambda rel: rel in manifest or rel in (plan.remote or {}), settled)
+        if failed_moves:
+            blocked = undo_moves(plan, failed_moves, manifest, original)
+            actions = [a for a in actions if a.op not in ("move_remote", "move_local")
+                       and not any(is_under(a.rel, b) for b in blocked)]
 
         # Folders first, top-down.
         for action in sorted((a for a in actions if a.op == "mkdir_remote"), key=lambda a: a.rel.count("/")):
@@ -1897,6 +2416,7 @@ def run_backup(plan, config, drive, outcome):
             trashing.advance(len(targets))
             trashing.finish()
     except BaseException:
+        undo_moves(plan, unsettled_moves(plan, settled), manifest, original)
         save_manifest()
         raise
     save_manifest()
@@ -1906,9 +2426,15 @@ def run_sync(plan, config, drive, outcome):
     entry = plan.entry
     base = entry.local
     remote = plan.remote or {}
-    state = load_state(entry) or {}
+    original = load_state(entry) or {}
+    state = plan.state if plan.state is not None else original
     new_state = dict(state)
     written = set()
+    blocked = []
+    settled = set()
+
+    def is_blocked(rel):
+        return any(is_under(rel, b) for b in blocked)
     scan = plan.scan
     tmp_root = os.path.join(base, TMP_NAME)
     actions = plan.actions
@@ -1925,6 +2451,11 @@ def run_sync(plan, config, drive, outcome):
         return rel_join(base, rel)
 
     def remember(rel, record):
+        if "ino" not in record:
+            try:
+                record["ino"] = os.lstat(lpath(rel)).st_ino
+            except OSError:
+                pass
         new_state[rel] = record
         written.add(rel)
 
@@ -1934,14 +2465,26 @@ def run_sync(plan, config, drive, outcome):
         written.add(rel)
 
     try:
+        # 0. Moves and renames.
+        failed_moves = run_moves(plan, drive, outcome, rpath, lpath,
+                                 lambda rel: remote[rel].uid if rel in remote and remote[rel].type == "dir" else None,
+                                 lambda rel: rel in remote, settled)
+        if failed_moves:
+            blocked = undo_moves(plan, failed_moves, new_state, original)
+            state = dict(new_state)
+            actions = [a for a in actions if not is_blocked(a.rel) and a.op not in ("move_remote", "move_local")]
+
         # 1. Folders.
         if any(a.op == "mkdir_remote" and a.rel == "" for a in actions):
             drive.mkdirs(entry.remote)
         for action in sorted((a for a in actions if a.op == "mkdir_remote" and a.rel), key=lambda a: a.rel.count("/")):
-            if drive.info(rpath(action.rel)) is None:
-                drive.create_folder(rpath(parent_rel(action.rel)), os.path.basename(action.rel))
+            node = drive.info(rpath(action.rel))
+            if node is None:
+                uid = drive.create_folder(rpath(parent_rel(action.rel)), os.path.basename(action.rel))
                 outcome.add({"op": "mkdir_remote", "remote": rpath(action.rel)})
-            remember(action.rel, {"type": "dir"})
+            else:
+                uid = node.get("uid", "")
+            remember(action.rel, {"type": "dir", "uid": uid})
         for action in sorted((a for a in actions if a.op == "mkdir_local"), key=lambda a: a.rel.count("/")):
             if not os.path.isdir(lpath(action.rel)):
                 try:
@@ -1950,7 +2493,7 @@ def run_sync(plan, config, drive, outcome):
                     outcome.skipped.append(f"{show(lpath(action.rel))} (couldn't create the folder: {local_problem(error)})")
                     continue
                 outcome.add({"op": "mkdir_local", "local": lpath(action.rel)})
-            remember(action.rel, {"type": "dir"})
+            remember(action.rel, {"type": "dir", "uid": action.remote.uid if action.remote else ""})
 
         # 2. Conflicts: the laptop copy is renamed and uploaded; the Drive copy is downloaded.
         uploads = [(a.rel, a.local, a.new) for a in actions if a.op == "upload"]
@@ -2039,21 +2582,24 @@ def run_sync(plan, config, drive, outcome):
                         seen[f"{parent}/{name}" if parent else name] = node
             new_folders = {rel: rpath(rel) for kind, rel, _, _ in uploaded if kind == "dir"}
             checked = drive.walk(new_folders, label="Checking uploads") if new_folders else {}
+            with concurrent.futures.ThreadPoolExecutor(LIST_WORKERS) as pool:
+                folder_ids = dict(zip(new_folders, pool.map(lambda path: (drive.info(path) or {}).get("uid", ""),
+                                                            new_folders.values())))
             trees = {rel: {key[len(rel) + 1:]: r for key, r in checked.items() if key.startswith(rel + "/")}
                      for rel in new_folders}
             for kind, rel, data, is_new in uploaded:
                 if kind == "dir":
-                    remember(rel, {"type": "dir"})
+                    remember(rel, {"type": "dir", "uid": folder_ids.get(rel, "")})
                     tree = trees.get(rel, {})
                     for sub, r in tree.items():
                         full = f"{rel}/{sub}"
                         if r.type == "dir":
-                            remember(full, {"type": "dir"})
+                            remember(full, {"type": "dir", "uid": r.uid})
                         elif full in data:
                             item, digest = data[full]
                             if r.sha1 == digest and stat_matches(lpath(full), item.size, item.mtime_ns):
                                 remember(full, {"type": "file", "size": item.size, "mtime_ns": item.mtime_ns,
-                                                "sha1": digest, "rev": r.rev})
+                                                "sha1": digest, "rev": r.rev, "uid": r.uid})
                     outcome.uploaded += len(data)
                     outcome.add({"op": "upload_new", "remote": rpath(rel), "dir": True})
                     continue
@@ -2066,7 +2612,7 @@ def run_sync(plan, config, drive, outcome):
                                         "remote": rpath(rel), "sha1": digest})
                 if remote_sha1 == digest and stat_matches(lpath(rel), item.size, item.mtime_ns):
                     remember(rel, {"type": "file", "size": item.size, "mtime_ns": item.mtime_ns,
-                                   "sha1": digest, "rev": rev.get("uid", "")})
+                                   "sha1": digest, "rev": rev.get("uid", ""), "uid": node.get("uid", "")})
                 else:
                     # It changed while uploading: forget it, so the next run compares both sides again.
                     forget(rel)
@@ -2137,13 +2683,13 @@ def run_sync(plan, config, drive, outcome):
                     except OSError as error:
                         outcome.skipped.append(f"{show(target)} (not downloaded: {local_problem(error)})")
                         continue
-                    remember(action.rel, {"type": "dir"})
+                    remember(action.rel, {"type": "dir", "uid": action.remote.uid if action.remote else ""})
                     count = 0
                     for rel, r in remote.items():
                         if not is_under(rel, action.rel) or rel == action.rel:
                             continue
                         if r.type == "dir":
-                            remember(rel, {"type": "dir"})
+                            remember(rel, {"type": "dir", "uid": r.uid})
                             continue
                         path = lpath(rel)
                         if not os.path.isfile(path):
@@ -2155,7 +2701,7 @@ def run_sync(plan, config, drive, outcome):
                                 pass
                         info = os.stat(path)
                         remember(rel, {"type": "file", "size": info.st_size, "mtime_ns": info.st_mtime_ns,
-                                       "sha1": r.sha1, "rev": r.rev})
+                                       "sha1": r.sha1, "rev": r.rev, "uid": r.uid, "ino": info.st_ino})
                         count += 1
                     outcome.downloaded += count
                     outcome.add({"op": "download_new", "local": target, "dir": True})
@@ -2205,28 +2751,40 @@ def run_sync(plan, config, drive, outcome):
         if trashing:
             trashing.finish()
     except BaseException:
+        # Moves that never happened mustn't be on record as done.
+        undo_moves(plan, unsettled_moves(plan, settled), new_state, original)
         save_state(entry, new_state)
         raise
 
-    # 6. Everything that was already in sync is remembered as it is now.
+    # 6. Everything that was already in sync is remembered as it is now, with the inode and
+    #    Drive ID that let the next run recognise it if it's moved.
     for rel, item in scan.entries.items():
         r = remote.get(rel)
-        if rel in written or r is None or r.type != item.type:
+        if r is None or r.type != item.type or is_blocked(rel):
             continue
+        if rel in written:
+            record = new_state.get(rel)
+            if record is not None and not record.get("uid") and r.uid:
+                record["uid"] = r.uid
+            continue
+        ids = {"uid": r.uid, "ino": item.ino}
         if item.type == "dir":
-            new_state[rel] = {"type": "dir"}
+            new_state[rel] = {"type": "dir", **ids}
             continue
         old = state.get(rel)
         if old and old.get("size") == item.size and old.get("mtime_ns") == item.mtime_ns and old.get("rev") == r.rev:
+            if any(old.get(key) != value for key, value in ids.items()):
+                new_state[rel] = dict(old, **ids)
             continue
         if not stat_matches(lpath(rel), item.size, item.mtime_ns):
             continue
         if old and old.get("sha1") and old.get("sha1") == r.sha1:
-            new_state[rel] = dict(old, size=item.size, mtime_ns=item.mtime_ns, rev=r.rev)
+            new_state[rel] = dict(old, size=item.size, mtime_ns=item.mtime_ns, rev=r.rev, **ids)
         elif r.sha1 and sha1_of(lpath(rel)) == r.sha1:
-            new_state[rel] = {"type": "file", "size": item.size, "mtime_ns": item.mtime_ns, "sha1": r.sha1, "rev": r.rev}
+            new_state[rel] = {"type": "file", "size": item.size, "mtime_ns": item.mtime_ns, "sha1": r.sha1,
+                              "rev": r.rev, **ids}
     for rel in state:
-        if rel in written or rel in scan.entries or rel in remote:
+        if rel in written or rel in scan.entries or rel in remote or is_blocked(rel):
             continue
         if not any(is_under(rel, bad) or is_under(bad, rel) for bad in scan.unreadable):
             new_state.pop(rel, None)
@@ -2273,7 +2831,8 @@ def place_download(action, fetched, path, outcome, remember, ok):
         outcome.add({"op": "download_new", "local": path, "size": info.st_size,
                                 "mtime_ns": info.st_mtime_ns})
     rel = action.rel
-    remember(rel, {"type": "file", "size": info.st_size, "mtime_ns": info.st_mtime_ns, "sha1": r.sha1, "rev": r.rev})
+    remember(rel, {"type": "file", "size": info.st_size, "mtime_ns": info.st_mtime_ns, "sha1": r.sha1, "rev": r.rev,
+                   "uid": r.uid, "ino": info.st_ino})
 
 
 def local_problem(error):
@@ -2346,6 +2905,8 @@ def write_record(entry, result, started, outcome, drive, prev_state, message="")
         "trashed_remote": outcome.trashed_remote,
         "trashed_local": outcome.trashed_local,
         "conflicts": outcome.conflicts,
+        "moved_remote": outcome.moved_remote,
+        "moved_local": outcome.moved_local,
         "skipped": outcome.skipped,
         "failed": outcome.failed,
         "actions": len(outcome.journal),
@@ -2397,7 +2958,7 @@ def select(config, kind, paths):
 
 
 EXAMPLES = 5
-KIND_ORDER = ("conflict", "trash on Drive", "trash locally", "upload", "upload (new version)",
+KIND_ORDER = ("conflict", "move on Drive", "move locally", "trash on Drive", "trash locally", "upload", "upload (new version)",
               "download", "download (replace)", "create folder on Drive", "create folder locally")
 
 
@@ -2415,6 +2976,9 @@ def plan_lines(plan):
             if not inside:
                 kind = "create folder on Drive" if action.op == "upload_dir" else "create folder locally"
                 lines.append((kind, show(rel_join(base, action.rel)), None, 0))
+            continue
+        if action.op in ("move_remote", "move_local"):
+            lines.append((kind, f"{show(rel_join(base, action.source))} → {show(rel_join(base, action.rel))}", None, 0))
             continue
         if action.op in ("upload", "download") and not action.new:
             kind += " (new version)" if action.op == "upload" else " (replace)"
@@ -2455,6 +3019,8 @@ def print_plan(plan, config, full=False):
                 amount = plural(count, "item") + (f" ({plural(files, 'file')})" if files != count else "")
             elif kind.startswith("create folder"):
                 amount = plural(count, "folder")
+            elif kind.startswith("move"):
+                amount = plural(count, "item")
             else:
                 amount = plural(count, "file")
             if sizes:
@@ -2617,6 +3183,10 @@ def describe(outcome, kind):
         parts.append(f"{plural(outcome.uploaded, 'file')} uploaded")
     if outcome.downloaded:
         parts.append(f"{outcome.downloaded} downloaded")
+    if outcome.moved_remote:
+        parts.append(f"{outcome.moved_remote} moved on Drive")
+    if outcome.moved_local:
+        parts.append(f"{outcome.moved_local} moved on the laptop")
     if outcome.conflicts:
         parts.append(plural(outcome.conflicts, "conflict"))
     if outcome.trashed_remote:
@@ -2808,7 +3378,8 @@ def cmd_last(kind, paths, show_log):
             print(f"  {record['message']}")
         outcome = Outcome(uploaded=record["uploaded"], downloaded=record["downloaded"],
                           trashed_remote=record["trashed_remote"], trashed_local=record["trashed_local"],
-                          conflicts=record["conflicts"])
+                          conflicts=record["conflicts"], moved_remote=record.get("moved_remote", 0),
+                          moved_local=record.get("moved_local", 0))
         print(f"  {describe(outcome, entry.kind)}")
         for line in record.get("skipped", []) + record.get("failed", []):
             print(f"  {YELLOW}skipped: {line}{RESET}")
@@ -2935,6 +3506,18 @@ def undo_record(entry, record, journal, drive):
                     os.rmdir(item["local"])
                 except OSError:
                     pass
+            elif op == "move_local":
+                if os.path.lexists(item["from"]):
+                    leftovers.append(f"{show(item['from'])} exists again, so {show(item['to'])} stays where it is")
+                elif not os.path.lexists(item["to"]):
+                    leftovers.append(f"{show(item['to'])} is no longer there, so it wasn't moved back")
+                else:
+                    os.makedirs(os.path.dirname(item["from"]), exist_ok=True)
+                    os.rename(item["to"], item["from"])
+            elif op == "move_remote":
+                message = undo_move_remote(item, drive)
+                if message:
+                    leftovers.append(message)
             elif op == "rename_local":
                 if os.path.lexists(item["from"]):
                     leftovers.append(f"{show(item['from'])} exists, so {show(item['to'])} keeps its conflict name")
@@ -2944,6 +3527,23 @@ def undo_record(entry, record, journal, drive):
             leftovers.append(f"{item.get('local') or item.get('remote') or item.get('from')}: {error}")
     undoing.finish()
     return leftovers
+
+
+def undo_move_remote(item, drive):
+    """Move a Drive item back to the folder and name it had before the run."""
+    node_path = f"{DRIVE_ROOT}/{item['uid']}"
+    node = drive.info(node_path)
+    if node is None or node.get("trashTime"):
+        return f"{item['remote']} on Drive is gone, so it wasn't moved back"
+    if item.get("from_parent") and node.get("parentUid") != item["from_parent"]:
+        why = drive.move([node_path], f"{DRIVE_ROOT}/{item['from_parent']}")[node_path]
+        if why:
+            return f"{item['remote']} on Drive couldn't be moved back: {why}"
+    if (node.get("name") or {}).get("value") != item["from_name"]:
+        why = drive.rename(node_path, item["from_name"])
+        if why:
+            return f"{item['remote']} on Drive couldn't get its old name {item['from_name']} back: {why}"
+    return None
 
 
 def undo_trash_remote(item, drive, cache):
