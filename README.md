@@ -252,6 +252,7 @@ Each run, for each backup folder:
 | New file | Uploaded |
 | Changed file (different size or modification time) | Uploaded as a new version. Drive keeps the old versions. |
 | Unchanged file | Nothing. It isn't read again. |
+| Moved or renamed file or folder | Moved or renamed on Drive too, so nothing is uploaded again (see [Moves and renames](#moves-and-renames)) |
 | Deleted file or folder | Moved to Drive's trash. In `own` mode, only if ezproton uploaded it. |
 | File that now matches an `exclude` rule | Moved to Drive's trash, because it's no longer part of the backup |
 | File that can't be read | Skipped and reported. The copy already on Drive is kept. |
@@ -277,6 +278,7 @@ the laptop and Drive against that memory:
 | Deleted on the laptop | Moved to Drive's trash |
 | Deleted on Drive | The laptop copy is moved to the desktop trash |
 | Deleted on one side, changed on the other | The changed copy is kept and copied back |
+| Moved or renamed on one side | The same move on the other side, with nothing transferred again. A change made on the other side meanwhile still comes across, at the new path. |
 | Folder created or deleted | The same happens on the other side |
 
 - **First sync of a pair:** it only merges. Whatever is missing on either side is copied over,
@@ -294,6 +296,29 @@ the laptop and Drive against that memory:
   Drive item with a longer name (invisible characters can make a short-looking name long) is
   left out and reported each run, with a suggestion to rename it on drive.proton.me; `preview`
   lists them too. Downloading them would only hang.
+
+### Moves and renames
+
+ezproton recognises an item that was moved or renamed since the last run, and makes the same move
+on the other side instead of trashing the old path and copying everything again. Moving a folder
+is one call, whatever it holds, and doesn't count toward the deletion limit.
+
+- **How it knows:** it remembers each item's inode on the laptop (which a move or rename keeps)
+  and its node ID on Drive (which Drive keeps too). Records made by older versions have neither:
+  the next run adds them. Until then, a moved file is still recognised when exactly one new file
+  has the same size, modification time and SHA-1.
+- **A move plus an edit** on the other side: the move is made, then the edit comes across as
+  usual.
+- **Anything unclear isn't treated as a move**, and the old path counts as deleted and the new
+  one as new, just as before:
+  - moved to different places on the two sides (both copies are kept)
+  - moved on one side and deleted on the other (the moved copy is kept)
+  - the new path is already taken on the other side (a conflict, as usual)
+  - more than one file that could be the moved one
+- **A move that fails** (Drive refused it, or something appeared in the way) is reported, and
+  everything inside it waits for the next run, which tries again.
+- `preview` lists them as `move on Drive` and `move locally`. For a backup, ezproton first checks
+  that the Drive copy is still where it left it; if not, the file is uploaded as before.
 
 ---
 
@@ -318,6 +343,7 @@ sync pair it covers, using the record that run left in `~/.local/state/ezproton/
 | Downloaded a new file | Moves it to the desktop trash |
 | Moved a laptop file to the desktop trash | Restores it |
 | Created a conflict copy | Removes the extra copy on both sides, to the trashes, and restores the original names |
+| Moved or renamed something on Drive or on the laptop | Moves it back. Moves you made yourself stay as they are. |
 
 ### Restoring from Drive's trash
 

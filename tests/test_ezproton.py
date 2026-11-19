@@ -1799,6 +1799,423 @@ class SkippedSummaryTests(EzTestCase):
 
 
 # --------------------------------------------------------------------------------------------
+# Moved and renamed items (issue #20)
+# --------------------------------------------------------------------------------------------
+
+
+class MoveTestCase(EzTestCase):
+    def drive_uid(self, path):
+        with self.drive() as d:
+            node = d.resolve_live(path)
+            return node["uid"] if node else None
+
+    def drive_move(self, path, new_parent, new_name=None):
+        """Move or rename something on the fake Drive, as another device would."""
+        with self.drive() as d:
+            node = d.resolve_live(path)
+            parent = d.mkdir_path(new_parent)
+            node["parent"] = parent["uid"]
+            if new_name:
+                node["name"] = new_name
+
+    def drive_names(self, folder):
+        with self.drive() as d:
+            node = d.resolve_live(folder)
+            return sorted(c["name"] for c in d.children(node)) if node else None
+
+    def local_names(self, folder):
+        path = self.home / folder
+        return sorted(p.name for p in path.iterdir()) if path.is_dir() else None
+
+    def transfers(self):
+        return self.calls_of("upload") + self.calls_of("download")
+
+    def move_calls(self):
+        return self.calls_of("move") + self.calls_of("rename")
+
+
+class SyncMoveTests(MoveTestCase):
+    def setUp(self):
+        super().setUp()
+        self.sync("~/Music : /my-files/Music")
+        (self.home / "Music").mkdir()
+        self.remote = "/my-files/Music"
+
+    def test_file_renamed_on_the_laptop_is_renamed_on_drive(self):
+        self.mkfile("Music/a.mp3", "A")
+        self.ok("sync")
+        uid = self.drive_uid(f"{self.remote}/a.mp3")
+        os.rename(self.home / "Music/a.mp3", self.home / "Music/b.mp3")
+        self.clear_calls()
+        result = self.ok("sync")
+        self.assertEqual(self.transfers(), [])
+        self.assertEqual(self.calls_of("trash"), [])
+        self.assertEqual(len(self.calls_of("rename")), 1)
+        self.assertEqual(self.drive_names(self.remote), ["b.mp3"])
+        self.assertEqual(self.drive_uid(f"{self.remote}/b.mp3"), uid)
+        self.assertEqual(self.drive_revisions(f"{self.remote}/b.mp3"), 1)
+        self.assertEqual(self.drive_trash_names(), [])
+        self.assertIn("1 moved", result.stdout)
+        self.clear_calls()
+        self.ok("sync")
+        self.assertEqual(self.transfers() + self.move_calls() + self.calls_of("trash"), [])
+
+    def test_file_moved_into_another_folder_on_the_laptop_is_moved_on_drive(self):
+        self.mkfile("Music/a.mp3", "A")
+        self.mkfile("Music/album/b.mp3", "B")
+        self.ok("sync")
+        os.rename(self.home / "Music/a.mp3", self.home / "Music/album/a.mp3")
+        self.clear_calls()
+        self.ok("sync")
+        self.assertEqual(self.transfers(), [])
+        self.assertEqual(self.calls_of("trash"), [])
+        self.assertEqual(self.drive_names(f"{self.remote}/album"), ["a.mp3", "b.mp3"])
+        self.assertEqual(self.drive_names(self.remote), ["album"])
+
+    def test_big_folder_renamed_on_the_laptop_is_one_call_and_not_a_deletion(self):
+        self.settings(f"backup-root = {BACKUP_ROOT}\ndelete-limit = 2\n")
+        for n in range(10):
+            self.mkfile(f"Music/old/{n}.mp3", str(n))
+        self.mkfile("Music/old/deep/x.mp3", "x")
+        self.ok("sync")
+        os.rename(self.home / "Music/old", self.home / "Music/new")
+        self.clear_calls()
+        self.ok("sync")
+        self.assertEqual(self.transfers(), [])
+        self.assertEqual(self.calls_of("trash"), [])
+        self.assertEqual(len(self.move_calls()), 1)
+        self.assertEqual(self.drive_names(self.remote), ["new"])
+        self.assertEqual(self.drive_read(f"{self.remote}/new/deep/x.mp3"), "x")
+        self.clear_calls()
+        self.ok("sync")
+        self.assertEqual(self.transfers() + self.move_calls() + self.calls_of("trash"), [])
+
+    def test_folder_moved_into_a_new_folder_on_the_laptop(self):
+        self.mkfile("Music/album/1.mp3", "1")
+        self.ok("sync")
+        (self.home / "Music/2024/live").mkdir(parents=True)
+        os.rename(self.home / "Music/album", self.home / "Music/2024/live/album")
+        self.clear_calls()
+        self.ok("sync")
+        self.assertEqual(self.transfers(), [])
+        self.assertEqual(self.drive_read(f"{self.remote}/2024/live/album/1.mp3"), "1")
+        self.assertEqual(self.drive_names(self.remote), ["2024"])
+
+    def test_moved_and_renamed_at_once_on_the_laptop(self):
+        self.mkfile("Music/a.mp3", "A")
+        self.mkfile("Music/sub/a.mp3", "other A")
+        self.ok("sync")
+        os.rename(self.home / "Music/a.mp3", self.home / "Music/sub/z.mp3")
+        self.clear_calls()
+        self.ok("sync")
+        self.assertEqual(self.transfers(), [])
+        self.assertEqual(self.drive_names(f"{self.remote}/sub"), ["a.mp3", "z.mp3"])
+        self.assertEqual(self.drive_read(f"{self.remote}/sub/z.mp3"), "A")
+        self.assertEqual(self.drive_read(f"{self.remote}/sub/a.mp3"), "other A")
+
+    def test_file_renamed_on_drive_is_renamed_on_the_laptop(self):
+        self.mkfile("Music/a.mp3", "A")
+        self.ok("sync")
+        inode = (self.home / "Music/a.mp3").stat().st_ino
+        self.drive_move(f"{self.remote}/a.mp3", self.remote, "b.mp3")
+        self.clear_calls()
+        result = self.ok("sync")
+        self.assertEqual(self.transfers(), [])
+        self.assertEqual(self.local_names("Music"), ["b.mp3"])
+        self.assertEqual((self.home / "Music/b.mp3").stat().st_ino, inode)
+        self.assertEqual(self.desktop_trash(), {})
+        self.assertIn("1 moved", result.stdout)
+        self.clear_calls()
+        self.ok("sync")
+        self.assertEqual(self.transfers() + self.move_calls() + self.calls_of("trash"), [])
+
+    def test_folder_moved_on_drive_is_moved_on_the_laptop(self):
+        for n in range(5):
+            self.mkfile(f"Music/album/{n}.mp3", str(n))
+        self.ok("sync")
+        self.drive_move(f"{self.remote}/album", f"{self.remote}/2024")
+        self.clear_calls()
+        self.ok("sync")
+        self.assertEqual(self.transfers(), [])
+        self.assertEqual(self.local_names("Music"), ["2024"])
+        self.assertEqual(self.read("Music/2024/album/3.mp3"), "3")
+        self.assertEqual(self.desktop_trash(), {})
+
+    def test_moved_on_the_laptop_and_changed_on_drive_keeps_the_change(self):
+        self.mkfile("Music/a.mp3", "v1")
+        self.ok("sync")
+        os.rename(self.home / "Music/a.mp3", self.home / "Music/b.mp3")
+        self.drive_put(f"{self.remote}/a.mp3", "v2 from drive")
+        self.ok("sync")
+        self.assertEqual(self.local_names("Music"), ["b.mp3"])
+        self.assertEqual(self.read("Music/b.mp3"), "v2 from drive")
+        self.assertEqual(self.drive_names(self.remote), ["b.mp3"])
+        self.assertEqual(self.drive_read(f"{self.remote}/b.mp3"), "v2 from drive")
+
+    def test_moved_on_drive_and_changed_on_the_laptop_keeps_the_change(self):
+        self.mkfile("Music/a.mp3", "v1")
+        self.ok("sync")
+        self.drive_move(f"{self.remote}/a.mp3", f"{self.remote}/sub")
+        self.mkfile("Music/a.mp3", "v2 laptop", mtime=time.time() + 5)
+        self.ok("sync")
+        self.assertEqual(self.local_names("Music"), ["sub"])
+        self.assertEqual(self.read("Music/sub/a.mp3"), "v2 laptop")
+        self.assertEqual(self.drive_read(f"{self.remote}/sub/a.mp3"), "v2 laptop")
+
+    def test_same_move_on_both_sides_changes_nothing(self):
+        self.mkfile("Music/a.mp3", "A")
+        self.ok("sync")
+        os.rename(self.home / "Music/a.mp3", self.home / "Music/b.mp3")
+        self.drive_move(f"{self.remote}/a.mp3", self.remote, "b.mp3")
+        self.clear_calls()
+        self.ok("sync")
+        self.assertEqual(self.transfers() + self.move_calls() + self.calls_of("trash"), [])
+        self.assertEqual(self.local_names("Music"), ["b.mp3"])
+        self.clear_calls()
+        self.ok("sync")
+        self.assertEqual(self.transfers() + self.move_calls() + self.calls_of("trash"), [])
+
+    def test_different_moves_on_each_side_keep_both_copies(self):
+        self.mkfile("Music/a.mp3", "A")
+        self.ok("sync")
+        os.rename(self.home / "Music/a.mp3", self.home / "Music/laptop.mp3")
+        self.drive_move(f"{self.remote}/a.mp3", self.remote, "drive.mp3")
+        self.ok("sync")
+        self.assertEqual(self.local_names("Music"), ["drive.mp3", "laptop.mp3"])
+        self.assertEqual(self.drive_names(self.remote), ["drive.mp3", "laptop.mp3"])
+
+    def test_moved_on_the_laptop_and_deleted_on_drive_keeps_the_laptop_copy(self):
+        self.mkfile("Music/a.mp3", "A")
+        self.ok("sync")
+        os.rename(self.home / "Music/a.mp3", self.home / "Music/b.mp3")
+        self.drive_trash(f"{self.remote}/a.mp3")
+        self.ok("sync")
+        self.assertEqual(self.read("Music/b.mp3"), "A")
+        self.assertEqual(self.drive_read(f"{self.remote}/b.mp3"), "A")
+        self.assertEqual(self.desktop_trash(), {})
+
+    def test_moved_on_drive_and_deleted_on_the_laptop_keeps_the_drive_copy(self):
+        self.mkfile("Music/a.mp3", "A")
+        self.ok("sync")
+        self.drive_move(f"{self.remote}/a.mp3", self.remote, "b.mp3")
+        (self.home / "Music/a.mp3").unlink()
+        self.ok("sync")
+        self.assertEqual(self.read("Music/b.mp3"), "A")
+        self.assertEqual(self.drive_names(self.remote), ["b.mp3"])
+
+    def test_move_onto_a_name_taken_on_drive_falls_back_to_a_conflict(self):
+        self.mkfile("Music/a.mp3", "A")
+        self.ok("sync")
+        os.rename(self.home / "Music/a.mp3", self.home / "Music/b.mp3")
+        self.drive_put(f"{self.remote}/b.mp3", "new on drive")
+        self.ok("sync")
+        self.assertEqual(self.drive_read(f"{self.remote}/b.mp3"), "new on drive")
+        names = self.local_names("Music")
+        self.assertEqual(len(names), 2, names)
+        conflict = next(n for n in names if "conflict" in n)
+        self.assertEqual(self.read(f"Music/{conflict}"), "A")
+        self.assertEqual(self.drive_read(f"{self.remote}/{conflict}"), "A")
+        self.assertNotIn("a.mp3", self.drive_names(self.remote))
+
+    def test_failed_move_is_left_for_the_next_run(self):
+        self.mkfile("Music/old/1.mp3", "1")
+        self.mkfile("Music/old/2.mp3", "2")
+        self.ok("sync")
+        os.rename(self.home / "Music/old", self.home / "Music/new")
+        self.mkfile("Music/new/3.mp3", "3")
+        self.clear_calls()
+        result = self.run_ez("sync", env={"FAKE_PD_MOVE_FAIL": "1"})
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("new", result.stdout)
+        self.assertEqual(self.calls_of("upload"), [])
+        self.assertEqual(self.calls_of("trash"), [])
+        self.assertEqual(self.drive_names(self.remote), ["old"])
+        self.ok("sync")
+        self.assertEqual(self.drive_names(self.remote), ["new"])
+        self.assertEqual(self.drive_names(f"{self.remote}/new"), ["1.mp3", "2.mp3", "3.mp3"])
+        self.assertEqual(self.drive_revisions(f"{self.remote}/new/1.mp3"), 1)
+        self.assertEqual(self.drive_trash_names(), [])
+
+    def test_folder_renamed_on_the_laptop_and_file_moved_out_of_it_on_drive(self):
+        self.mkfile("Music/old/a.mp3", "A")
+        self.mkfile("Music/old/b.mp3", "B")
+        self.mkfile("Music/other/c.mp3", "C")
+        self.ok("sync")
+        os.rename(self.home / "Music/old", self.home / "Music/new")
+        self.drive_move(f"{self.remote}/old/a.mp3", f"{self.remote}/other")
+        self.clear_calls()
+        self.ok("sync")
+        self.assertEqual(self.transfers(), [])
+        self.assertEqual(self.local_names("Music/new"), ["b.mp3"])
+        self.assertEqual(self.local_names("Music/other"), ["a.mp3", "c.mp3"])
+        self.assertEqual(self.drive_names(self.remote), ["new", "other"])
+        self.assertEqual(self.drive_names(f"{self.remote}/new"), ["b.mp3"])
+
+    def test_folder_renamed_on_drive_and_file_renamed_inside_it_on_the_laptop(self):
+        self.mkfile("Music/old/a.mp3", "A")
+        self.ok("sync")
+        self.drive_move(f"{self.remote}/old", self.remote, "new")
+        os.rename(self.home / "Music/old/a.mp3", self.home / "Music/old/z.mp3")
+        self.clear_calls()
+        self.ok("sync")
+        self.assertEqual(self.transfers(), [])
+        self.assertEqual(self.local_names("Music"), ["new"])
+        self.assertEqual(self.local_names("Music/new"), ["z.mp3"])
+        self.assertEqual(self.drive_names(f"{self.remote}/new"), ["z.mp3"])
+
+    def test_records_from_before_this_change_still_recognise_a_moved_file(self):
+        self.mkfile("Music/a.mp3", "A")
+        self.mkfile("Music/sub/keep.mp3", "K")
+        self.ok("sync")
+        state_file = next((self.state / "sync").glob("*.json"))
+        data = json.loads(state_file.read_text())
+        for record in data["items"].values():
+            record.pop("ino", None)
+            record.pop("uid", None)
+        state_file.write_text(json.dumps(data))
+        os.rename(self.home / "Music/a.mp3", self.home / "Music/sub/a.mp3")
+        self.clear_calls()
+        self.ok("sync")
+        self.assertEqual(self.transfers(), [])
+        self.assertEqual(self.drive_names(f"{self.remote}/sub"), ["a.mp3", "keep.mp3"])
+        data = json.loads(state_file.read_text())
+        for rel, record in data["items"].items():
+            self.assertIn("ino", record, rel)
+            self.assertIn("uid", record, rel)
+
+    def test_copies_with_the_same_content_are_not_mistaken_for_a_move(self):
+        self.mkfile("Music/a.mp3", "same", mtime=1700000000)
+        self.ok("sync")
+        state_file = next((self.state / "sync").glob("*.json"))
+        data = json.loads(state_file.read_text())
+        for record in data["items"].values():
+            record.pop("ino", None)
+        state_file.write_text(json.dumps(data))
+        (self.home / "Music/a.mp3").unlink()
+        self.mkfile("Music/b.mp3", "same", mtime=1700000000)
+        self.mkfile("Music/c.mp3", "same", mtime=1700000000)
+        self.clear_calls()
+        self.ok("sync")
+        self.assertEqual(self.move_calls(), [])
+        self.assertEqual(self.drive_names(self.remote), ["b.mp3", "c.mp3"])
+        self.assertIn("a.mp3", self.drive_trash_names())
+
+    def test_interrupted_moves_are_finished_by_the_next_run(self):
+        self.mkfile("Music/old/1.mp3", "1")
+        self.mkfile("Music/x.mp3", "X")
+        self.ok("sync")
+        os.rename(self.home / "Music/old", self.home / "Music/new")
+        self.drive_move(f"{self.remote}/x.mp3", self.remote, "y.mp3")
+        result = self.run_ez("sync", env={"FAKE_PD_HOOK": signal_on("rename", "TERM")})
+        self.assertEqual(result.returncode, 130, result.stdout + result.stderr)
+        self.clear_calls()
+        self.ok("sync")
+        self.assertEqual(self.transfers() + self.calls_of("trash"), [])
+        self.assertEqual(self.local_names("Music"), ["new", "y.mp3"])
+        self.assertEqual(self.drive_names(self.remote), ["new", "y.mp3"])
+        self.assertEqual(self.drive_trash_names(), [])
+        self.assertEqual(self.desktop_trash(), {})
+
+    def test_preview_lists_moves_and_changes_nothing(self):
+        self.mkfile("Music/a.mp3", "A")
+        self.mkfile("Music/b.mp3", "B")
+        self.ok("sync")
+        os.rename(self.home / "Music/a.mp3", self.home / "Music/a2.mp3")
+        self.drive_move(f"{self.remote}/b.mp3", self.remote, "b2.mp3")
+        self.clear_calls()
+        out = self.ok("preview", "sync").stdout
+        self.assertIn("move on Drive", out)
+        self.assertIn("move locally", out)
+        self.assertIn("a2.mp3", out)
+        self.assertIn("b2.mp3", out)
+        self.assertNotIn("trash", out)
+        self.assertEqual(self.move_calls() + self.transfers(), [])
+        self.assertEqual(self.local_names("Music"), ["a2.mp3", "b.mp3"])
+
+    def test_undo_moves_things_back(self):
+        self.mkfile("Music/a.mp3", "A")
+        self.mkfile("Music/dir/b.mp3", "B")
+        self.ok("sync")
+        os.rename(self.home / "Music/a.mp3", self.home / "Music/a2.mp3")
+        self.drive_move(f"{self.remote}/dir", self.remote, "dir2")
+        self.ok("sync")
+        self.assertEqual(self.local_names("Music"), ["a2.mp3", "dir2"])
+        self.ok("undo", "last", "sync", "--yes")
+        # The run's own moves are reversed; the ones made by hand stay.
+        self.assertEqual(self.local_names("Music"), ["a2.mp3", "dir"])
+        self.assertEqual(self.drive_names(self.remote), ["a.mp3", "dir2"])
+        self.clear_calls()
+        self.ok("sync")
+        self.assertEqual(self.transfers(), [])
+        self.assertEqual(self.local_names("Music"), ["a2.mp3", "dir2"])
+        self.assertEqual(self.drive_names(self.remote), ["a2.mp3", "dir2"])
+
+
+class BackupMoveTests(MoveTestCase):
+    def setUp(self):
+        super().setUp()
+        self.backup("~/Documents")
+        self.root = f"{BACKUP_ROOT}/Documents"
+
+    def test_folder_renamed_on_the_laptop_is_renamed_in_the_backup(self):
+        self.settings(f"backup-root = {BACKUP_ROOT}\ndelete-limit = 2\n")
+        for n in range(5):
+            self.mkfile(f"Documents/old/{n}.txt", str(n))
+        self.ok("backup")
+        os.rename(self.home / "Documents/old", self.home / "Documents/new")
+        self.clear_calls()
+        result = self.ok("backup")
+        self.assertEqual(self.calls_of("upload"), [])
+        self.assertEqual(self.calls_of("trash"), [])
+        self.assertEqual(self.drive_names(self.root), ["new"])
+        self.assertEqual(self.drive_read(f"{self.root}/new/3.txt"), "3")
+        self.assertIn("1 moved", result.stdout)
+        self.clear_calls()
+        self.ok("backup")
+        self.assertEqual(self.calls_of("upload") + self.move_calls() + self.calls_of("trash"), [])
+
+    def test_file_moved_on_the_laptop_is_moved_in_the_backup(self):
+        self.mkfile("Documents/a.txt", "A")
+        self.mkfile("Documents/sub/b.txt", "B")
+        self.ok("backup")
+        os.rename(self.home / "Documents/a.txt", self.home / "Documents/sub/c.txt")
+        self.clear_calls()
+        self.ok("backup")
+        self.assertEqual(self.calls_of("upload"), [])
+        self.assertEqual(self.drive_names(f"{self.root}/sub"), ["b.txt", "c.txt"])
+        self.assertEqual(self.drive_names(self.root), ["sub"])
+
+    def test_moved_file_missing_from_drive_is_uploaded(self):
+        self.mkfile("Documents/a.txt", "A")
+        self.ok("backup")
+        self.drive_trash(f"{self.root}/a.txt")
+        os.rename(self.home / "Documents/a.txt", self.home / "Documents/b.txt")
+        self.ok("backup")
+        self.assertEqual(self.drive_read(f"{self.root}/b.txt"), "A")
+        self.clear_calls()
+        self.ok("backup")
+        self.assertEqual(self.calls_of("upload") + self.move_calls(), [])
+
+    def test_mirror_mode_moves_too(self):
+        self.backup("~/Documents : mirror")
+        self.mkfile("Documents/a.txt", "A")
+        self.ok("backup")
+        os.rename(self.home / "Documents/a.txt", self.home / "Documents/b.txt")
+        self.clear_calls()
+        self.ok("backup")
+        self.assertEqual(self.calls_of("upload"), [])
+        self.assertEqual(self.drive_names(self.root), ["b.txt"])
+
+    def test_undo_moves_the_backup_copy_back(self):
+        self.mkfile("Documents/a.txt", "A")
+        self.ok("backup")
+        os.rename(self.home / "Documents/a.txt", self.home / "Documents/b.txt")
+        self.ok("backup")
+        self.ok("undo", "last", "backup", "--yes")
+        self.assertEqual(self.drive_names(self.root), ["a.txt"])
+
+
+# --------------------------------------------------------------------------------------------
 # README (issue #2)
 # --------------------------------------------------------------------------------------------
 
@@ -2402,6 +2819,50 @@ def fake_delete(d, args, options, as_json):
     return 0
 
 
+def fake_move(d, args, options, as_json):
+    # Like proton-drive 0.9.0: every path is checked first ("Node not found", exit 1, nothing
+    # moved); then each item prints ✅ or ❌ (a name already taken), and the exit status is 0.
+    *sources, target = args
+    parent = d.resolve_live(target)
+    nodes = []
+    for path in sources:
+        node = d.resolve_live(path)
+        if node is None:
+            print(f"Node not found: {d.split(path)[-1]}", file=sys.stderr)
+            return 1
+        nodes.append(node)
+    if parent is None or parent["type"] != "folder":
+        print(f"Node not found: {d.split(target)[-1]}", file=sys.stderr)
+        return 1
+    for node in nodes:
+        if os.environ.get("FAKE_PD_MOVE_FAIL"):
+            print(f"❌ {node['name']}: Error: simulated move failure")
+        elif any(k["name"] == node["name"] and k["uid"] != node["uid"] for k in d.children(parent)):
+            print(f"❌ {node['name']}: An item with that name already exists in destination folder")
+        else:
+            node["parent"] = parent["uid"]
+            print(f"✅ {node['name']}")
+    return 0
+
+
+def fake_rename(d, args, options, as_json):
+    path, name = args
+    node = d.resolve_live(path)
+    if node is None:
+        print(f"Node not found: {d.split(path)[-1]}", file=sys.stderr)
+        return 1
+    if os.environ.get("FAKE_PD_MOVE_FAIL"):
+        print("Error: simulated rename failure", file=sys.stderr)
+        return 1
+    parent = d.db["nodes"][node["parent"]]
+    if any(k["name"] == name and k["uid"] != node["uid"] for k in d.children(parent)):
+        print("A file or folder with that name already exists", file=sys.stderr)
+        return 1
+    node["name"] = name
+    print(f"{{\n  uid: '{node['uid']}',\n  name: {{ ok: true, value: '{name}' }}\n}}")
+    return 0
+
+
 FAKE_COMMANDS = {
     "info": fake_info,
     "list": fake_list,
@@ -2412,6 +2873,8 @@ FAKE_COMMANDS = {
     "trash": fake_trash,
     "restore": fake_restore,
     "delete": fake_delete,
+    "move": fake_move,
+    "rename": fake_rename,
 }
 
 
