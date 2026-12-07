@@ -6,11 +6,16 @@ command-line tool ([`proton-drive`](https://proton.me/support/drive-cli)).
 - **Backup:** a one-way copy of chosen folders into one Drive folder (by default
   `My files › Backups › <hostname>`). Deleting a file on the computer deletes it from the backup too.
 - **Sync:** two-way pairs. Each laptop folder is kept in sync with its own Drive folder, and the
-  pairs can map to any place on Drive (`~/School` ↔ `/my-files/Cégep/Session 3`).
+  pairs can map to any place on Drive (`~/School` ↔ `/my-files/Cégep/Session 3`). Any file or
+  folder inside a pair can have [its own mode](#modes): one-way, offloaded or ignored.
+- **Offload:** keep old folders [on Drive only](#offloading) and get the disk space back. Their
+  files stay visible as small placeholders, and come back for good or for a few days when asked.
+- **Background service:** syncs [by itself](#running-it-automatically) as files change.
 
 Everything ends up as normal files on Drive, so you can browse and download them on
 drive.proton.me or in Proton's apps. Anything ezproton removes goes to a trash (Drive's trash, or
-your desktop trash), never straight to permanent deletion.
+your desktop trash), never straight to permanent deletion. The one exception is the laptop copy of
+an offloaded file, once Drive is confirmed to have the same content.
 
 > **Unofficial.** ezproton is not made by or affiliated with Proton.
 
@@ -43,6 +48,8 @@ The installer:
   against the SHA-512 published there. If that fails, it installs the release pinned in
   `install.sh`, checked against the SHA-512 recorded in this repository. Add `--no-proton-drive`
   to skip this step.
+- adds a systemd user service for [syncing in the background](#running-it-automatically), without
+  turning it on.
 - warns if the folder isn't on your `PATH`, which can happen with `~/.local/bin`.
 
 **Update:** run the installer again. It replaces `ezproton` and updates `proton-drive` if a newer
@@ -84,12 +91,19 @@ The Proton login is stored in your desktop keyring.
 
 ```
 ezproton backup  [PATH...] [--yes] [--quiet]
-ezproton sync    [PATH...] [--yes] [--quiet]
+ezproton sync    [PATH...] [--full] [--yes] [--quiet]
+ezproton offload PATH... [--now | --after TIME]
+ezproton restore PATH... [--for TIME]
+ezproton mode    PATH [two-way|upload|download|offload|ignore|default] [OPTION]
+ezproton status  [PATH...] [--json]
+ezproton service
+ezproton pause   [--for TIME]
+ezproton resume
 ezproton check   [backup|sync] [PATH...]
 ezproton preview [backup|sync] [PATH...] [--list] [--excluded]
 ezproton last    [backup|sync] [PATH...] [--log]
 ezproton undo last [backup|sync] [PATH...] [--yes] [--quiet]
-ezproton edit    [backup|sync|exclude|settings] [--editor COMMAND]
+ezproton edit    [backup|sync|rules|exclude|settings] [--editor COMMAND]
 ezproton --help | --version
 ```
 
@@ -100,14 +114,23 @@ else.
 | Command | What it does |
 |---|---|
 | `backup` | Runs the backup. |
-| `sync` | Runs the sync. |
+| `sync` | Runs the sync. With a `PATH` inside a pair, only that part is synced, and nothing is deleted or moved: that takes a look at the whole pair. `--full` also looks through offloaded folders on Drive. |
+| `offload` | Keeps files or folders on Drive only (see [Offloading](#offloading)). |
+| `restore` | Brings offloaded files or folders back, for good or only `--for` a while. |
+| `mode` | Shows how a file or folder is synced, or sets it (see [Modes](#modes)). `default` removes its own rule. |
+| `status` | How every pair and every folder with a rule stands: what's here, on Drive only, waiting to be synced or about to be offloaded, and what the service is doing. It only reads this computer, so it's quick and works offline. `--json` is for scripts and plugins. |
+| `service` | Syncs by itself until stopped (see [Running it automatically](#running-it-automatically)). `pause` makes it wait, and `resume` ends that. |
 | `check` | Shows what's set up, and changes nothing. One line per backup folder: whether it exists, file count, size, excluded paths, its Drive folder, and the last backup. One line per sync pair: both folders, whether each exists, and the last sync. Before those it shows the login status and any config problems. It exits with 1 when it finds a problem (such as a missing folder), so scripts can rely on it. |
 | `preview` | A dry run. It reads Drive but changes nothing. Shows what `backup` or `sync` would do: for each kind of action (upload, download, conflict, what goes to which trash) the number of files, their size and a few example paths. `--list` prints every path instead; the full list is also saved in `~/.local/state/ezproton/preview.txt`. Warns if the deletion limit would be hit. `--excluded` also lists every skipped path and why. |
 | `last` | How the last run went for each folder or pair: the result, when, how long, what was transferred, and what was skipped. `--log` prints the full output of that run. |
 | `undo last` | Reverses the last run, as far as possible (see [Undo](#undo)). It shows what it will do and asks first, unless `--yes` is given. Without a terminal to ask in, `--yes` is required. |
 | `edit` | Opens a config file in a terminal editor (see [Editing the config](#editing-the-config)). With no file named, it shows a short menu (in a terminal). |
 
+**`TIME`** is a number and a unit: `30m`, `24h`, `7d`, `2w`.
+
 **`PATH` arguments** must match a configured backup folder, or the laptop folder of a sync pair.
+For `sync`, `offload`, `restore`, `mode` and `status`, anything inside a pair works too, and a
+placeholder (`notes.pdf.offloaded`) stands for its file.
 Relative paths work and are resolved from the current folder, so `cd ~/Music && ezproton sync .`
 works. A path that matches nothing is an error that lists what's configured. A path from the wrong
 list is an error that says so, for example `ezproton backup ~/Music` when `~/Music` is a sync pair.
@@ -126,8 +149,9 @@ sync ~/Music: running
 
 How many folders Drive holds is only known once they've all been opened, so "Listing Drive"
 shows what's been found so far and the elapsed time, but no bar or time left. `proton-drive`
-sends a whole batch of files in one go, so a bar moves when a batch finishes;
-in between, the elapsed time keeps counting. Without a terminal (a timer, or `| tee`), each step
+sends a whole batch of files in one go and says nothing until it's done, so the number of files
+moves when a batch finishes. The bar and the bytes move as data is sent (this needs `ss`, part of
+iproute2). `ezproton status` shows the same from another terminal. Without a terminal (a timer, or `| tee`), each step
 gets one plain line instead, with no bars or redrawing. **`--quiet`** shows only errors and the
 final summary.
 
@@ -179,6 +203,19 @@ The optional mode decides what may be deleted from that folder's backup:
 
 Drive folders must be inside `/my-files`. They're created if missing.
 
+### `rules`: how parts of a pair are synced
+
+```
+# path inside a pair             : mode     [: option]
+~/School/2024                    : offload
+~/School/2025                    : offload  : 14d
+~/School/Course/Virtual machines : ignore
+~/School/Scans                   : upload   : delete
+```
+
+`ezproton mode`, `offload` and `restore` write these lines, and you can edit them yourself. See
+[Modes](#modes) for what they mean. A rule outside every pair is ignored with a warning.
+
 ### `exclude`: names to skip
 
 ```
@@ -199,6 +236,8 @@ folders (`node_modules`, `.venv`…) also makes listing Drive much faster.
 backup-root  = /my-files/Backups/<hostname>   # Drive folder that backups go into
 separator    = :                              # separator used in the backup and sync files
 delete-limit = 50                             # most deletions a run may make without --yes
+offload-after = 3d                            # how long offloaded files stay on this computer first
+drive-check  = 30m                            # how often the service looks for changes on Drive
 ```
 
 All of them are optional. `<hostname>` is replaced with the computer's hostname, so renaming the
@@ -217,6 +256,7 @@ A run stops before changing anything if:
 - the same folder is listed in both `backup` and `sync`
 - two backup folders have the same name, such as `~/Work/notes` and `~/School/notes`, so they
   would share one Drive folder
+- a rule can't be understood, a path has two rules, or a rule is inside an ignored folder
 - folders overlap: a backup folder or sync pair inside another, on the laptop or on Drive. This
   includes the backup root inside a synced Drive folder, or a synced Drive folder inside the
   backup root.
@@ -322,6 +362,56 @@ is one call, whatever it holds, and doesn't count toward the deletion limit.
 
 ---
 
+## Modes
+
+Everything in a pair is two-way unless a rule says otherwise. A rule covers a file, or a folder
+with everything inside, and the closest rule wins.
+
+| Mode | New and changed files | Deleted files |
+|---|---|---|
+| `two-way` | Both ways | Both ways |
+| `upload` | Laptop → Drive only. Changes made on Drive are never downloaded, and an edit here replaces them (Drive keeps the old versions). | Nothing is deleted on Drive. With the option `delete`, what you delete here goes to Drive's trash. |
+| `download` | Drive → laptop only. If you edited a file here and Drive gets a newer one, your copy is kept as `name (conflict …)`. | Nothing is deleted here. With `delete`, what's deleted on Drive goes to the desktop trash, unless you edited it. |
+| `offload` | Kept on Drive only: see below | Deleting here never deletes from Drive |
+| `ignore` | Left alone on both sides | Left alone on both sides |
+
+- **Changing a mode only merges.** A file that's on one side at that moment is copied or left
+  where it is, according to the new mode. It never counts as deleted.
+- **Renaming a folder that has a rule** keeps the rule, whether you rename it here or on Drive.
+- A file on one side and a folder of the same name on the other are skipped and reported.
+
+### Offloading
+
+```sh
+ezproton offload ~/School/2024               # on Drive only, once the files have been here 3 more days
+ezproton offload ~/School/2024 --now         # free the space right away
+ezproton offload ~/School/2024 --after 14d   # its own waiting time
+ezproton restore ~/School/2024/notes.pdf --for 7d    # here for 7 days, then offloaded again
+ezproton restore ~/School/2024               # back for good
+```
+
+- **Placeholders:** `notes.pdf` becomes `notes.pdf.offloaded`, a tiny text file with the real
+  file's date. The folders stay. It has a name of its own so that no program can mistake it for
+  the real document and save over it. Placeholders are never uploaded, and deleting or moving one
+  does nothing to the real file: it reappears the next time that folder is looked at.
+- **The wait** (`offload-after`, 3 days) counts from when you offload the folder, or from when a
+  file arrives in it or last changes.
+- **New and edited files** in an offloaded folder are uploaded like any other, and leave after
+  the wait. A new file with the name of an offloaded one is uploaded under a conflict name, so
+  both are kept.
+- **Before a laptop copy is deleted,** it's read in full and its SHA-1 compared with what Drive
+  lists for it at that moment. If it differs, isn't there, or is open in a program, it stays.
+  The copy doesn't go to the desktop trash, since it would still take up the space. File system
+  snapshots, if you have them, also hold on to the space until they expire.
+- **`--for` a while:** edits made meanwhile are uploaded first, and an edited file stays at least
+  the usual wait after the edit.
+- **To delete an offloaded file for good,** delete it on drive.proton.me.
+- **Offloaded folders aren't looked through on Drive every time,** which makes syncs faster: once
+  a week, or with `sync --full`. Files added there from another device get their placeholder then.
+- **Downloads that don't fit** are skipped and reported: 1 GiB of the disk is always left free.
+
+---
+
 ## Undo
 
 `ezproton undo last [backup|sync] [PATH...]` reverses the most recent run of each backup folder or
@@ -344,6 +434,7 @@ sync pair it covers, using the record that run left in `~/.local/state/ezproton/
 | Moved a laptop file to the desktop trash | Restores it |
 | Created a conflict copy | Removes the extra copy on both sides, to the trashes, and restores the original names |
 | Moved or renamed something on Drive or on the laptop | Moves it back. Moves you made yourself stay as they are. |
+| Offloaded a file | Nothing. Undo lists it: `ezproton restore` brings it back. |
 
 ### Restoring from Drive's trash
 
@@ -377,11 +468,13 @@ and checks it before restoring:
 
 ## Safety
 
-- **Nothing is permanently deleted.** Drive files go to Drive's trash, and laptop files go to the
-  desktop trash. Restore from drive.proton.me or your file manager. Drive's trash counts toward
+- **Nothing is permanently deleted,** except laptop copies of [offloaded files](#offloading) that
+  Drive has. Drive files go to Drive's trash, and laptop files go to the desktop trash. Restore from drive.proton.me or your file manager. Drive's trash counts toward
   your storage until you empty it.
 - **Deletion limit:** a run that would delete more than `delete-limit` items in total (default 50)
   stops before changing anything. Run `ezproton preview` to see the list, then repeat with `--yes`.
+- **Drive is asked twice:** before a laptop file goes to the trash because it's gone from Drive,
+  ezproton asks Drive for that item itself, so an incomplete listing never deletes anything.
 - **The login is checked first,** so a logged-out or offline run fails before doing anything.
 - **One run at a time:** a second ezproton run while one is working stops right away.
 - **Temporary files:** sync downloads into a hidden `.ezproton-tmp` folder inside the pair, then
@@ -413,23 +506,46 @@ and checks it before restoring:
 
 ## Running it automatically
 
-ezproton doesn't schedule itself. For example, with a systemd user timer:
+### Sync: the service
 
-`~/.config/systemd/user/ezproton.service`
+```sh
+systemctl --user enable --now ezproton      # start it now and at every login
+systemctl --user disable --now ezproton     # stop it for good
+ezproton status                             # what it's doing
+ezproton pause --for 2h                     # or without --for, until "ezproton resume"
+```
+
+- **Changes here** are synced a few seconds after they stop.
+- **Changes on Drive** are found by looking through it, since `proton-drive` can't announce them:
+  every `drive-check` (30 minutes), or less often when looking takes long (it rests four times as
+  long as the last look took).
+- **`offload` and `restore`** are handed to the service while it runs, so they return at once.
+  They go before everything else, even during a pause.
+- **The deletion limit** still holds: it stops, says so in a notification and in `status`, and
+  waits for you to run `ezproton sync --yes`. Without a connection it tries again later.
+- `last` and `undo last` are about the last sync that did something, which may be a small one.
+
+Run `ezproton preview` before turning it on, and set an `ignore` rule on anything big that keeps
+changing, such as virtual machines: every change means uploading the whole file again.
+
+### Backup: a timer
+
+The service doesn't run backups. For those, use a systemd user timer:
+
+`~/.config/systemd/user/ezproton-backup.service`
 ```ini
 [Unit]
-Description=ezproton backup and sync
+Description=ezproton backup
 
 [Service]
 Type=oneshot
 ExecStart=ezproton backup --quiet
-ExecStart=ezproton sync --quiet
 ```
 
-`~/.config/systemd/user/ezproton.timer`
+`~/.config/systemd/user/ezproton-backup.timer`
 ```ini
 [Unit]
-Description=Daily ezproton run
+Description=Daily ezproton backup
 
 [Timer]
 OnCalendar=daily
@@ -441,7 +557,7 @@ WantedBy=timers.target
 ```
 
 ```sh
-systemctl --user enable --now ezproton.timer
+systemctl --user enable --now ezproton-backup.timer
 ```
 
 A run stopped by the deletion limit exits with code 3 and waits for you to run it with `--yes`.
@@ -481,7 +597,9 @@ A run stopped by the deletion limit exits with code 3 and waits for you to run i
   point to the log; `ezproton last --log` shows each folder's or pair's part of the last run. A
   listing that fails with an unfamiliar error is tried twice more before ezproton gives up.
 - **Your files:** ezproton writes config to `~/.config/ezproton/`, its records to
-  `~/.local/state/ezproton/`, and nothing else outside your folders and your Drive.
+  `~/.local/state/ezproton/`, and nothing else outside your folders and your Drive. If the records
+  are lost, the next sync merges, as on a first sync. If the `rules` file is lost, offloaded files
+  are downloaded again. Neither deletes anything.
 
 ---
 
@@ -492,4 +610,5 @@ python3 -m unittest discover tests
 ```
 
 The tests use a fake `proton-drive` that keeps its "Drive" in a temporary folder. They never touch
-a real Proton account.
+a real Proton account. One of them makes random changes on both sides and checks that no content
+is ever lost; `EZPROTON_RANDOM=50` makes it try 50 scenarios instead of 2.
