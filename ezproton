@@ -3072,18 +3072,19 @@ def run_moves(plan, drive, outcome, drive_path, local_path, settled):
     def drive_one(action, target):
         node = f"{DRIVE_ROOT}/{action.uid}"
         old, new = rel_name(action.source), rel_name(action.rel)
-        steps = ([] if action.rename_only else ["move"]) + (["rename"] if old != new else [])
+        move = object()
+        steps = ([] if action.rename_only else [move]) + ([new] if old != new else [])
         if len(steps) == 2 and rel_child(parent_rel(action.rel), old) in remote:
-            steps.reverse()   # the old name is taken where it's going: rename it first
+            # The old name is taken where it's going, and the new one may be taken where it is.
+            steps.insert(0, f"{TMP_NAME}-{hashlib.sha1(action.uid.encode()).hexdigest()[:12]}")
         done = []
         for step in steps:
-            why = drive.move([node], target)[node] if step == "move" else drive.rename(node, new)
+            why = drive.move([node], target)[node] if step is move else drive.rename(node, step)
             if why:
-                for undo in reversed(done):   # put it back as it was
-                    if undo == "rename":
-                        drive.rename(node, old)
-                    elif action.from_parent:
-                        drive.move([node], f"{DRIVE_ROOT}/{action.from_parent}")
+                if move in done and action.from_parent:   # put it back as it was
+                    drive.move([node], f"{DRIVE_ROOT}/{action.from_parent}")
+                if done and done[0] is not move:
+                    drive.rename(node, old)
                 return why
             done.append(step)
         return None
