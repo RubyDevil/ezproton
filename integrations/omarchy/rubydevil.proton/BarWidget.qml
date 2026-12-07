@@ -30,7 +30,15 @@ BarWidget {
   readonly property bool busy: !!root.progress.step && !root.over
   readonly property real fraction: root.busy && typeof root.progress.fraction === "number" ? Math.max(0, Math.min(1, root.progress.fraction)) : -1
   readonly property string look: root.busy && (root.sync === "off" || root.sync === "idle" || root.sync === "paused") ? "syncing" : root.sync
-  readonly property string headline: root.busy && root.sync !== "syncing" && root.sync !== "attention" ? strings.t("state.byhand") : strings.t("state." + root.sync)
+  // Stopping a sync takes a few seconds, so what was asked for is known before the service's state
+  // shows it. 0 is until resumed, otherwise it's a time.
+  readonly property var pausedUntil: root.parse(memoryFile.text).paused
+  readonly property bool pauseAsked: root.service && root.sync !== "off" && (root.sync === "paused" || root.pausedUntil === 0 || root.pausedUntil * 1000 > Date.now())
+  readonly property string headline: {
+    if (root.sync === "syncing" && root.pauseAsked) return strings.t("state.pausing")
+    if (root.busy && root.sync !== "syncing" && root.sync !== "attention") return strings.t("state.byhand")
+    return strings.t("state." + root.sync)
+  }
   readonly property string message: root.sync === "off" ? "" : String(root.service.message || "").slice(0, 300)
 
   function close() { popupOpen = false }
@@ -76,6 +84,7 @@ BarWidget {
 
   Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
   WatchedFile { id: serviceFile; path: root.stateDir + "service.json" }
+  WatchedFile { id: memoryFile; path: root.stateDir + "rules.json" }
   WatchedFile { id: progressFile; path: root.stateDir + "progress.json" }
 
   Process {
@@ -114,7 +123,7 @@ BarWidget {
   }
   function togglePause() {
     if (sync === "off" || pauseProc.running) return
-    pauseProc.command = ["ezproton", sync === "paused" ? "resume" : "pause"]
+    pauseProc.command = ["ezproton", pauseAsked ? "resume" : "pause"]
     pauseProc.running = true
   }
 
@@ -179,7 +188,7 @@ BarWidget {
             visible: root.sync !== "off"
             bordered: true
             foreground: Commons.Color.popups.text
-            text: root.sync === "paused" ? strings.t("resume") : strings.t("pause")
+            text: root.pauseAsked ? strings.t("resume") : strings.t("pause")
             onClicked: root.togglePause()
           }
           Button {

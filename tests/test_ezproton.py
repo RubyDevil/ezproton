@@ -3793,6 +3793,50 @@ fi
         self.assertIn("is off", self.ok("service", "off").stdout)
         self.assertFalse(json.loads(self.ok("status", "--json").stdout)["service"]["running"])
 
+    def pause_during(self, step, **env):
+        """Pause while the service's sync is at this step; returns how long stopping it took."""
+        def progress():
+            return json.loads((self.state / "progress.json").read_text())
+        self.service = subprocess.Popen([sys.executable, str(EZPROTON), "service"], env=dict(self.env, **env),
+                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.wait(lambda: progress().get("step") == step, step)
+        if step == "Uploading":
+            self.wait(lambda: (self.home / "upload-pid").exists(), "the upload to start")
+        started = time.time()
+        self.ok("pause")
+        self.wait(lambda: self.service_state()["state"] == "paused", "the pause")
+        return time.time() - started
+
+    def test_a_pause_stops_a_check(self):
+        for n in range(20):
+            self.drive_put(f"/my-files/School/many/{n}/f", "x")
+        # All of it would take over 20 s.
+        self.assertLess(self.pause_during("Listing Drive", FAKE_PD_LIST_DELAY="1", EZPROTON_LIST_WORKERS="1"), 8)
+        self.assertFalse((self.home / "School/many").exists())
+
+    def test_a_pause_stops_an_upload(self):
+        self.mkfile("School/big", "B" * 1000)
+        self.mkfile("School/a/big", "C" * 1000)
+        self.assertLess(self.pause_during("Uploading", FAKE_PD_UPLOAD_WAIT="60", EZPROTON_SENT_EVERY="0.3"), 10)
+        pid = int((self.home / "upload-pid").read_text())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+        self.assertFalse(self.drive_exists("/my-files/School/big"))
+        self.stop()
+        self.ok("resume")
+        self.start()
+        self.assertEqual(self.drive_read("/my-files/School/big"), "B" * 1000)
+        self.assertEqual(self.drive_read("/my-files/School/a/big"), "C" * 1000)
+
+    def test_a_pause_does_not_stop_what_was_asked_for(self):
+        self.ok("offload", "~/School/Old", "--now")
+        self.ok("pause")
+        self.service = subprocess.Popen([sys.executable, str(EZPROTON), "service"], env=self.env,
+                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.wait(lambda: (self.service_state() or {}).get("state") == "paused", "the pause")
+        self.ok("restore", "~/School/Old")
+        self.wait(lambda: (self.home / "School/Old/o").exists(), "the file")
+
     def test_turning_it_on_can_fail(self):
         self.fake_systemd()
         (self.home / "no-unit").touch()
