@@ -1431,7 +1431,7 @@ class Drive:
 
     def walk(self, base, prune=None, label="Listing Drive"):
         """Everything below a Drive folder as {rel: Remote}, listing folders in parallel.
-        Folders that `prune(name, rel)` accepts are recorded but not opened. `base` can also be
+        Folders that `prune(folder)` accepts are recorded but not opened. `base` can also be
         {prefix: Drive folder}, to walk several folders at once (results keyed "prefix/rel")."""
         found = {}
         bases = base if isinstance(base, dict) else {"": base}
@@ -1464,7 +1464,7 @@ class Drive:
                 rel = f"{prefix}/{name}" if prefix else name
                 if item.get("type") == "folder":
                     found[rel] = Remote(rel, "dir", item.get("uid", ""))
-                    if prune is None or not prune(name, rel):
+                    if prune is None or not prune(found[rel]):
                         pool.start(rel, self.list, f"{DRIVE_ROOT}/{item['uid']}")
                         phase.grow(1)
                 elif item.get("type") == "file":
@@ -2617,7 +2617,8 @@ def plan_backup(entry, config, drive):
     remote = None
     if entry.mode == "mirror":
         remote_base = config.backup_root if single else entry.remote
-        remote = drive.walk(remote_base, prune=lambda name, rel: config.excluded_by(name)) if drive.info(remote_base) else {}
+        remote = drive.walk(remote_base, prune=lambda folder: config.excluded_by(rel_name(folder.rel))) \
+            if drive.info(remote_base) else {}
         if single:
             remote = {k: v for k, v in remote.items() if k == entry.name}
         plan.remote = remote
@@ -2729,7 +2730,7 @@ class Scope:
     passed through on the way to one that is, or not looked at.
 
     full     everything, except offloaded folders with nothing new in them (`resting`)
-    changed  the folders the service saw changing
+    changed  the folders the service saw changing, here or on Drive
     only     the paths a command was given; never deletes or moves anything"""
 
     def __init__(self, kind, flat=(), deep=(), resting=None, through=()):
@@ -2886,8 +2887,9 @@ def make_scope(entry, config, rules, scan, state, memory, seen, kind, rels, look
 
 
 def plan_sync(entry, config, drive, kind="full", rels=(), look_everywhere=False, write=False):
-    """What a sync would do. kind and rels: see Scope. write: this is a real run, so rules may be
-    updated (a preview only works them out)."""
+    """What a sync would do. kind and rels: see Scope. For "changed", rels says of each folder whether
+    Drive reported it. write: this is a real run, so rules may be updated (a preview only works them
+    out)."""
     plan = Plan(entry)
     if not os.path.isdir(entry.local):
         raise EzError(f"{show(entry.local)} doesn't exist, so it wasn't synced.")
@@ -2905,6 +2907,7 @@ def plan_sync(entry, config, drive, kind="full", rels=(), look_everywhere=False,
     seen = PairRules(entry, [Rule(rel_join(entry.local, rel), mode)
                              for rel, mode in memory["seen"].get(entry.key, {}).items()])
     scope = plan.scope = make_scope(entry, config, rules, scan, state or {}, memory, seen, kind, rels, look_everywhere)
+    reported = Scope("changed", flat=[rel for rel in rels if rels[rel]] if kind == "changed" else ())
     root = drive.info(entry.remote)
     if root is None:
         if state:
@@ -2915,8 +2918,18 @@ def plan_sync(entry, config, drive, kind="full", rels=(), look_everywhere=False,
         everything = {}
         plan.actions.append(Action("mkdir_remote", ""))
     else:
-        everything = drive.walk(entry.remote, prune=lambda name, rel: config.excluded_by(name)
-                                or rules.mode(rel) == "ignore" or not scope.opens(rel))
+        def prune(folder):
+            rel = folder.rel
+            if config.excluded_by(rel_name(rel)) or rules.mode(rel) == "ignore":
+                return True
+            if reported.compares(parent_rel(rel)) and (state or {}).get(rel, {}).get("uid") != folder.uid:
+                # New there, or another one in its place: what's inside has no reports of its own.
+                for part in (scope, reported):
+                    part.deep.add(rel)
+                    part.cache.clear()
+            return not scope.opens(rel)
+
+        everything = drive.walk(entry.remote, prune=prune)
     # A folder that's gone from Drive needs no listing: everything inside it can be compared.
     for rel, rec in (state or {}).items():
         if rec.get("type") == "dir" and rel not in everything and scope.compares(parent_rel(rel)) \
@@ -2981,8 +2994,19 @@ def plan_sync(entry, config, drive, kind="full", rels=(), look_everywhere=False,
     # One-way folders: the side that only receives can't move things on the other one.
     one_way = {"upload": "R", "download": "L"}
     banned = {(one_way[rules.mode(rel)], rel) for rel in state if rules.mode(rel) in one_way} if rules.rules else set()
-    if kind == "changed":
-        banned |= {("R", rel) for rel in state}   # moves made on Drive are for a full sync to find
+
+    def all_known(rel):
+        """Whether it's certain where this is on Drive. Something missing from the one folder that was
+        looked at may just have been moved, unless Drive reported that folder: then it also reported
+        the one it was moved to."""
+        if kind == "full":
+            return True
+        folder = parent_rel(rel)
+        while folder and folder not in everything:
+            folder = parent_rel(folder)
+        return reported.compares(folder)
+
+    banned |= {("R", rel) for rel in state if not all_known(rel)}
     moves = None
     while kind != "only":
         moves = find_moves(state, local, remote, local_sha1, banned=banned)
@@ -3208,13 +3232,12 @@ def plan_sync(entry, config, drive, kind="full", rels=(), look_everywhere=False,
                 chosen.append(rel)
         return chosen
 
-    # What a run may delete: nothing when it was given paths, and on the laptop only a full sync,
-    # since a file missing from the one Drive folder looked at may just have been moved.
+    # What a run may delete: nothing when it was given paths, and on the laptop only what's certain.
     for rel in resolve(trash_remote, "remote"):
         if kind != "only":
             actions.append(Action("trash_remote", rel, count=count_under(rel, remote), remote=remote.get(rel)))
     for rel in resolve(trash_local, "local"):
-        if kind == "full":
+        if all_known(rel):
             actions.append(Action("trash_local", rel, count=count_under(rel, local), local=local.get(rel)))
 
     # Whatever goes to Drive needs its folder there, even when that folder's own mode wouldn't send it.
@@ -5356,6 +5379,51 @@ class Watcher:
                     events.append((self.places[watch], name, bool(mask & self.FOLDER), mask))
 
 
+def changed_folders(drive, pairs, nodes):
+    """{pair: folders inside it} to sync because of items that changed on Drive: where those were, and
+    where they are now. What ezproton did itself is on record already, so that's left out."""
+    known = {}   # ID on Drive -> pair, path inside it, record
+    for pair in pairs:
+        for rel, record in (load_state(pair) or {}).items():
+            known[record.get("uid")] = pair.local, rel, record
+        known[(drive.info(pair.remote) or {}).get("uid")] = pair.local, "", {}
+    known.pop(None, None)
+    folders = {}
+    for node in nodes:
+        before = known.get(node.get("uid") or node["missingUid"])
+        parent = None if node.get("trashTime") else known.get(node.get("parentUid"))
+        if before and parent:
+            pair, rel, record = before
+            now = parent[0], rel_child(parent[1], node["name"].get("value") or "")
+            if (pair, rel) == now and record.get("rev") == (node.get("activeRevision") or {}).get("uid"):
+                continue
+        if before:
+            folders.setdefault(before[0], set()).add(parent_rel(before[1]))
+        if parent:
+            folders.setdefault(parent[0], set()).add(parent[1])
+    return folders
+
+
+class Reports(threading.Thread):
+    """Asks what changed on Drive since an event (None: only what the newest one is). Only
+    ezproton-drive can tell. `answer` is None if it didn't."""
+
+    def __init__(self, pairs, since):
+        super().__init__(daemon=True)
+        self.pairs, self.since, self.answer = pairs, since, None
+        self.start()
+
+    def run(self):
+        drive = SdkDrive()
+        try:
+            answer = drive.quick("changes", **({"since": self.since} if self.since else {}))
+            answer["folders"] = changed_folders(drive, self.pairs, answer["nodes"]) if answer["nodes"] else {}
+            self.answer = answer
+        except DriveError:
+            if drive.helper:
+                drive.helper.process.kill()   # the next one notices if you signed in meanwhile
+
+
 class Service:
     """Syncs by itself. It only decides what to sync and when; each sync is an ezproton of its own,
     so whatever happens to one, the service goes on, and memory is given back.
@@ -5364,11 +5432,18 @@ class Service:
 
     SETTLE = float(os.environ.get("EZPROTON_SETTLE") or 5)   # wait until changes stop for this long,
     LONGEST = 60                                             # but no longer than this
+    ASK_EVERY = float(os.environ.get("EZPROTON_ASK_EVERY") or 30)   # what changed on Drive
+    LOOK_ANYWAY = 24 * 3600                                  # even if Drive reports all changes
 
     def __init__(self):
-        self.changed = {}        # pair -> paths of folders inside it
+        self.changed = {}        # pair -> {folder inside it: whether Drive reported it}
         self.first = self.latest = 0
         self.next_full = {}      # pair -> when
+        self.reports = None      # the question that's being asked
+        self.ask_at = 0
+        self.event = None        # everything on Drive up to this event was taken in,
+        self.event_since = 0     # beginning at this time
+        self.looked = {}         # pair -> start of its last full sync, if that left nothing undone
         self.failures = 0
         self.retry_at = 0
         self.tried = set()       # what was asked for, but failed: not again before retry_at
@@ -5442,12 +5517,53 @@ class Service:
                     self.watcher.add_tree(path, lambda inner: self.skips(pair, inner))
                 if mask == 0x100:
                     continue   # a file being written: what counts is when it's closed
-                self.latest = time.time()
-                if not self.changed:
-                    self.first = self.latest
-                self.changed.setdefault(pair.local, set()).add(folder[len(pair.local) + 1:])
+                self.add_changed(pair.local, {folder[len(pair.local) + 1:]: False})
         if reload:
             self.load()
+
+    def add_changed(self, pair, folders):
+        self.latest = time.time()
+        if not self.changed:
+            self.first = self.latest
+        known = self.changed.setdefault(pair, {})
+        for rel, on_drive in folders.items():
+            known[rel] = known.get(rel) or on_drive
+
+    def follow_drive(self):
+        """Take in what changed on Drive. Without ezproton-drive, only full syncs find out."""
+        now = time.time()
+        if self.reports is None:
+            if now >= self.ask_at and not self.config.problems and not self.busy() \
+                    and paused_until(load_memory()) is None \
+                    and os.environ.get("EZPROTON_DRIVE") != CliDrive.PROGRAM and shutil.which(SdkDrive.PROGRAM):
+                self.reports = Reports(self.config.pairs, self.event)
+            return
+        if self.reports.is_alive():
+            return
+        answer, self.reports = self.reports.answer, None
+        if answer is None:
+            self.ask_at = now + 10 * self.ASK_EVERY
+            return
+        if self.event and self.busy():
+            return   # what that run does isn't on record yet: ask again afterwards
+        if not self.event or answer["all"]:
+            self.event_since = now
+        if answer["all"]:
+            self.next_full = dict.fromkeys(self.next_full, 0)
+        self.event = answer["last"]
+        for pair, folders in answer["folders"].items():
+            self.add_changed(pair, dict.fromkeys(folders, True))
+        if answer["more"]:
+            self.reports = Reports(self.config.pairs, self.event)
+            return
+        self.ask_at = now + self.ASK_EVERY
+        # As long as Drive reports every change, there's no need to look through it.
+        for pair, started in self.looked.items():
+            if started >= self.event_since and self.next_full.get(pair):
+                self.next_full[pair] = max(self.next_full[pair], min(now + self.config.drive_check, started + self.LOOK_ANYWAY))
+
+    def busy(self):
+        return self.child is not None or lock_is_held()
 
     # Deciding
 
@@ -5473,8 +5589,10 @@ class Service:
         if self.changed:
             ready = min(self.latest + self.SETTLE, self.first + self.LONGEST)
             if now >= ready:
-                return ("changed", {pair: sorted(rels) for pair, rels in self.changed.items()}), now
+                return ("changed", self.changed), now
             return None, ready
+        if self.reports and not self.event:
+            return None, now + 0.5   # a full sync only counts if it starts after the first event is known
         for pair in sorted(self.config.pairs, key=lambda pair: self.next_full.get(pair.local, 0)):
             if now >= self.next_full.get(pair.local, 0):
                 return ("full", pair.local), now
@@ -5520,6 +5638,10 @@ class Service:
             self.say("attention", problem.removeprefix("ezproton: "), tell=self.failures == 3)
             return
         self.failures = 0
+        if code != OK:
+            self.looked = {}   # look again soon
+        elif what == "full":
+            self.looked[argument] = self.started
         if what == "full":
             # Looking through a big Drive folder takes a while: leave it alone for longer, then.
             self.next_full[argument] = now + max(self.config.drive_check, 4 * (now - self.started))
@@ -5536,9 +5658,8 @@ class Service:
 
     def put_back(self, what, argument):
         if what == "changed":
-            for pair, rels in argument.items():
-                self.changed.setdefault(pair, set()).update(rels)
-            self.first = self.first or time.time()
+            for pair, folders in argument.items():
+                self.add_changed(pair, folders)
         elif what == "todo":
             change_memory(lambda memory: memory["todo"].extend(p for p in argument if p not in memory["todo"]))
 
@@ -5565,6 +5686,7 @@ class Service:
         self.say("idle")
         while True:
             self.notice()
+            self.follow_drive()
             if self.pending != bool(self.changed):
                 self.write()
             if self.child is not None:
@@ -5583,6 +5705,10 @@ class Service:
                 if job:
                     self.start(job)
                     continue
+            if self.reports:
+                wake = min(wake, time.time() + 0.5)
+            elif self.ask_at > time.time():
+                wake = min(wake, self.ask_at)
             # At least once a minute: the clock jumps when a laptop wakes up.
             select_module.select([self.watcher.fd], [], [], max(0.05, min(60, wake - time.time())))
 
