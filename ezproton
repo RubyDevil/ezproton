@@ -1472,6 +1472,11 @@ class Drive:
                 failed[name] = why
         return failed
 
+    @staticmethod
+    def saved_as(name):
+        """What proton-drive calls a file or folder it downloads."""
+        return re.sub(r'[\x00-\x1f\x7f<>:"|?*\\]', "_", name)
+
     def download(self, sources, folder, on_progress=None):
         """Download into a folder. There's no overall time limit, but a download whose files stop
         growing for STALL_TIMEOUT seconds is stopped and tried again (up to STALL_RETRIES times).
@@ -2966,6 +2971,10 @@ def plan_sync(entry, config, drive, kind="full", rels=(), look_everywhere=False,
             out.append(action)
         return out
 
+    # Except folders holding names that proton-drive would change: those files are downloaded one by one.
+    for rel in remote:
+        if drive.saved_as(rel_name(rel)) != rel_name(rel):
+            mark_dirty(f"{rel}/")
     actions = compact("mkdir_remote", "upload_dir", "upload", scan.dirty, local)
     actions = compact("mkdir_local", "download_dir", "download", remote_dirty, remote)
 
@@ -3622,11 +3631,14 @@ def run_sync(plan, config, drive, outcome):
                        if is_under(rel, a.rel) and rel != a.rel and r.type == "file"]
             downloading = PROGRESS.phase("Downloading", total=len(downloads) + len(in_dirs),
                                          total_bytes=sum(a.remote.size for a in downloads) + sum(r.size for r in in_dirs))
-            by_parent = {}
+            # One job per Drive folder. A file that arrives under another name gets its own job, since
+            # that name can be another file's.
+            together = {}
             for action in downloads:
-                by_parent.setdefault(parent_rel(action.rel), []).append(action)
+                name = rel_name(action.rel)
+                together.setdefault(parent_rel(action.rel) if drive.saved_as(name) == name else action.rel, []).append(action)
             jobs = []   # (kind, actions or action, staging folder, files, bytes)
-            for index, (parent, group) in enumerate(sorted(by_parent.items())):
+            for index, (_, group) in enumerate(sorted(together.items())):
                 jobs.append(("files", group, os.path.join(tmp_root, f"f{index}"),
                              len(group), sum(a.remote.size for a in group)))
             for index, action in enumerate(dir_downloads):
@@ -3660,7 +3672,7 @@ def run_sync(plan, config, drive, outcome):
                         continue
                     if kind == "files":
                         for action in what:
-                            place_download(action, os.path.join(staging, os.path.basename(action.rel)),
+                            place_download(action, os.path.join(staging, drive.saved_as(rel_name(action.rel))),
                                            lpath(action.rel), outcome, remember, ok)
                         continue
                     action = what
