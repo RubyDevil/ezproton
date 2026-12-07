@@ -2870,6 +2870,7 @@ class Outcome:
     sent: list = field(default_factory=list)      # files uploaded and checked
     waiting: int = 0    # files due to be offloaded, but open in a program
     skipped: list = field(default_factory=list)   # "path (reason)"
+    unsyncable: int = 0   # how many of those can never be here, whatever the next run does
     failed: list = field(default_factory=list)
 
     @property
@@ -3264,6 +3265,7 @@ def run_sync(plan, config, drive, outcome):
         outcome.skipped.append(f"{show(rel_join(base, rel))} ({scan.unreadable[rel]})")
     for rel, reason in plan.unsyncable:
         outcome.skipped.append(f"{show(rel_join(base, rel))} (not synced: {reason})")
+        outcome.unsyncable += 1
     outcome.skipped.extend(plan.notes)
 
     def rpath(rel):
@@ -4151,7 +4153,11 @@ def run_command(kind, paths, yes, run_log, full=False):
         PROGRESS.stage = "running"
         worst = OK
         for plan in plans:
-            if run_plan(plan, kind, config, run_log).partial:
+            outcome = run_plan(plan, kind, config, run_log)
+            # The service would warn about names this computer can't hold after every sync, and
+            # real problems would go unnoticed.
+            lasting = os.environ.get("EZPROTON_SERVICE") and not outcome.failed and len(outcome.skipped) == outcome.unsyncable
+            if outcome.partial and not lasting:
                 worst = PARTIAL
         return worst
 

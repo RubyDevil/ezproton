@@ -3241,6 +3241,17 @@ class ServiceTests(RuleTestCase):
         log = self.state / "service.log"
         self.fail(f"waited too long for {what}: {self.service_state()}\n{log.read_text() if log.exists() else ''}")
 
+    def test_names_this_computer_cannot_hold_are_no_alarm(self):
+        self.drive_put(f"/my-files/School/{LONG_NAME}", "x")
+        self.assertEqual(self.run_ez("sync").returncode, 2)
+        self.start()
+        self.assertEqual(self.service_state()["state"], "idle")
+        self.stop()
+        self.env["FAKE_PD_FAIL"] = "bad"
+        self.mkfile("School/bad", "B")
+        self.start()
+        self.wait(lambda: self.service_state()["state"] == "attention", "the warning")
+
     def test_changes_here_are_synced_by_themselves(self):
         self.start()
         self.mkfile("School/a/new", "N")
