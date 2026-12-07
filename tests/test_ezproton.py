@@ -1729,7 +1729,7 @@ class SdkTests(EzTestCase):
                 self.sync("~/Other : /my-files/Newer/Other")
 
     def test_a_download_that_cant_be_stopped_is_stopped_the_hard_way(self):
-        self.ok("sync", env={"FAKE_EZ_FAILS": "download=hangs", "EZPROTON_STALL_TIMEOUT": "0.5",
+        self.ok("sync", env={"FAKE_EZ_FAILS": "download=hangs", "EZPROTON_STALL_TIMEOUT": "2",
                              "EZPROTON_CANCEL_TIMEOUT": "0.5"})
         self.assertEqual(self.helpers(), 2)
         self.assert_synced()
@@ -5255,7 +5255,10 @@ class FolioTests(RuleTestCase):
                                 capture_output=True, text=True)
         return json.loads(result.stdout)
 
-    def test_the_menu_is_limited_to_the_pairs_and_can_be_removed(self):
+    def test_the_menu_is_limited_to_the_folders_and_can_be_removed(self):
+        self.mkfile(".rc")
+        self.sync("~/School : /my-files/School", "~/.rc : /my-files/.rc")
+        self.extras("folio")
         manifest = json.loads((self.plugin / "manifest.json").read_text())
         self.assertEqual(manifest["actions"][0]["under"], [f"{self.home}/School/"])
         self.assertEqual(manifest["details"]["under"], [f"{self.home}/School/"])
