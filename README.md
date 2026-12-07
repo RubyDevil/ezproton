@@ -119,7 +119,7 @@ else.
 | `restore` | Brings offloaded files or folders back, for good or only `--for` a while. |
 | `mode` | Shows how a file or folder is synced, or sets it (see [Modes](#modes)). `default` removes its own rule. |
 | `status` | How every pair and every folder with a rule stands: what's here, on Drive only, waiting to be synced or about to be offloaded, and what the service is doing. It only reads this computer, so it's quick and works offline. `--json` is for scripts and plugins. |
-| `service` | `on` syncs by itself in the background from now on, and `off` ends that; without either, it syncs by itself in this terminal until stopped (see [Running it automatically](#running-it-automatically)). `pause` makes it wait, and `resume` ends that. |
+| `service` | `on` syncs by itself in the background from now on, and `off` ends that; without either, it syncs by itself in this terminal until stopped (see [Running it automatically](#running-it-automatically)). `pause` stops the sync it's doing and makes it wait, and `resume` ends that. |
 | `check` | Shows what's set up, and changes nothing. One line per backup folder: whether it exists, file count, size, excluded paths, its Drive folder, and the last backup. One line per sync pair: both folders, whether each exists, and the last sync. Before those it shows the login status and any config problems. It exits with 1 when it finds a problem (such as a missing folder), so scripts can rely on it. |
 | `preview` | A dry run. It reads Drive but changes nothing. Shows what `backup` or `sync` would do: for each kind of action (upload, download, conflict, what goes to which trash) the number of files, their size and a few example paths. `--list` prints every path instead; the full list is also saved in `~/.local/state/ezproton/preview.txt`. Warns if the deletion limit would be hit. `--excluded` also lists every skipped path and why. |
 | `last` | How the last run went for each folder or pair: the result, when, how long, what was transferred, and what was skipped. `--log` prints the full output of that run. |
@@ -523,6 +523,8 @@ wasn't finished is picked up by the next sync.
 - **Changes on Drive** are found by looking through it, since `proton-drive` can't announce them:
   every `drive-check` (30 minutes), or less often when looking takes long (it rests four times as
   long as the last look took).
+- **A pause** takes a few seconds, also in the middle of an upload. Files that were done stay done;
+  a file that was halfway, and looking through Drive, start again after `resume`.
 - **`offload` and `restore`** are handed to the service while it runs, so they return at once.
   They go before everything else, even during a pause.
 - **The deletion limit** still holds: it stops, says so in a notification and in `status`, and
