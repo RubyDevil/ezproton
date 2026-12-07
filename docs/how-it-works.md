@@ -42,6 +42,19 @@ one side and deleted on the other, or moved to a path that's already taken. The 
 as deleted and the new one as new, and no content is lost. A move that fails is tried again in the
 next sync, together with everything inside it.
 
+### Pairs inside each other
+
+With `~/School : /my-files/School` and `~/CEGEP : /my-files/School/CEGEP`, the first pair never touches
+what belongs to the second, on either side. Deleting the folder around it here doesn't delete it on Drive.
+
+- **The symlink** `~/School/CEGEP` is only there for you: ezproton never syncs through it. It's put back
+  when you delete it, and follows the config. Symlinks you made yourself are left alone.
+  `autolink = off` removes the ones ezproton made.
+- **A real file or folder in its place** isn't synced. `sync`, `status` and `check` say so.
+- **Paths** such as `~/School/CEGEP/notes.pdf` in a command or a rule mean `~/CEGEP/notes.pdf`.
+- **Moved or renamed on Drive:** a pair's Drive folder is recognised by its ID. If it, or a folder around
+  it, gets another name or place, ezproton changes the line in `sync` and goes on.
+
 ## Modes
 
 Everything in a pair is two-way unless a rule says otherwise. A rule covers a file, or a folder with
@@ -124,7 +137,8 @@ trash, ezproton asks whether to leave it to you, move them aside for a moment, o
   goes to Drive's trash or the desktop trash.
 - **Deletion limit:** a sync that would delete more than `delete-limit` items stops before changing
   anything.
-- **A missing folder never counts as emptied.** If a configured folder doesn't exist, nothing is done.
+- **A missing folder never counts as emptied.** If a pair's folder doesn't exist, that pair isn't synced, and
+  the others are.
 - **Drive is asked twice** before something is deleted here because it's gone from Drive.
 - **Interrupted syncs:** each finished step is saved at once, also when ezproton is killed. The next sync
   goes on from there, and `undo` can reverse it. A second Ctrl-C quits without waiting.

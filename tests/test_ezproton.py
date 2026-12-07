@@ -356,13 +356,16 @@ class ConfigTests(EzTestCase):
                 ("settings", "backup-root = /my-files/Backups", 'unknown setting "backup-root"'),
                 ("sync", "~/Music", "local folder : Drive folder"),
                 ("sync", "~/Music : /my-files/Music : x", "local folder : Drive folder"),
-                ("sync", "~/Music : /my-files/../x", "inside /my-files"),
-                ("sync", "~/Music : /my-files", "inside /my-files"),
+                ("settings", "autolink = maybe", "must be on or off"),
+                ("sync", "~/Music : /my-files/../x", "must be /my-files or a folder inside it"),
+                ("sync", "~/Music : /Music", "must be /my-files or a folder inside it"),
+                ("sync", pair + "~/Music/Live : /my-files/Music/Live", "~/Music/Live is inside ~/Music"),
                 ("sync", "/ : /my-files/Everything", "not / itself"),
                 ("sync", pair + "~/Music : /my-files/Other", "listed twice"),
-                ("sync", pair + "~/Videos : /my-files/Music", "used by two pairs")):
+                ("sync", pair + "~/Videos : /my-files/Music", "listed twice")):
             with self.subTest(text=text):
                 self.settings("")
+                self.write_config("rules", "~/Music/Live/old : upload\n")
                 self.write_config("sync", pair)
                 self.write_config(name, text + "\n")
                 result = self.run_ez("sync")
@@ -383,24 +386,16 @@ class ConfigTests(EzTestCase):
             self.assertIn("ezproton edit sync", self.ok(command).stdout, command)
         self.assertIn("ezproton edit sync", self.run_ez("service").stderr)
 
-    def test_overlapping_folders_are_refused(self):
-        self.sync("~/Documents : /my-files/Documents", "~/Documents/School : /my-files/School")
-        self.mkfile("Documents/School/a.txt")
-        self.assertEqual(self.run_ez("sync").returncode, 1)
-
-    def test_overlapping_sync_drive_folders_are_refused(self):
-        self.sync("~/Music : /my-files/Media", "~/Videos : /my-files/Media/Videos")
-        self.mkfile("Music/a.mp3")
-        self.mkfile("Videos/b.mp4")
-        self.assertEqual(self.run_ez("sync").returncode, 1)
-
-    def test_missing_local_folder_stops_before_changing_anything(self):
-        self.sync("~/Documents : /my-files/Documents", "~/Gone : /my-files/Gone")
+    def test_a_missing_folder_is_left_out_and_the_rest_goes_on(self):
+        self.sync("~/Gone : /my-files/Gone", "~/Documents : /my-files/Documents")
         self.mkfile("Documents/a.txt")
-        result = self.run_ez("sync")
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("Gone", result.stderr)
-        self.assertEqual(self.calls_of("upload"), [])
+        for command in ("preview", "sync"):
+            result = self.run_ez(command)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("~/Gone doesn't exist, so it wasn't synced.", result.stderr)
+        self.assertTrue(self.drive_exists("/my-files/Documents/a.txt"))
+        self.assertFalse(self.drive_exists("/my-files/Gone"))
+        self.assertEqual(self.run_ez("sync", "Gone").returncode, 1)
 
     def test_exclude_line_with_a_slash_is_ignored_with_a_warning(self):
         self.sync("~/Documents : /my-files/Documents")
@@ -1712,11 +1707,11 @@ class SdkTests(EzTestCase):
     def test_a_folder_that_isnt_created(self):
         self.mkfile("Other/file", "O")
         self.sync("~/Other : /my-files/New/Other")
-        for how, why in (("hangs", "ezproton-drive create timed out after 1 s"),
+        for how, why in (("hangs", "ezproton-drive create timed out after 4 s"),
                          ("dies", "can't create /my-files/New on Drive: ezproton-drive stopped")):
             with self.subTest(how):
                 self.fail_again()
-                result = self.run_ez("sync", env={"FAKE_EZ_FAILS": f"create={how}", "EZPROTON_CALL_TIMEOUT": "1",
+                result = self.run_ez("sync", env={"FAKE_EZ_FAILS": f"create={how}", "EZPROTON_CALL_TIMEOUT": "4",
                                                   "EZPROTON_CANCEL_TIMEOUT": "0.5"})
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(why, result.stdout + result.stderr)
@@ -3171,13 +3166,13 @@ class CrashTests(EzTestCase):
         self.assertEqual(self.drive_read("/my-files/Music/a"), "A")
 
     def test_anywhere_else(self):
-        result = self.crash("preflight", "RuntimeError('oops')")
+        result = self.crash("make_plans", "RuntimeError('oops')")
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("ezproton: unexpected error: RuntimeError: oops\n  Details: ~/.local/state/ezproton/crash.log", result.stderr)
         self.assertIn("in broken", (self.state / "crash.log").read_text())
 
     def test_ctrl_c_before_the_sync_begins(self):
-        result = self.crash("preflight", "KeyboardInterrupt")
+        result = self.crash("make_plans", "KeyboardInterrupt")
         self.assertEqual((result.returncode, result.stderr.strip()), (130, "ezproton: interrupted."))
 
 
@@ -3418,6 +3413,351 @@ class NestedModeTests(RuleTestCase):
         self.assertEqual(self.drive_read(f"{self.remote}/down/up/f"), "F")
         self.assertEqual(self.drive_names(f"{self.remote}/down"), ["up"])
         self.assertQuiet()
+
+
+class NestedPairTests(RuleTestCase):
+    """A pair whose Drive folder is inside another pair's: ~/CEGEP is School/Year/CEGEP on Drive."""
+
+    INNER = "/my-files/School/Year/CEGEP"
+
+    def nest(self, inner=INNER, local="~/CEGEP"):
+        self.sync("~/School : /my-files/School", f"{local} : {inner}")
+
+    def setUp(self):
+        super().setUp()
+        self.link = self.home / "School/Year/CEGEP"
+
+    def begin(self):
+        """Both pairs, synced for the first time."""
+        for name in ("top", "Year/notes", "Year/CEGEP/a", "Year/CEGEP/sub/b"):
+            self.drive_put(f"{self.remote}/{name}", name)
+        (self.home / "CEGEP").mkdir()
+        self.nest()
+        self.ok("sync")
+        self.assertEqual(self.here(), {"School/top": "top", "School/Year/notes": "Year/notes",
+                                       "CEGEP/a": "Year/CEGEP/a", "CEGEP/sub/b": "Year/CEGEP/sub/b"})
+
+    def here(self):
+        return {str(p.relative_to(self.home)): p.read_text() for top in ("School", "CEGEP")
+                for p in (self.home / top).rglob("*") if p.is_file()}
+
+    def there(self):
+        with self.drive() as d:
+            return {d.path_of(n)[len("/my-files/"):]: d.content(n).decode()
+                    for n in d.nodes() if d.is_live(n) and n["type"] == "file"}
+
+    def line(self):
+        return (self.config / "sync").read_text().splitlines()[1]
+
+    def test_each_pair_syncs_its_own_part(self):
+        self.begin()
+        self.mkfile("CEGEP/mine", "M")
+        self.mkfile("School/Year/mine", "S")
+        self.drive_put(f"{self.INNER}/sub/theirs", "T")
+        (self.home / "CEGEP/a").unlink()
+        self.ok("sync")
+        self.assertEqual(self.there(), {
+            "School/top": "top", "School/Year/notes": "Year/notes", "School/Year/mine": "S", "School/Year/CEGEP/mine": "M",
+            "School/Year/CEGEP/sub/b": "Year/CEGEP/sub/b", "School/Year/CEGEP/sub/theirs": "T"})
+        self.assertEqual(self.read("CEGEP/sub/theirs"), "T")
+        self.assertQuiet()
+
+    def test_all_of_drive(self):
+        self.drive_put("/my-files/loose", "L")
+        self.mkfile("School/mine", "M")
+        (self.home / "CEGEP").mkdir()
+        self.sync("~/School : /my-files", "~/CEGEP : /my-files/CEGEP")
+        self.ok("sync")
+        self.assertEqual((self.read("School/loose"), self.there()), ("L", {"loose": "L", "mine": "M"}))
+        (self.home / "School/loose").unlink()
+        self.mkfile("CEGEP/a", "A")
+        self.ok("sync")
+        self.assertEqual(self.there(), {"mine": "M", "CEGEP/a": "A"})
+        self.assertQuiet()
+
+    def test_three_levels(self):
+        (self.home / "CEGEP").mkdir()
+        self.mkfile("Thesis/t", "T")
+        self.sync("~/Thesis : /my-files/School/CEGEP/Work/Thesis", "~/School : /my-files/School", "~/CEGEP : /my-files/School/CEGEP")
+        self.mkfile("CEGEP/Work/w", "W")
+        self.ok("sync")
+        self.assertEqual(self.there(), {"School/CEGEP/Work/w": "W", "School/CEGEP/Work/Thesis/t": "T"})
+        self.assertEqual(os.readlink(self.home / "School/CEGEP"), str(self.home / "CEGEP"))
+        self.assertEqual(os.readlink(self.home / "CEGEP/Work/Thesis"), str(self.home / "Thesis"))
+        self.assertIn("two-way", self.ok("mode", "School/CEGEP/Work/Thesis/t").stdout)
+        self.assertQuiet()
+
+    # What happens to the folder around it
+
+    def test_deleting_the_folder_around_it_here(self):
+        self.begin()
+        shutil.rmtree(self.home / "School/Year")
+        self.ok("sync")
+        self.assertEqual(self.drive_trash_names(), ["notes"])
+        self.assertEqual(set(self.there()), {"School/top", "School/Year/CEGEP/a", "School/Year/CEGEP/sub/b"})
+        self.assertEqual(set(self.here()), {"School/top", "CEGEP/a", "CEGEP/sub/b"})
+        self.assertTrue(self.link.is_symlink())   # the folder is still on Drive, so it's back with the link
+        self.assertQuiet()
+
+    def test_deleting_the_folder_around_it_when_it_cant_be_seen(self):
+        """Excluded names aren't looked into on Drive, so nothing shows that the pair is in there."""
+        self.drive_put(f"{self.remote}/Year/.hidden/CEGEP/a", "A")
+        self.drive_put(f"{self.remote}/Year/notes", "N")
+        (self.home / "CEGEP").mkdir()
+        self.exclude(".hidden")
+        self.nest(f"{self.remote}/Year/.hidden/CEGEP")
+        self.ok("sync")
+        shutil.rmtree(self.home / "School/Year")
+        self.ok("sync")
+        self.assertEqual(self.there(), {"School/Year/.hidden/CEGEP/a": "A"})
+
+    def test_trashing_the_folder_around_it_on_drive(self):
+        """The pair's own folder is gone then, and that never counts as emptied. The rest goes on."""
+        self.begin()
+        self.drive_trash(f"{self.remote}/Year")
+        self.mkfile("School/new", "N")
+        for attempt in range(2):
+            result = self.run_ez("sync")
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn(f"the Drive folder {self.INNER} for ~/CEGEP is missing", result.stderr)
+            self.assertEqual(self.there(), {"School/top": "top", "School/new": "N"})
+            self.assertFalse(self.drive_exists(f"{self.remote}/Year"))
+            self.assertEqual(set(self.here()), {"School/top", "School/new", "CEGEP/a", "CEGEP/sub/b"})
+        self.assertEqual(self.run_ez("sync", "CEGEP").returncode, 1)
+
+    def test_renaming_the_folder_around_it_here(self):
+        self.begin()
+        os.rename(self.home / "School/Year", self.home / "School/Year: 1")
+        self.mkfile("CEGEP/new", "N")
+        self.ok("sync")
+        self.assertEqual(self.drive_names(self.remote), ["Year: 1", "top"])
+        self.assertEqual(self.line(), "~/CEGEP : /my-files/School/Year\\: 1/CEGEP")
+        self.assertEqual(self.there()["School/Year: 1/CEGEP/new"], "N")
+        self.assertEqual([p.name for p in self.home.glob("School/*/CEGEP")], ["CEGEP"])
+        # Its records came along: a deletion is still one.
+        (self.home / "CEGEP/a").unlink()
+        self.ok("sync")
+        self.assertNotIn("School/Year: 1/CEGEP/a", self.there())
+        self.assertQuiet()
+
+    def test_renaming_the_folder_around_it_on_drive(self):
+        self.begin()
+        self.drive_move(f"{self.remote}/Year", self.remote, "Year 1")
+        self.assertIn("/my-files/School/Year 1/CEGEP\n  nothing to do", self.ok("preview").stdout)
+        self.assertEqual(self.line(), f"~/CEGEP : {self.INNER}")
+        self.assertIn("/my-files/School/Year 1/CEGEP", self.ok("check").stdout)
+        (self.home / "CEGEP/a").unlink()
+        self.ok("sync")
+        self.assertEqual(self.line(), "~/CEGEP : /my-files/School/Year 1/CEGEP")
+        self.assertEqual(set(self.there()), {"School/top", "School/Year 1/notes", "School/Year 1/CEGEP/sub/b"})
+        self.assertEqual(self.local_names("School"), ["Year 1", "top"])
+        self.assertEqual(os.readlink(self.home / "School/Year 1/CEGEP"), str(self.home / "CEGEP"))
+        self.assertQuiet()
+
+    def test_moving_the_pairs_own_folder_on_drive(self):
+        self.begin()
+        self.drive_move(self.INNER, "/my-files/Elsewhere", "Renamed")
+        self.drive_put(f"{self.INNER}/another", "A")   # a new folder with the old name is something else
+        self.ok("sync")
+        self.assertEqual(self.line(), "~/CEGEP : /my-files/Elsewhere/Renamed")
+        self.assertEqual(set(self.here()), {"School/top", "School/Year/notes", "School/Year/CEGEP/another", "CEGEP/a", "CEGEP/sub/b"})
+        self.assertFalse(self.link.is_symlink())
+
+    def test_a_new_name_that_the_config_cant_have(self):
+        self.begin()
+        self.drive_move(self.INNER, f"{self.remote}/Year", "space ")
+        before = (self.config / "sync").read_text()
+        result = self.run_ez("sync")
+        self.assertIn("is missing", result.stderr)
+        self.assertEqual((self.config / "sync").read_text(), before)
+        self.assertEqual(set(self.there()), {"School/top", "School/Year/notes", "School/Year/space /a", "School/Year/space /sub/b"})
+
+    def test_undo_after_the_folder_around_it_was_renamed(self):
+        self.begin()
+        self.mkfile("CEGEP/new", "N")
+        self.ok("sync")
+        os.rename(self.home / "School/Year", self.home / "School/Year 1")
+        self.ok("sync", "School")
+        self.ok("undo", "CEGEP", "--yes")
+        self.assertEqual(set(self.there()), {"School/top", "School/Year 1/notes", "School/Year 1/CEGEP/a", "School/Year 1/CEGEP/sub/b"})
+
+    def test_undo_leaves_a_folder_that_holds_another_pair(self):
+        self.mkfile("School/Year/notes", "N")
+        self.ok("sync")
+        self.mkfile("CEGEP/a", "A")
+        self.nest()
+        self.ok("sync", "CEGEP")
+        result = self.run_ez("undo", "School", "--yes")
+        self.assertIn("/my-files/School/Year on Drive also holds ~/CEGEP; left as it is", result.stdout)
+        self.assertEqual(self.there(), {"School/Year/notes": "N", "School/Year/CEGEP/a": "A"})
+
+    # Links
+
+    def test_a_link_shows_it_in_both_places(self):
+        self.begin()
+        self.assertEqual(os.readlink(self.link), str(self.home / "CEGEP"))
+        self.assertEqual((self.link / "a").read_text(), "Year/CEGEP/a")
+        self.assertIn("two-way", self.ok("mode", "School/Year/CEGEP/sub").stdout)
+        self.assertEqual(self.status("School/Year/CEGEP/sub")["paths"][0]["path"], str(self.home / "CEGEP/sub"))
+        with self.subTest("deleted: it comes back, and nothing else happens"):
+            self.link.unlink()
+            self.assertQuiet()
+            self.assertTrue(self.link.is_symlink())
+        with self.subTest("moved: a new one is made, and the other is left alone"):
+            os.rename(self.link, self.home / "School/mine")
+            self.assertQuiet()
+            self.assertTrue(self.link.is_symlink() and (self.home / "School/mine").is_symlink())
+        with self.subTest("the pair's folder is gone: nothing is deleted"):
+            os.rename(self.home / "CEGEP", self.home / "unplugged")
+            self.assertEqual(self.run_ez("sync").returncode, 2)
+            self.assertEqual(self.drive_trash_names(), [])
+            os.rename(self.home / "unplugged", self.home / "CEGEP")
+            self.assertQuiet()
+
+    def test_links_follow_the_config(self):
+        self.begin()
+        self.settings("autolink = off\n")
+        self.ok("sync")
+        self.assertFalse(self.link.is_symlink())
+        self.settings("autolink = on\n")
+        self.ok("sync")
+        self.assertTrue(self.link.is_symlink())
+        os.rename(self.home / "CEGEP", self.home / "College")
+        self.nest(local="~/College")
+        self.ok("sync")
+        self.assertEqual(os.readlink(self.link), str(self.home / "College"))
+        self.sync("~/School : /my-files/School")
+        self.ok("sync")
+        self.assertEqual((self.link.is_symlink(), (self.link / "a").read_text()), (False, "Year/CEGEP/a"))
+        self.assertEqual(self.local_names("College"), ["a", "sub"])
+
+    def test_links_that_ezproton_didnt_make_are_left_alone(self):
+        self.link.parent.mkdir()
+        for target in ("somewhere", str(self.home / "CEGEP")):
+            with self.subTest(target=target):
+                os.symlink(target, self.link)
+                (self.home / "CEGEP").mkdir(exist_ok=True)
+                self.nest()
+                self.ok("sync")
+                self.settings("autolink = off\n")
+                self.ok("sync")
+                self.assertEqual(os.readlink(self.link), target)
+                self.link.unlink()
+                self.settings("")
+
+    def test_links_in_a_read_only_folder_are_made_and_removed_later(self):
+        self.begin()
+        for setting, there in (("off", False), ("on", True)):
+            with self.subTest(setting=setting):
+                self.settings(f"autolink = {setting}\n")
+                self.link.parent.chmod(0o555)
+                self.assertQuiet()
+                self.assertEqual(self.link.is_symlink(), not there)
+                self.link.parent.chmod(0o755)
+                self.assertQuiet()
+                self.assertEqual(self.link.is_symlink(), there)
+
+    def test_something_real_in_its_place_is_reported(self):
+        self.begin()
+        self.link.unlink()
+        self.mkfile("School/Year/CEGEP/stray", "S")
+        said = "~/School/Year/CEGEP isn't synced, because that place on Drive is for ~/CEGEP"
+        self.assertIn(said, self.ok("sync").stderr)
+        self.assertIn(said, self.ok("status").stderr)
+        self.assertIn(said, self.status()["warnings"][0])
+        self.assertIn(said, self.run_ez("check").stdout)
+        self.assertNotIn("School/Year/CEGEP/stray", self.there())
+        self.drive_trash(f"{self.remote}/Year/notes")
+        self.ok("sync")
+        self.assertEqual(self.read("School/Year/CEGEP/stray"), "S")
+
+    # Switching over
+
+    def edit(self, text, *answers):
+        script = self.tmp / "editor.py"
+        script.write_text(f"import sys\nopen(sys.argv[1], 'w').write({text!r})\n")
+        env = {"EDITOR": f"{sys.executable} {script}"}
+        if answers:
+            code, out = self.run_tty("edit", "sync", env=env, answers=answers)
+        else:
+            result = self.run_ez("edit", "sync", env=env)
+            code, out = result.returncode, result.stdout + result.stderr
+        self.assertEqual(code, 0, out)
+        return out
+
+    BOTH = f"~/School : /my-files/School\n~/CEGEP : {INNER}\n"
+
+    def before(self):
+        """Only ~/School, with a rule and an offloaded file in what becomes a pair of its own."""
+        for name in ("Year/notes", "Year/CEGEP/a", "Year/CEGEP/old/b", "Year/CEGEP/old/c"):
+            self.mkfile(f"School/{name}", name)
+        self.ok("sync")
+        self.ok("offload", "School/Year/CEGEP/old", "--now")
+        self.ok("restore", "School/Year/CEGEP/old/c", "--for", "5d")
+        self.clear_calls()
+
+    def settled(self):
+        """Nothing was copied or deleted on the way, and the offloaded file still is."""
+        self.ok("sync")
+        self.assertEqual(self.transfers() + self.move_calls() + self.calls_of("trash"), [])
+        self.assertEqual(set(self.there()), {"School/Year/notes", "School/Year/CEGEP/a", "School/Year/CEGEP/old/b",
+                                             "School/Year/CEGEP/old/c"})
+
+    def test_edit_moves_the_folder_there_and_back(self):
+        self.before()
+        self.assertIn("Moved ~/School/Year/CEGEP to ~/CEGEP.", self.edit(self.BOTH, "y"))
+        self.assertTrue(self.link.is_symlink())
+        self.settled()
+        self.assertEqual(self.local_names("CEGEP/old"), ["b.offloaded", "c"])
+        self.assertEqual(self.rule_lines(), ["~/CEGEP/old : offload"])
+        out = self.edit("~/School : /my-files/School\n", "y")
+        self.assertIn("~/CEGEP will no longer be synced on its own", out)
+        self.assertIn("Moved ~/CEGEP to ~/School/Year/CEGEP.", out)
+        self.assertEqual((self.link.is_symlink(), (self.home / "CEGEP").exists()), (False, False))
+        self.settled()
+        self.assertEqual(self.local_names("School/Year/CEGEP/old"), ["b.offloaded", "c"])
+        self.assertEqual(self.rule_lines(), ["~/School/Year/CEGEP/old : offload"])
+
+    def test_moving_the_folder_yourself(self):
+        self.before()
+        self.assertIn("~/School/Year/CEGEP is still in its old place", self.edit(self.BOTH))
+        result = self.run_ez("sync")   # too early: the pair waits
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(f"mv {self.link} {self.home}/CEGEP", result.stderr)
+        os.rename(self.link, self.home / "CEGEP")
+        self.settled()
+        # The rule for the old path counts for the new one, and can still be changed.
+        self.assertEqual(self.local_names("CEGEP/old"), ["b.offloaded", "c"])
+        self.ok("mode", "CEGEP/old", "offload", "9d")
+        self.assertEqual(self.rule_lines(), ["~/CEGEP/old : offload : 9d"])
+
+    def test_keeping_the_folder_where_it_is(self):
+        self.begin()
+        self.edit("~/School : /my-files/School\n", "n")
+        self.ok("sync")
+        self.assertEqual(self.read("School/Year/CEGEP/a"), self.read("CEGEP/a"))
+        self.assertEqual(self.drive_trash_names(), [])
+
+    def test_edit_waits_for_a_sync_thats_running(self):
+        self.before()
+        with open(self.state / "lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            threading.Timer(4, lambda: fcntl.flock(lock, fcntl.LOCK_UN)).start()
+            out = self.edit(self.BOTH, "y")
+        self.assertLess(out.index("Waiting for the sync that's running"), out.index("Saved"))
+        self.settled()
+
+    def test_a_folder_that_cant_be_moved(self):
+        self.before()
+        self.link.parent.chmod(0o555)
+        script = self.tmp / "editor.py"
+        script.write_text(f"import sys\nopen(sys.argv[1], 'w').write({self.BOTH!r})\n")
+        code, out = self.run_tty("edit", "sync", env={"EDITOR": f"{sys.executable} {script}"}, answers=["y"])
+        self.assertEqual(code, 1)
+        self.assertIn("~/School/Year/CEGEP couldn't be moved to ~/CEGEP (Permission denied). Move it yourself.", out)
+        self.assertEqual((self.config / "sync").read_text(), self.BOTH)
+        self.run_ez("sync")
+        self.assertEqual(self.drive_trash_names(), [])
 
 
 class OffloadTests(RuleTestCase):
@@ -3837,7 +4177,7 @@ class RandomTests(RuleTestCase):
 
     def contents(self):
         """(contents here, in the desktop trash, live on Drive, anywhere on Drive)"""
-        here = {p.read_text() for p in (self.home / "School").rglob("*")
+        here = {p.read_text() for folder in ("School", "Inner") for p in (self.home / folder).rglob("*")
                 if p.is_file() and not (p.name.endswith(".offloaded") and "ezproton" in p.read_text())}
         trash = {p.read_text() for p in (self.trash / "files").rglob("*") if p.is_file()}
         with self.drive() as d:
@@ -3852,6 +4192,8 @@ class RandomTests(RuleTestCase):
         for line in self.rule_lines():
             path, mode = line.split(" : ")[:2]
             modes[path.replace("~/School", self.remote)] = mode
+        for line in (self.config / "sync").read_text().splitlines()[1:]:
+            modes[line.split(" : ")[1]] = "a pair of its own"
         found = set()
         with self.drive() as d:
             for node in d.nodes():
@@ -3877,12 +4219,18 @@ class RandomTests(RuleTestCase):
         event = 0
         school, day, log = self.home / "School", 0, []
         serial = iter(range(10 ** 6))
+        tops = [school]
+        if seed % 3 == 2:
+            tops.append(self.home / "Inner")
+            tops[1].mkdir()
+            self.sync(f"~/School : {self.remote}", f"~/Inner : {self.remote}/{pick.choice(('a/in', 'b/in/deep', 'c'))}")
+            self.settings(f"autolink = {pick.choice(('on', 'off'))}\n")
 
         def content():
             return f"{seed}-{next(serial)}" + "." * pick.randint(0, 9)
 
         def local(kind):
-            found = [p for p in school.rglob("*") if p.is_dir() == (kind == "dir")]
+            found = [p for top in tops for p in top.rglob("*") if p.is_dir() == (kind == "dir") and not p.is_symlink()]
             return pick.choice(sorted(found)) if found else None
 
         def on_drive(kind):
@@ -3895,11 +4243,11 @@ class RandomTests(RuleTestCase):
             what = pick.choice(("write", "write", "edit", "delete", "rename", "rmdir", "mvdir", "put", "put", "revise",
                                 "trash", "trashdir", "dmove", "dmovedir", "rule", "rule", "offload", "restore"))
             name = f"{pick.choice('mnopq')}{pick.randint(1, 3)}"
-            folder = pick.choice(self.FOLDERS)
+            folder, top = pick.choice(self.FOLDERS), pick.choice(tops)
             path = None
             if what == "write":
-                path = school / folder / name
-                if not path.exists() and not any(p.is_file() for p in path.parents if p != school and school in p.parents):
+                path = top / folder / name
+                if not path.exists() and not any(p.is_file() for p in path.parents if p != top and top in p.parents):
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_text(content())
             elif what in ("edit", "delete", "rename"):
@@ -3908,14 +4256,14 @@ class RandomTests(RuleTestCase):
                     path.write_text(content())
                 elif path and what == "delete":
                     path.unlink()
-                elif path and what == "rename" and (school / folder).is_dir() and not (school / folder / path.name).exists():
-                    os.rename(path, school / folder / path.name)
+                elif path and what == "rename" and (top / folder).is_dir() and not (top / folder / path.name).exists():
+                    os.rename(path, top / folder / path.name)
             elif what in ("rmdir", "mvdir"):
                 path = local("dir")
                 if path and what == "rmdir":
                     shutil.rmtree(path)
-                elif path and not (school / name).exists():
-                    os.rename(path, school / name)
+                elif path and not (top / name).exists():
+                    os.rename(path, top / name)
             elif what == "put":
                 path = f"{self.remote}/{folder}/{name}".replace("//", "/")
                 with self.drive() as d:
@@ -3977,7 +4325,7 @@ class RandomTests(RuleTestCase):
             elif how == "now" and part:
                 run("offload", str(part), "--now")
             elif how in ("changed", "reported"):
-                folders = [str(p.relative_to(school)) for p in school.rglob("*") if p.is_dir()] + [""]
+                folders = [str(p.relative_to(school)) for p in school.rglob("*") if p.is_dir() and not p.is_symlink()] + [""]
                 changed = dict.fromkeys(pick.sample(folders, len(folders) // 2 + 1), False)
                 if how == "reported":
                     folders, event = self.reported(event)
@@ -4519,6 +4867,61 @@ class DriveReportsTests(ServiceTestCase):
         self.start()
         self.wait(lambda: (self.home / "School/a/there").exists(), "the change")
 
+    def nest(self):
+        """b/sub is a pair of its own, and everything is synced."""
+        shutil.rmtree(self.home / "School/b/sub")
+        (self.home / "Sub").mkdir()
+        self.sync(f"~/School : {self.remote}", f"~/Sub : {self.remote}/b/sub")
+        self.start()
+        self.settle()
+        self.assertEqual(self.read("Sub/deep"), "b/sub/deep")
+        self.clear_calls()
+
+    def test_changes_in_a_pair_inside_another(self):
+        self.nest()
+        self.drive_put(f"{self.remote}/b/sub/new", "N")
+        self.mkfile("Sub/mine", "M")
+        self.settle()
+        self.assertEqual((self.read("Sub/new"), self.drive_read(f"{self.remote}/b/sub/mine")), ("N", "M"))
+        self.assertEqual(set(self.listed_folders()), {"sub"})
+
+    def test_renaming_the_folder_around_a_pair(self):
+        self.nest()
+        self.change(lambda d, at: at("b").update(name="B"))
+        self.wait(lambda: (self.config / "sync").read_text().endswith(f"~/Sub : {self.remote}/B/sub\n"), "the new name")
+        self.settle()
+        self.assertEqual(self.local_names("School"), ["B", "a", "c"])
+        self.drive_put(f"{self.remote}/B/sub/new", "N")
+        self.wait(lambda: self.read("Sub/new") == "N", "a change after that")
+
+    def test_a_pair_thats_missing_doesnt_stop_the_others(self):
+        self.nest()
+        self.drive_trash(f"{self.remote}/b")
+        self.mkfile("Sub/mine", "M")
+        self.wait(lambda: self.service_state()["state"] == "attention", "the warning")
+        self.assertIn("for ~/Sub is missing", self.service_state()["message"])
+        self.drive_put(f"{self.remote}/a/new", "N")
+        self.mkfile("School/c/mine", "M")
+        self.wait(lambda: self.read("School/a/new") == "N" and self.drive_exists(f"{self.remote}/c/mine"), "the other pair")
+
+    def test_links_are_kept_up_to_date(self):
+        self.nest()
+        link = self.home / "School/b/sub"
+        self.assertTrue(link.is_symlink())
+        link.unlink()
+        self.wait(link.is_symlink, "the link to come back")
+        self.settings("autolink = off\n")
+        self.wait(lambda: not link.is_symlink(), "the link to go")
+
+    def test_a_folder_that_comes_later_is_watched(self):
+        self.sync(f"~/School : {self.remote}", "~/Later : /my-files/Later")
+        self.start()
+        self.mkfile("Later/a", "A")
+        self.mkfile("School/a/f", "edited")   # any sync notices it
+        self.wait(lambda: self.drive_read(f"{self.remote}/a/f") == "edited", "the next sync")
+        self.mkfile("Later/b", "B")
+        self.wait(lambda: self.drive_read("/my-files/Later/b") == "B", "a change there")
+
     def test_signing_in_later_is_noticed(self):
         self.env["FAKE_EZ_LOGGED_OUT"] = str(self.tmp / "signed-out")
         (self.tmp / "signed-out").touch()
@@ -4546,12 +4949,18 @@ class LookAnywayTests(unittest.TestCase):
     def test_a_run_that_left_something_undone_brings_the_next_look_closer(self):
         self.service.say = lambda *args, **more: None
         self.service.warning = ""
-        for code, looked in ((self.ez.OK, {"pair": self.now}), (self.ez.PARTIAL, {}), (self.ez.LIMIT, {})):
-            self.service.job, self.service.stopped = ("changed", {}), False
-            self.service.looked, self.service.output = {"pair": self.now}, io.StringIO()
-            self.service.config.delete_limit = 1
-            self.service.finish(code)
-            self.assertEqual(self.service.looked, looked)
+        self.service.last_ok, self.service.config.delete_limit = {}, 1
+        self.ez.change_memory = lambda change: None
+        for code, job, looked in ((self.ez.OK, ("changed", {"pair": {}}), {"pair", "other"}),
+                                  (self.ez.PARTIAL, ("changed", {"pair": {}}), {"other"}),
+                                  (self.ez.LIMIT, ("changed", {"pair": {}}), {"other"}),
+                                  (self.ez.PARTIAL, ("full", "pair"), {"other"}),
+                                  (self.ez.PARTIAL, ("todo", ["pair/file"]), set())):
+            with self.subTest(code=code, job=job):
+                self.service.job, self.service.stopped, self.service.started = job, False, self.now
+                self.service.looked, self.service.output = {"pair": self.now, "other": self.now}, io.StringIO()
+                self.service.finish(code)
+                self.assertEqual(set(self.service.looked), looked)
 
     def test_drive_is_asked_again_before_the_next_try(self):
         """Without a connection at first, as when the Wi-Fi isn't there yet after signing in. Otherwise

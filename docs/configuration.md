@@ -15,8 +15,21 @@ Blank lines, repeated lines and lines starting with `#` are ignored. Paths start
 ~/School        : /my-files/Cégep/Session 3
 ```
 
-Each line is a *pair*. Drive folders must be inside `/my-files`, and are created if missing. Write
-`\:` for a `:` in a path. Pairs can't overlap, on either side.
+Each line is a *pair*. Drive folders are `/my-files` or inside it, and are created if missing. Write
+`\:` for a `:` in a path.
+
+### Folders inside each other on Drive
+
+A folder can be inside another pair's on Drive, and somewhere else here:
+
+```
+~/School        : /my-files/School
+~/CEGEP         : /my-files/School/CEGEP
+```
+
+`~/School` then leaves `CEGEP` to the second line, and shows it with a symlink, `~/School/CEGEP`. If that
+folder already exists, `ezproton edit sync` offers to move it to `~/CEGEP`. See
+[how it works](how-it-works.md#pairs-inside-each-other). Local folders can't be inside each other.
 
 ## `rules`: how parts of a pair are synced
 
@@ -53,6 +66,7 @@ aren't opened either, so excluding big tool folders makes syncs much faster.
 | `delete-limit` | `50` | Most deletions a sync may make without `--yes` |
 | `offload-after` | `3d` | How long offloaded files stay on this computer first |
 | `drive-check` | `30m` | How often the service looks through Drive for changes |
+| `autolink` | `on` | Whether a pair [inside another on Drive](#folders-inside-each-other-on-drive) is shown there with a symlink |
 
 Write them as `delete-limit = 100`. Times are a number and a unit: `30m`, `24h`, `7d`, `2w`.
 
