@@ -34,7 +34,6 @@ from unittest import mock
 HERE = Path(__file__).resolve().parent
 EZPROTON = HERE.parent / "ezproton"
 ROOT_NAME = "my-files"
-BACKUP_ROOT = "/my-files/Backups/testhost"
 # EZPROTON_TEST_SDK=1 runs everything through a fake ezproton-drive instead of a fake proton-drive.
 THROUGH_SDK = bool(os.environ.get("EZPROTON_TEST_SDK"))
 only_through_cli = unittest.skipIf(THROUGH_SDK, "about something only proton-drive does")
@@ -80,7 +79,6 @@ class EzTestCase(unittest.TestCase):
             "LANG": "C.UTF-8",
             "EZPROTON_KEEP_FREE": "0",
         }
-        self.settings(f"backup-root = {BACKUP_ROOT}\n")
 
     def install_fake(self, program):
         fake = self.tmp / "bin" / program
@@ -151,9 +149,6 @@ class EzTestCase(unittest.TestCase):
 
     def settings(self, text):
         self.write_config("settings", text)
-
-    def backup(self, *lines):
-        self.write_config("backup", "\n".join(lines) + "\n")
 
     def sync(self, *lines):
         self.write_config("sync", "\n".join(lines) + "\n")
@@ -251,15 +246,21 @@ class EzTestCase(unittest.TestCase):
 
 class CommandLineTests(EzTestCase):
     def test_no_arguments_shows_help_and_does_nothing(self):
-        self.backup("~/Documents")
+        self.sync("~/Documents : /my-files/Documents")
         self.mkfile("Documents/a.txt")
         result = self.ok()
         self.assertIn("Usage", result.stdout)
         self.assertEqual(self.calls(), [])
 
     def test_help_and_version(self):
-        self.assertIn("ezproton backup", self.ok("--help").stdout)
         self.assertRegex(self.ok("--version").stdout, r"ezproton \d+\.\d+")
+        commands = re.findall(r"^  (\w+)  ", self.ok("--help").stdout, re.M)
+        self.assertIn("sync", commands)
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertIn(f"Usage: ezproton {command}", self.ok(command, "--help").stdout)
+        self.assertIn("--for TIME", self.ok("restore", "--help").stdout)
+        self.assertEqual(self.calls(), [])
 
     def test_unknown_command_is_an_error(self):
         result = self.run_ez("bakup")
@@ -267,40 +268,48 @@ class CommandLineTests(EzTestCase):
         self.assertIn("bakup", result.stderr)
 
     def test_unknown_option_is_an_error(self):
-        self.assertEqual(self.run_ez("backup", "--dry").returncode, 1)
+        self.assertEqual(self.run_ez("sync", "--dry").returncode, 1)
         self.assertEqual(self.run_ez("last", "--files").returncode, 1)
 
     def test_path_argument_must_match_a_configured_entry(self):
-        self.backup("~/Documents")
+        self.sync("~/Documents : /my-files/Documents")
         self.mkfile("Documents/a.txt")
         (self.home / "Other").mkdir()
-        result = self.run_ez("backup", str(self.home / "Other"))
+        result = self.run_ez("sync", str(self.home / "Other"))
         self.assertEqual(result.returncode, 1)
         self.assertIn("Documents", result.stderr)
         self.assertEqual(self.calls_of("upload"), [])
 
-    def test_path_from_the_wrong_list_says_so(self):
-        self.backup("~/Documents")
-        self.sync("~/Music : /my-files/Music")
+    def test_arguments_that_mean_nothing_are_refused(self):
+        self.sync("~/Documents : /my-files/Documents")
+        self.mkfile("Documents/sub/a.txt")
+        for args in (["pause", "x"], ["resume", "x"], ["service", "maybe"], ["edit", "sync", "rules"], ["edit"], ["mode"],
+                     ["undo", "Documents/sub"], ["preview", "Documents/sub"], ["pause", "--for"], ["pause", "--for", "soon"],
+                     ["offload", "Documents/sub", "--now", "--after", "3d"], ["resume", "--for", "3d"]):
+            with self.subTest(args=args):
+                result = self.run_ez(*args)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn("ezproton --help", result.stderr)
+        self.assertEqual(self.calls(), [])
+
+    def test_a_pair_named_twice_is_handled_once(self):
+        self.sync("~/Documents : /my-files/Documents")
         self.mkfile("Documents/a.txt")
-        self.mkfile("Music/song.mp3")
-        result = self.run_ez("backup", str(self.home / "Music"))
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("sync", result.stderr.lower())
+        self.assertEqual(self.ok("preview", "Documents", "~/Documents").stdout.count("↔"), 1)
 
     def test_relative_path_argument_is_resolved_from_the_current_folder(self):
-        self.backup("~/Documents", "~/Work")
+        self.sync("~/Documents : /my-files/Documents", "~/Work : /my-files/Work")
         self.mkfile("Documents/a.txt")
         self.mkfile("Work/b.txt")
-        self.ok("backup", ".", cwd=str(self.home / "Documents"))
-        self.assertTrue(self.drive_exists(f"{BACKUP_ROOT}/Documents/a.txt"))
-        self.assertFalse(self.drive_exists(f"{BACKUP_ROOT}/Work"))
+        self.ok("sync", ".", cwd=str(self.home / "Documents"))
+        self.assertTrue(self.drive_exists("/my-files/Documents/a.txt"))
+        self.assertFalse(self.drive_exists("/my-files/Work"))
 
     def test_double_dash_allows_paths_starting_with_a_dash(self):
-        self.backup("~/-notes")
+        self.sync("~/-notes : /my-files/-notes")
         self.mkfile("-notes/a.txt")
-        self.ok("backup", "--", "-notes", cwd=str(self.home))
-        self.assertTrue(self.drive_exists(f"{BACKUP_ROOT}/-notes/a.txt"))
+        self.ok("sync", "--", "-notes", cwd=str(self.home))
+        self.assertTrue(self.drive_exists("/my-files/-notes/a.txt"))
 
 
 # --------------------------------------------------------------------------------------------
@@ -310,18 +319,18 @@ class CommandLineTests(EzTestCase):
 
 class ConfigTests(EzTestCase):
     def test_comments_spaces_windows_line_endings_and_duplicates_are_ignored(self):
-        self.write_config("backup", "  # comment\r\n\r\n   ~/Documents/   \r\n~/Documents\r\n")
+        self.write_config("sync", "  # comment\r\n\r\n  ~/Documents/ : /my-files/Documents  \r\n~/Documents/ : /my-files/Documents\r\n")
         self.write_config("exclude", " node_modules \r\n#x\r\n")
         self.mkfile("Documents/a.txt")
         self.mkfile("Documents/node_modules/dep.js")
-        self.ok("backup")
-        self.assertTrue(self.drive_exists(f"{BACKUP_ROOT}/Documents/a.txt"))
-        self.assertFalse(self.drive_exists(f"{BACKUP_ROOT}/Documents/node_modules"))
+        self.ok("sync")
+        self.assertTrue(self.drive_exists("/my-files/Documents/a.txt"))
+        self.assertFalse(self.drive_exists("/my-files/Documents/node_modules"))
 
     def test_relative_paths_in_config_are_refused(self):
-        self.backup("Documents")
+        self.sync("Documents : /my-files/Documents")
         self.mkfile("Documents/a.txt")
-        result = self.run_ez("backup")
+        result = self.run_ez("sync")
         self.assertEqual(result.returncode, 1)
         self.assertIn("Documents", result.stderr)
         self.assertEqual(self.calls_of("upload"), [])
@@ -331,59 +340,53 @@ class ConfigTests(EzTestCase):
         self.mkfile("Music/a.mp3")
         self.assertEqual(self.run_ez("sync").returncode, 1)
 
-    def test_backup_root_must_be_inside_my_files(self):
-        self.settings("backup-root = /Backups\n")
-        self.backup("~/Documents")
-        self.mkfile("Documents/a.txt")
-        self.assertEqual(self.run_ez("backup").returncode, 1)
-
-    def test_custom_separator(self):
-        self.settings(f"backup-root = {BACKUP_ROOT}\nseparator = |\n")
-        self.sync("~/Music | /my-files/Music")
-        self.mkfile("Music/a.mp3", "song")
-        self.ok("sync")
-        self.assertEqual(self.drive_read("/my-files/Music/a.mp3"), "song")
-
     def test_escaped_separator_in_a_path(self):
         self.sync(r"~/Times 12\:30 : /my-files/Times")
         self.mkfile("Times 12:30/a.txt", "t")
         self.ok("sync")
         self.assertEqual(self.drive_read("/my-files/Times/a.txt"), "t")
 
-    def test_invalid_separator_is_refused(self):
-        self.settings("separator = /\n")
-        self.backup("~/Documents")
-        self.mkfile("Documents/a.txt")
-        self.assertEqual(self.run_ez("backup").returncode, 1)
-
-    def test_same_folder_in_backup_and_sync_is_refused(self):
-        self.backup("~/Music")
-        self.sync("~/Music : /my-files/Music")
+    def test_mistakes_are_explained_and_nothing_is_done(self):
         self.mkfile("Music/a.mp3")
-        result = self.run_ez("backup")
-        self.assertEqual(result.returncode, 1)
+        pair = "~/Music : /my-files/Music\n"
+        for name, text, said in (
+                ("settings", "delete-limit 5", 'expected "name = value"'),
+                ("settings", "delete-limit = many", "whole number"),
+                ("settings", "drive-check = often", "must be a time"),
+                ("settings", "backup-root = /my-files/Backups", 'unknown setting "backup-root"'),
+                ("sync", "~/Music", "local folder : Drive folder"),
+                ("sync", "~/Music : /my-files/Music : x", "local folder : Drive folder"),
+                ("sync", "~/Music : /my-files/../x", "inside /my-files"),
+                ("sync", "~/Music : /my-files", "inside /my-files"),
+                ("sync", "/ : /my-files/Everything", "not / itself"),
+                ("sync", pair + "~/Music : /my-files/Other", "listed twice"),
+                ("sync", pair + "~/Videos : /my-files/Music", "used by two pairs")):
+            with self.subTest(text=text):
+                self.settings("")
+                self.write_config("sync", pair)
+                self.write_config(name, text + "\n")
+                result = self.run_ez("sync")
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(said, result.stderr)
+                self.assertIn(said, self.run_ez("check").stdout)
         self.assertEqual(self.calls_of("upload"), [])
 
-    def test_two_backup_folders_with_the_same_name_are_refused(self):
-        self.backup("~/Work/notes", "~/School/notes")
-        self.mkfile("Work/notes/a.txt")
-        self.mkfile("School/notes/b.txt")
-        result = self.run_ez("backup")
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("notes", result.stderr)
+    def test_settings_are_used(self):
+        self.settings("delete-limit = 0   # none\noffload-after = 2h\ndrive-check = 1s\n")
+        module = load_ezproton()
+        with mock.patch.object(module, "CONFIG_DIR", str(self.config)):
+            config = module.load_config()
+        self.assertEqual((config.problems, config.delete_limit, config.offload_after, config.drive_check), ([], 0, 7200, 60))
+
+    def test_nothing_set_up_says_what_to_do(self):
+        for command in ("sync", "preview", "check", "status"):
+            self.assertIn("ezproton edit sync", self.ok(command).stdout, command)
+        self.assertIn("ezproton edit sync", self.run_ez("service").stderr)
 
     def test_overlapping_folders_are_refused(self):
-        self.backup("~/Documents")
-        self.sync("~/Documents/School : /my-files/School")
+        self.sync("~/Documents : /my-files/Documents", "~/Documents/School : /my-files/School")
         self.mkfile("Documents/School/a.txt")
         self.assertEqual(self.run_ez("sync").returncode, 1)
-
-    def test_backup_root_inside_a_synced_drive_folder_is_refused(self):
-        self.backup("~/Documents")
-        self.sync("~/Stuff : /my-files/Backups")
-        self.mkfile("Documents/a.txt")
-        self.mkfile("Stuff/b.txt")
-        self.assertEqual(self.run_ez("backup").returncode, 1)
 
     def test_overlapping_sync_drive_folders_are_refused(self):
         self.sync("~/Music : /my-files/Media", "~/Videos : /my-files/Media/Videos")
@@ -392,49 +395,42 @@ class ConfigTests(EzTestCase):
         self.assertEqual(self.run_ez("sync").returncode, 1)
 
     def test_missing_local_folder_stops_before_changing_anything(self):
-        self.backup("~/Documents", "~/Gone")
+        self.sync("~/Documents : /my-files/Documents", "~/Gone : /my-files/Gone")
         self.mkfile("Documents/a.txt")
-        result = self.run_ez("backup")
+        result = self.run_ez("sync")
         self.assertEqual(result.returncode, 1)
         self.assertIn("Gone", result.stderr)
         self.assertEqual(self.calls_of("upload"), [])
 
     def test_exclude_line_with_a_slash_is_ignored_with_a_warning(self):
-        self.backup("~/Documents")
+        self.sync("~/Documents : /my-files/Documents")
         self.exclude("sub/a.txt")
         self.mkfile("Documents/sub/a.txt")
-        result = self.ok("backup")
+        result = self.ok("sync")
         self.assertIn("sub/a.txt", result.stderr)
-        self.assertTrue(self.drive_exists(f"{BACKUP_ROOT}/Documents/sub/a.txt"))
+        self.assertTrue(self.drive_exists("/my-files/Documents/sub/a.txt"))
 
-    def test_hostname_default_for_backup_root(self):
-        self.settings("")
-        self.backup("~/Documents")
-        self.mkfile("Documents/a.txt")
-        self.ok("backup")
-        host = os.uname().nodename
-        self.assertTrue(self.drive_exists(f"/my-files/Backups/{host}/Documents/a.txt"))
 
 
 # --------------------------------------------------------------------------------------------
-# Backup
+# Uploads, and what every sync does first
 # --------------------------------------------------------------------------------------------
 
 
-class BackupTests(EzTestCase):
+class UploadTests(EzTestCase):
     def setUp(self):
         super().setUp()
-        self.backup("~/Documents")
-        self.root = f"{BACKUP_ROOT}/Documents"
+        self.sync("~/Documents : /my-files/Documents")
+        self.root = "/my-files/Documents"
 
-    def test_first_backup_uploads_files_but_not_excluded_names_or_symlinks(self):
+    def test_first_sync_uploads_files_but_not_excluded_names_or_symlinks(self):
         self.exclude("node_modules", "*.iso")
         self.mkfile("Documents/a.txt", "A")
         self.mkfile("Documents/sub/b.txt", "B")
         self.mkfile("Documents/proj/node_modules/dep.js")
         self.mkfile("Documents/big.iso")
         os.symlink("/etc/hostname", self.home / "Documents/link")
-        self.ok("backup")
+        self.ok("sync")
         self.assertEqual(self.drive_read(f"{self.root}/a.txt"), "A")
         self.assertEqual(self.drive_read(f"{self.root}/sub/b.txt"), "B")
         self.assertTrue(self.drive_exists(f"{self.root}/proj"))
@@ -442,33 +438,27 @@ class BackupTests(EzTestCase):
         self.assertFalse(self.drive_exists(f"{self.root}/big.iso"))
         self.assertFalse(self.drive_exists(f"{self.root}/link"))
 
-    def test_a_file_can_be_listed_instead_of_a_folder(self):
-        self.backup("~/notes.md")
-        self.mkfile("notes.md", "n")
-        self.ok("backup")
-        self.assertEqual(self.drive_read(f"{BACKUP_ROOT}/notes.md"), "n")
-
     def test_unchanged_files_are_not_uploaded_again(self):
         self.mkfile("Documents/a.txt", "A")
-        self.ok("backup")
+        self.ok("sync")
         self.clear_calls()
-        self.ok("backup")
+        self.ok("sync")
         self.assertEqual(self.calls_of("upload"), [])
 
     def test_changed_file_becomes_a_new_version(self):
         self.mkfile("Documents/a.txt", "v1")
-        self.ok("backup")
+        self.ok("sync")
         self.mkfile("Documents/a.txt", "version 2", mtime=time.time() + 5)
-        self.ok("backup")
+        self.ok("sync")
         self.assertEqual(self.drive_read(f"{self.root}/a.txt"), "version 2")
         self.assertEqual(self.drive_revisions(f"{self.root}/a.txt"), 2)
 
     def test_deleted_file_goes_to_drive_trash(self):
         self.mkfile("Documents/a.txt")
         self.mkfile("Documents/b.txt")
-        self.ok("backup")
+        self.ok("sync")
         (self.home / "Documents/a.txt").unlink()
-        self.ok("backup")
+        self.ok("sync")
         self.assertFalse(self.drive_exists(f"{self.root}/a.txt"))
         self.assertTrue(self.drive_exists(f"{self.root}/b.txt"))
         self.assertIn("a.txt", self.drive_trash_names())
@@ -477,52 +467,27 @@ class BackupTests(EzTestCase):
         self.mkfile("Documents/old/x.txt")
         self.mkfile("Documents/old/y.txt")
         self.mkfile("Documents/keep.txt")
-        self.ok("backup")
+        self.ok("sync")
         shutil.rmtree(self.home / "Documents/old")
-        self.ok("backup")
+        self.ok("sync")
         self.assertEqual(self.drive_trash_names(), ["old"])
         self.assertTrue(self.drive_exists(f"{self.root}/keep.txt"))
 
-    def test_own_mode_leaves_files_added_on_drive_alone(self):
-        self.mkfile("Documents/a.txt")
-        self.ok("backup")
-        self.drive_put(f"{self.root}/added-by-hand.txt", "manual")
-        self.ok("backup")
-        self.assertEqual(self.drive_read(f"{self.root}/added-by-hand.txt"), "manual")
-
-    def test_mirror_mode_trashes_files_added_on_drive(self):
-        self.backup("~/Documents : mirror")
-        self.mkfile("Documents/a.txt")
-        self.ok("backup")
-        self.drive_put(f"{self.root}/added-by-hand.txt", "manual")
-        self.ok("backup")
-        self.assertFalse(self.drive_exists(f"{self.root}/added-by-hand.txt"))
-        self.assertIn("added-by-hand.txt", self.drive_trash_names())
-
-    def test_mirror_mode_replaces_drive_content_that_differs(self):
-        self.backup("~/Documents : mirror")
-        self.mkfile("Documents/a.txt", "laptop")
-        self.ok("backup")
-        self.drive_put(f"{self.root}/a.txt", "changed on drive")
-        self.ok("backup")
-        self.assertEqual(self.drive_read(f"{self.root}/a.txt"), "laptop")
-
-    def test_newly_excluded_file_is_trashed_on_drive(self):
+    def test_newly_excluded_file_is_left_on_drive(self):
         self.mkfile("Documents/a.txt")
         self.mkfile("Documents/b.log")
-        self.ok("backup")
+        self.ok("sync")
         self.exclude("*.log")
-        self.ok("backup")
-        self.assertFalse(self.drive_exists(f"{self.root}/b.log"))
-        self.assertTrue(self.drive_exists(f"{self.root}/a.txt"))
+        self.ok("sync")
+        self.assertTrue(self.drive_exists(f"{self.root}/b.log"))
 
     def test_unreadable_file_is_skipped_and_its_drive_copy_kept(self):
         self.mkfile("Documents/a.txt", "A")
         secret = self.mkfile("Documents/s.txt", "S")
-        self.ok("backup")
+        self.ok("sync")
         self.mkfile("Documents/s.txt", "S2", mtime=time.time() + 5)
         secret.chmod(0)
-        result = self.run_ez("backup")
+        result = self.run_ez("sync")
         self.assertEqual(result.returncode, 2)
         self.assertIn("s.txt", result.stdout + result.stderr)
         self.assertEqual(self.drive_read(f"{self.root}/s.txt"), "S")
@@ -530,50 +495,50 @@ class BackupTests(EzTestCase):
     def test_upload_failure_is_partial_and_retried_next_run(self):
         self.mkfile("Documents/a.txt", "A")
         self.mkfile("Documents/bad.txt", "B")
-        result = self.run_ez("backup", env={"FAKE_PD_FAIL": "bad.txt"})
+        result = self.run_ez("sync", env={"FAKE_PD_FAIL": "bad.txt"})
         self.assertEqual(result.returncode, 2)
         self.assertFalse(self.drive_exists(f"{self.root}/bad.txt"))
-        self.ok("backup")
+        self.ok("sync")
         self.assertEqual(self.drive_read(f"{self.root}/bad.txt"), "B")
 
     def test_lost_state_reuploads_and_deletes_nothing(self):
         self.mkfile("Documents/a.txt")
         self.mkfile("Documents/b.txt")
-        self.ok("backup")
+        self.ok("sync")
         shutil.rmtree(self.state)
         (self.home / "Documents/b.txt").unlink()
-        self.ok("backup")
+        self.ok("sync")
         self.assertTrue(self.drive_exists(f"{self.root}/b.txt"))
         (self.home / "Documents/a.txt").unlink()
-        self.ok("backup")
+        self.ok("sync")
         self.assertFalse(self.drive_exists(f"{self.root}/a.txt"))
 
     def test_deletion_limit_stops_before_changing_anything(self):
-        self.settings(f"backup-root = {BACKUP_ROOT}\ndelete-limit = 2\n")
+        self.settings("delete-limit = 2\n")
         for n in range(4):
             self.mkfile(f"Documents/f{n}.txt")
-        self.ok("backup")
+        self.ok("sync")
         for n in range(4):
             (self.home / f"Documents/f{n}.txt").unlink()
         self.mkfile("Documents/new.txt")
-        result = self.run_ez("backup")
+        result = self.run_ez("sync")
         self.assertEqual(result.returncode, 3)
         self.assertIn("--yes", result.stdout + result.stderr)
         self.assertTrue(self.drive_exists(f"{self.root}/f0.txt"))
         self.assertFalse(self.drive_exists(f"{self.root}/new.txt"))
-        self.ok("backup", "--yes")
+        self.ok("sync", "--yes")
         self.assertFalse(self.drive_exists(f"{self.root}/f0.txt"))
         self.assertTrue(self.drive_exists(f"{self.root}/new.txt"))
 
     def test_offline_fails_before_doing_anything(self):
         self.mkfile("Documents/a.txt")
-        result = self.run_ez("backup", env={"FAKE_PD_OFFLINE": "1"})
+        result = self.run_ez("sync", env={"FAKE_PD_OFFLINE": "1"})
         self.assertEqual(result.returncode, 1)
         self.assertFalse(self.drive_exists(f"{self.root}/a.txt"))
 
     def test_logged_out_mentions_how_to_log_in(self):
         self.mkfile("Documents/a.txt")
-        result = self.run_ez("backup", env={"FAKE_PD_LOGGED_OUT": "1"})
+        result = self.run_ez("sync", env={"FAKE_PD_LOGGED_OUT": "1"})
         self.assertEqual(result.returncode, 1)
         self.assertIn("proton-drive auth login", result.stderr)
 
@@ -582,7 +547,7 @@ class BackupTests(EzTestCase):
         self.state.mkdir(parents=True, exist_ok=True)
         with open(self.state / "lock", "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            result = self.run_ez("backup")
+            result = self.run_ez("sync")
         self.assertEqual(result.returncode, 1)
         self.assertIn("already running", result.stderr)
         self.assertFalse(self.drive_exists(f"{self.root}/a.txt"))
@@ -764,7 +729,7 @@ class SyncTests(EzTestCase):
         self.assertEqual(self.drive_read("/my-files/Media/Laptop Music/a.mp3"), "A")
 
     def test_deletion_limit_counts_both_sides(self):
-        self.settings(f"backup-root = {BACKUP_ROOT}\ndelete-limit = 2\n")
+        self.settings("delete-limit = 2\n")
         for n in range(2):
             self.mkfile(f"Music/l{n}.mp3")
             self.mkfile(f"Music/r{n}.mp3")
@@ -814,10 +779,10 @@ class TimeoutTests(EzTestCase):
     """EZPROTON_CALL_TIMEOUT lowers the limit for quick calls, so the tests don't wait for long."""
 
     def test_uploads_have_no_time_limit(self):
-        self.backup("~/Documents")
+        self.sync("~/Documents : /my-files/Documents")
         self.mkfile("Documents/a.txt", "A")
-        self.ok("backup", env={"EZPROTON_CALL_TIMEOUT": "1", "FAKE_PD_SLOW": "upload=2.5"})
-        self.assertEqual(self.drive_read(f"{BACKUP_ROOT}/Documents/a.txt"), "A")
+        self.ok("sync", env={"EZPROTON_CALL_TIMEOUT": "1", "FAKE_PD_SLOW": "upload=2.5"})
+        self.assertEqual(self.drive_read("/my-files/Documents/a.txt"), "A")
 
     def test_downloads_have_no_time_limit(self):
         self.sync("~/Music : /my-files/Music")
@@ -827,10 +792,10 @@ class TimeoutTests(EzTestCase):
         self.assertEqual(self.read("Music/a.mp3"), "A")
 
     def test_a_hung_quick_call_times_out(self):
-        self.backup("~/Documents")
+        self.sync("~/Documents : /my-files/Documents")
         self.mkfile("Documents/a.txt")
         started = time.time()
-        result = self.run_ez("backup", env={"EZPROTON_CALL_TIMEOUT": "1", "FAKE_PD_SLOW": "info=5"})
+        result = self.run_ez("sync", env={"EZPROTON_CALL_TIMEOUT": "1", "FAKE_PD_SLOW": "info=5"})
         self.assertEqual(result.returncode, 1)
         self.assertIn("timed out", result.stderr)
         self.assertLess(time.time() - started, 4.5)
@@ -844,8 +809,7 @@ class TimeoutTests(EzTestCase):
 class InspectionTests(EzTestCase):
     def setUp(self):
         super().setUp()
-        self.backup("~/Documents")
-        self.sync("~/Music : /my-files/Music")
+        self.sync("~/Documents : /my-files/Documents", "~/Music : /my-files/Music")
         self.mkfile("Documents/a.txt")
         self.mkfile("Music/song.mp3")
 
@@ -856,13 +820,20 @@ class InspectionTests(EzTestCase):
         self.assertIn("/my-files/Music", result.stdout)
         self.assertEqual(self.calls_of("upload") + self.calls_of("download") + self.calls_of("trash"), [])
 
-    def test_check_can_be_limited_to_one_feature(self):
-        result = self.ok("check", "sync")
-        self.assertIn("~/Music", result.stdout)
-        self.assertNotIn("~/Documents", result.stdout)
+    def test_check_says_what_it_knows(self):
+        self.assertIn("not created yet", self.ok("check", "Music").stdout)
+        self.ok("sync")
+        out = self.ok("check", "Music").stdout
+        self.assertNotIn("not created yet", out)
+        self.assertNotIn("~/Documents", out)
+        self.assertRegex(out, r"last sync: +success")
+        result = self.run_ez("check", env={"FAKE_PD_OFFLINE": "1"})
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("can't reach Proton Drive", result.stdout)
+        self.assertRegex(result.stdout, r"on Drive: +unknown")
 
     def test_check_reports_a_missing_folder(self):
-        self.backup("~/Documents", "~/Gone")
+        self.sync("~/Documents : /my-files/Documents", "~/Gone : /my-files/Gone")
         result = self.run_ez("check")
         self.assertEqual(result.returncode, 1)
         self.assertIn("Gone", result.stdout + result.stderr)
@@ -874,38 +845,37 @@ class InspectionTests(EzTestCase):
         self.assertRegex(out, r"upload.*a\.txt")
         self.assertRegex(out, r"upload.*song\.mp3")
         self.assertRegex(out, r"download.*from-phone\.mp3")
-        self.assertFalse(self.drive_exists(f"{BACKUP_ROOT}/Documents/a.txt"))
+        self.assertFalse(self.drive_exists("/my-files/Documents/a.txt"))
         self.assertFalse((self.home / "Music/from-phone.mp3").exists())
         self.assertEqual(self.calls_of("upload") + self.calls_of("download"), [])
 
     def test_preview_shows_trash_actions(self):
-        self.ok("backup")
         self.ok("sync")
         (self.home / "Documents/a.txt").unlink()
         self.drive_trash("/my-files/Music/song.mp3")
         out = self.ok("preview").stdout
         self.assertRegex(out, r"trash.*Drive.*a\.txt|a\.txt.*trash.*Drive")
         self.assertRegex(out, r"trash.*(locally|desktop).*song\.mp3|song\.mp3.*trash.*(locally|desktop)")
-        self.assertTrue(self.drive_exists(f"{BACKUP_ROOT}/Documents/a.txt"))
+        self.assertTrue(self.drive_exists("/my-files/Documents/a.txt"))
 
     def test_preview_excluded_lists_skipped_paths(self):
         self.exclude("*.log")
         self.mkfile("Documents/debug.log")
-        out = self.ok("preview", "backup", "--excluded").stdout
+        out = self.ok("preview", "--excluded").stdout
         self.assertIn("debug.log", out)
         self.assertIn("*.log", out)
 
     def test_preview_warns_about_the_deletion_limit(self):
-        self.settings(f"backup-root = {BACKUP_ROOT}\ndelete-limit = 1\n")
+        self.settings("delete-limit = 1\n")
         self.mkfile("Documents/b.txt")
-        self.ok("backup")
+        self.ok("sync")
         (self.home / "Documents/a.txt").unlink()
         (self.home / "Documents/b.txt").unlink()
-        result = self.run_ez("preview", "backup")
+        result = self.run_ez("preview")
         self.assertIn("--yes", result.stdout + result.stderr)
 
     def test_last_reports_each_run(self):
-        self.ok("backup")
+        self.ok("sync", "~/Documents")
         out = self.ok("last").stdout
         self.assertIn("~/Documents", out)
         self.assertIn("success", out.lower())
@@ -914,11 +884,11 @@ class InspectionTests(EzTestCase):
 
     def test_last_reports_a_partial_run_and_its_log(self):
         self.mkfile("Documents/bad.txt")
-        self.run_ez("backup", env={"FAKE_PD_FAIL": "bad.txt"})
-        out = self.ok("last", "backup").stdout
+        self.run_ez("sync", env={"FAKE_PD_FAIL": "bad.txt"})
+        out = self.ok("last").stdout
         self.assertIn("partial", out.lower())
         self.assertIn("bad.txt", out)
-        self.assertIn("simulated upload failure", self.ok("last", "backup", "--log").stdout)
+        self.assertIn("simulated upload failure", self.ok("last", "--log").stdout)
 
 
 # --------------------------------------------------------------------------------------------
@@ -927,25 +897,25 @@ class InspectionTests(EzTestCase):
 
 
 class UndoTests(EzTestCase):
-    def test_undo_backup_trashes_new_uploads_and_restores_trashed_files(self):
-        self.backup("~/Documents")
-        root = f"{BACKUP_ROOT}/Documents"
+    def test_undo_trashes_new_uploads_and_restores_trashed_files(self):
+        self.sync("~/Documents : /my-files/Documents")
+        root = "/my-files/Documents"
         self.mkfile("Documents/old.txt", "O")
-        self.ok("backup")
+        self.ok("sync")
         (self.home / "Documents/old.txt").unlink()
         self.mkfile("Documents/new.txt", "N")
-        self.ok("backup")
-        self.ok("undo", "last", "backup", "--yes")
+        self.ok("sync")
+        self.ok("undo", "--yes")
         self.assertFalse(self.drive_exists(f"{root}/new.txt"))
         self.assertEqual(self.drive_read(f"{root}/old.txt"), "O")
 
     def test_undo_lists_new_versions_for_manual_restore(self):
-        self.backup("~/Documents")
+        self.sync("~/Documents : /my-files/Documents")
         self.mkfile("Documents/a.txt", "v1")
-        self.ok("backup")
+        self.ok("sync")
         self.mkfile("Documents/a.txt", "v2", mtime=time.time() + 5)
-        self.ok("backup")
-        result = self.run_ez("undo", "last", "backup", "--yes")
+        self.ok("sync")
+        result = self.run_ez("undo", "--yes")
         self.assertEqual(result.returncode, 2)
         self.assertIn("a.txt", result.stdout)
         self.assertIn("version", result.stdout.lower())
@@ -959,7 +929,7 @@ class UndoTests(EzTestCase):
         self.drive_trash("/my-files/Music/b.mp3")
         self.drive_put("/my-files/Music/new.mp3", "N")
         self.ok("sync")
-        self.ok("undo", "last", "sync", "--yes")
+        self.ok("undo", "--yes")
         self.assertEqual(self.read("Music/a.mp3"), "laptop v1")
         self.assertEqual(self.read("Music/b.mp3"), "B")
         self.assertFalse((self.home / "Music/new.mp3").exists())
@@ -971,7 +941,7 @@ class UndoTests(EzTestCase):
         self.mkfile("Music/a.mp3", "laptop edit", mtime=time.time() + 5)
         self.drive_put("/my-files/Music/a.mp3", "drive edit")
         self.ok("sync")
-        self.ok("undo", "last", "sync", "--yes")
+        self.ok("undo", "--yes")
         self.assertEqual(self.read("Music/a.mp3"), "laptop edit")
         self.assertEqual([p.name for p in (self.home / "Music").iterdir()], ["a.mp3"])
         with self.drive() as d:
@@ -985,75 +955,75 @@ class UndoTests(EzTestCase):
         self.drive_put("/my-files/Music/new.mp3", "N")
         self.ok("sync")
         self.mkfile("Music/new.mp3", "edited after", mtime=time.time() + 5)
-        result = self.run_ez("undo", "last", "sync", "--yes")
+        result = self.run_ez("undo", "--yes")
         self.assertEqual(result.returncode, 2)
         self.assertEqual(self.read("Music/new.mp3"), "edited after")
 
     def test_a_run_can_only_be_undone_once(self):
-        self.backup("~/Documents")
+        self.sync("~/Documents : /my-files/Documents")
         self.mkfile("Documents/a.txt")
-        self.ok("backup")
-        self.ok("undo", "last", "backup", "--yes")
-        self.assertEqual(self.run_ez("undo", "last", "backup", "--yes").returncode, 1)
+        self.ok("sync")
+        self.ok("undo", "--yes")
+        self.assertEqual(self.run_ez("undo", "--yes").returncode, 1)
 
     def test_undo_without_a_terminal_needs_yes(self):
-        self.backup("~/Documents")
+        self.sync("~/Documents : /my-files/Documents")
         self.mkfile("Documents/a.txt")
-        self.ok("backup")
-        result = self.run_ez("undo", "last", "backup")
+        self.ok("sync")
+        result = self.run_ez("undo")
         self.assertEqual(result.returncode, 1)
         self.assertIn("--yes", result.stderr)
-        self.assertTrue(self.drive_exists(f"{BACKUP_ROOT}/Documents/a.txt"))
+        self.assertTrue(self.drive_exists("/my-files/Documents/a.txt"))
 
-    def test_next_backup_after_undo_redoes_the_same_work(self):
-        self.backup("~/Documents")
+    def test_next_sync_after_undo_redoes_the_same_work(self):
+        self.sync("~/Documents : /my-files/Documents")
         self.mkfile("Documents/a.txt")
-        self.ok("backup")
-        self.ok("undo", "last", "backup", "--yes")
-        self.assertFalse(self.drive_exists(f"{BACKUP_ROOT}/Documents/a.txt"))
-        self.ok("backup")
-        self.assertTrue(self.drive_exists(f"{BACKUP_ROOT}/Documents/a.txt"))
+        self.ok("sync")
+        self.ok("undo", "--yes")
+        self.assertFalse(self.drive_exists("/my-files/Documents/a.txt"))
+        self.ok("sync")
+        self.assertTrue(self.drive_exists("/my-files/Documents/a.txt"))
 
     def _trash_with_a_same_named_blocker(self):
-        """Trash essay.txt through a backup, with an older same-named item ahead of it in the trash."""
-        self.backup("~/Documents")
+        """Trash essay.txt through a sync, with an older same-named item ahead of it in the trash."""
+        self.sync("~/Documents : /my-files/Documents")
         self.drive_put("/my-files/Elsewhere/essay.txt", "someone else's")
         self.drive_trash("/my-files/Elsewhere/essay.txt")
         self.mkfile("Documents/essay.txt", "mine")
-        self.ok("backup")
+        self.ok("sync")
         (self.home / "Documents/essay.txt").unlink()
-        self.ok("backup")
+        self.ok("sync")
         self.assertEqual(self.drive_trash_names(), ["essay.txt", "essay.txt"])
 
     @only_through_cli
     def test_undo_with_a_same_named_item_ahead_defaults_to_manual(self):
         self._trash_with_a_same_named_blocker()
-        result = self.run_ez("undo", "last", "backup", "--yes")
+        result = self.run_ez("undo", "--yes")
         self.assertEqual(result.returncode, 2)
         self.assertIn("drive.proton.me", result.stdout)
-        self.assertFalse(self.drive_exists(f"{BACKUP_ROOT}/Documents/essay.txt"))
+        self.assertFalse(self.drive_exists("/my-files/Documents/essay.txt"))
         self.assertEqual(self.drive_trash_names(), ["essay.txt", "essay.txt"])
 
     def test_undo_can_move_same_named_items_aside(self):
         self._trash_with_a_same_named_blocker()
-        code, out = self.run_tty("undo", "last", "backup", "--yes", answers=["s"])
+        code, out = self.run_tty("undo", "--yes", answers=["s"])
         self.assertEqual(code, 0, out)
-        self.assertEqual(self.drive_read(f"{BACKUP_ROOT}/Documents/essay.txt"), "mine")
+        self.assertEqual(self.drive_read("/my-files/Documents/essay.txt"), "mine")
         self.assertEqual(self.drive_trash_names(), ["essay.txt"])
         self.assertFalse(self.drive_exists("/my-files/Elsewhere/essay.txt"))
 
     @only_through_cli
     def test_undo_can_permanently_delete_same_named_items_after_typing_delete(self):
         self._trash_with_a_same_named_blocker()
-        code, out = self.run_tty("undo", "last", "backup", "--yes", answers=["d", "delete"])
+        code, out = self.run_tty("undo", "--yes", answers=["d", "delete"])
         self.assertEqual(code, 0, out)
-        self.assertEqual(self.drive_read(f"{BACKUP_ROOT}/Documents/essay.txt"), "mine")
+        self.assertEqual(self.drive_read("/my-files/Documents/essay.txt"), "mine")
         self.assertEqual(self.drive_trash_names(), [])
 
     @only_through_cli
     def test_permanent_delete_needs_the_word_delete(self):
         self._trash_with_a_same_named_blocker()
-        code, out = self.run_tty("undo", "last", "backup", "--yes", answers=["d", "yes"])
+        code, out = self.run_tty("undo", "--yes", answers=["d", "yes"])
         self.assertEqual(code, 2, out)
         self.assertEqual(self.drive_trash_names(), ["essay.txt", "essay.txt"])
 
@@ -1071,38 +1041,51 @@ class EditTests(EzTestCase):
         return f"{sys.executable} {script}"
 
     def test_edit_saves_a_valid_file(self):
-        self.ok("edit", "backup", "--editor", self.editor("~/Documents\n"))
-        self.assertEqual((self.config / "backup").read_text(), "~/Documents\n")
+        self.ok("edit", "sync", env={"EDITOR": self.editor("~/Documents : /my-files/x\n")})
+        self.assertEqual((self.config / "sync").read_text(), "~/Documents : /my-files/x\n")
 
     def test_edit_creates_a_missing_file_with_an_example(self):
         script = self.tmp / "keep.py"
         script.write_text("pass\n")
-        self.ok("edit", "sync", "--editor", f"{sys.executable} {script}")
+        self.ok("edit", "sync", env={"EDITOR": f"{sys.executable} {script}"})
         text = (self.config / "sync").read_text()
         self.assertTrue(all(line.startswith("#") or not line.strip() for line in text.splitlines()))
         self.assertIn(":", text)
 
     def test_invalid_edit_can_be_discarded(self):
-        self.backup("~/Documents")
-        code, out = self.run_tty("edit", "backup", "--editor", self.editor("Documents\n"), answers=["d"])
+        self.sync("~/Documents : /my-files/Documents")
+        code, out = self.run_tty("edit", "sync", env={"EDITOR": self.editor("Documents : /my-files/x\n")}, answers=["d"])
         self.assertIn("Documents", out)
-        self.assertEqual((self.config / "backup").read_text(), "~/Documents\n")
+        self.assertEqual((self.config / "sync").read_text(), "~/Documents : /my-files/Documents\n")
 
     def test_invalid_edit_can_be_kept_anyway(self):
-        code, out = self.run_tty("edit", "backup", "--editor", self.editor("Documents\n"), answers=["k"])
-        self.assertEqual((self.config / "backup").read_text(), "Documents\n")
+        code, out = self.run_tty("edit", "sync", env={"EDITOR": self.editor("Documents : /my-files/x\n")}, answers=["k"])
+        self.assertEqual((self.config / "sync").read_text(), "Documents : /my-files/x\n")
 
     def test_editor_precedence(self):
-        visual, editor = self.editor("~/FromVisual\n"), self.editor("~/FromEditor\n")
-        self.ok("edit", "backup", env={"VISUAL": visual, "EDITOR": editor})
-        self.assertEqual((self.config / "backup").read_text(), "~/FromVisual\n")
-        self.ok("edit", "backup", env={"EDITOR": editor})
-        self.assertEqual((self.config / "backup").read_text(), "~/FromEditor\n")
-        self.ok("edit", "backup", "--editor", self.editor("~/FromFlag\n"), env={"VISUAL": visual})
-        self.assertEqual((self.config / "backup").read_text(), "~/FromFlag\n")
+        visual, editor = self.editor("~/FromVisual : /my-files/x\n"), self.editor("~/FromEditor : /my-files/x\n")
+        self.ok("edit", "sync", env={"VISUAL": visual, "EDITOR": editor})
+        self.assertEqual((self.config / "sync").read_text(), "~/FromVisual : /my-files/x\n")
+        self.ok("edit", "sync", env={"EDITOR": editor})
+        self.assertEqual((self.config / "sync").read_text(), "~/FromEditor : /my-files/x\n")
+
+    def test_the_file_can_be_chosen_from_a_menu(self):
+        code, out = self.run_tty("edit", env={"EDITOR": self.editor("*.iso\n")}, answers=["3"])
+        self.assertEqual(code, 0, out)
+        self.assertEqual((self.config / "exclude").read_text(), "*.iso\n")
+
+    def test_an_editor_that_fails_changes_nothing(self):
+        result = self.run_ez("edit", "sync", env={"EDITOR": "false"})
+        self.assertEqual(result.returncode, 1)
+        self.assertFalse((self.config / "sync").exists())
+        self.assertEqual(list(self.config.glob("*.edit")), [])
+
+    def test_edit_without_a_terminal_refuses_problems(self):
+        self.assertEqual(self.run_ez("edit", "sync", env={"EDITOR": self.editor("x\n")}).returncode, 1)
+        self.assertFalse((self.config / "sync").exists())
 
     def test_edit_unknown_file_is_an_error(self):
-        self.assertEqual(self.run_ez("edit", "folders", "--editor", "true").returncode, 1)
+        self.assertEqual(self.run_ez("edit", "folders", env={"EDITOR": "true"}).returncode, 1)
 
 
 # --------------------------------------------------------------------------------------------
@@ -1118,47 +1101,47 @@ def signal_on(command, signal_name):
 class InterruptTests(EzTestCase):
     def setUp(self):
         super().setUp()
-        self.backup("~/Documents")
-        self.root = f"{BACKUP_ROOT}/Documents"
+        self.sync("~/Documents : /my-files/Documents")
+        self.root = "/my-files/Documents"
         self.mkfile("Documents/a.txt", "A")
         self.mkfile("Documents/b.txt", "B")
-        self.ok("backup")
+        self.ok("sync")
         # Next run: upload c.txt, then trash b.txt (interrupted there).
         self.mkfile("Documents/c.txt", "C")
         (self.home / "Documents/b.txt").unlink()
 
-    def test_interrupted_backup_is_recorded_as_interrupted(self):
-        result = self.run_ez("backup", env={"FAKE_PD_HOOK": signal_on("trash", "TERM")})
+    def test_interrupted_sync_is_recorded_as_interrupted(self):
+        result = self.run_ez("sync", env={"FAKE_PD_HOOK": signal_on("trash", "TERM")})
         self.assertEqual(result.returncode, 130, result.stdout + result.stderr)
         self.assertIn("interrupted", (result.stdout + result.stderr).lower())
-        self.assertIn("interrupted", self.ok("last", "backup").stdout.lower())
+        self.assertIn("interrupted", self.ok("last").stdout.lower())
 
     def test_ctrl_c_is_handled_the_same_way(self):
-        result = self.run_ez("backup", env={"FAKE_PD_HOOK": signal_on("trash", "INT")})
+        result = self.run_ez("sync", env={"FAKE_PD_HOOK": signal_on("trash", "INT")})
         self.assertEqual(result.returncode, 130)
-        self.assertIn("interrupted", self.ok("last", "backup").stdout.lower())
+        self.assertIn("interrupted", self.ok("last").stdout.lower())
 
     def test_undo_reverses_the_finished_part_of_an_interrupted_run(self):
-        self.run_ez("backup", env={"FAKE_PD_HOOK": signal_on("trash", "TERM")})
+        self.run_ez("sync", env={"FAKE_PD_HOOK": signal_on("trash", "TERM")})
         self.assertEqual(self.drive_read(f"{self.root}/c.txt"), "C")
-        self.ok("undo", "last", "backup", "--yes")
+        self.ok("undo", "--yes")
         self.assertFalse(self.drive_exists(f"{self.root}/c.txt"))
         self.assertTrue(self.drive_exists(f"{self.root}/b.txt"))
 
     def test_next_run_finishes_without_redoing_the_finished_part(self):
-        self.run_ez("backup", env={"FAKE_PD_HOOK": signal_on("trash", "TERM")})
+        self.run_ez("sync", env={"FAKE_PD_HOOK": signal_on("trash", "TERM")})
         self.clear_calls()
-        self.ok("backup")
+        self.ok("sync")
         self.assertEqual(self.calls_of("upload"), [])
         self.assertFalse(self.drive_exists(f"{self.root}/b.txt"))
         self.assertIn("b.txt", self.drive_trash_names())
 
     def test_a_killed_run_can_still_be_undone(self):
         # SIGKILL can't be caught: what was done must already be on disk.
-        result = self.run_ez("backup", env={"FAKE_PD_HOOK": signal_on("trash", "KILL")})
+        result = self.run_ez("sync", env={"FAKE_PD_HOOK": signal_on("trash", "KILL")})
         self.assertEqual(result.returncode, -9)
-        self.assertIn("didn't finish", self.ok("last", "backup").stdout)
-        self.ok("undo", "last", "backup", "--yes")
+        self.assertIn("didn't finish", self.ok("last").stdout)
+        self.ok("undo", "--yes")
         self.assertFalse(self.drive_exists(f"{self.root}/c.txt"))
 
     def test_interrupted_sync_keeps_what_it_finished(self):
@@ -1187,8 +1170,7 @@ class InterruptTests(EzTestCase):
 class ProgressTests(EzTestCase):
     def setUp(self):
         super().setUp()
-        self.backup("~/Documents")
-        self.sync("~/Music : /my-files/Music")
+        self.sync("~/Documents : /my-files/Documents", "~/Music : /my-files/Music")
         for n in range(3):
             self.mkfile(f"Documents/d{n}/file{n}.txt", "x" * (n + 1) * 1000)
         (self.home / "Music").mkdir()
@@ -1197,24 +1179,22 @@ class ProgressTests(EzTestCase):
         self.mkfile("Music/local.mp3", "L")
 
     def test_output_without_a_terminal_has_no_control_characters(self):
-        for command in ("backup", "sync", "preview"):
+        for command in ("preview", "sync"):
             result = self.ok(command)
             for stream in (result.stdout, result.stderr):
                 self.assertNotIn("\r", stream)
                 self.assertNotIn("\x1b", stream)
 
     def test_without_a_terminal_each_phase_gets_a_plain_line(self):
-        backup = self.ok("backup").stderr
-        self.assertIn("Uploading", backup)
         sync = self.ok("sync").stderr
+        self.assertIn("Uploading", sync)
         self.assertIn("Listing Drive", sync)
         self.assertIn("Downloading", sync)
 
     def test_quiet_shows_only_the_summary(self):
-        result = self.ok("backup", "--quiet")
+        result = self.ok("sync", "--quiet")
         self.assertEqual(result.stderr, "")
         self.assertIn("success", result.stdout)
-        self.assertEqual(self.ok("sync", "--quiet").stderr, "")
 
     def test_quiet_is_refused_where_it_means_nothing(self):
         self.assertEqual(self.run_ez("check", "--quiet").returncode, 1)
@@ -1225,8 +1205,6 @@ class ProgressTests(EzTestCase):
         self.assertIn("Listing Drive", out)
         self.assertIn("Downloading", out)
         self.assertRegex(out, "[█░]")
-        code, out = self.run_tty("backup", env={"COLUMNS": "100"})
-        self.assertEqual(code, 0, out)
         self.assertIn("Uploading", out)
         self.assertRegex(out, r"\d+(\.\d)? (B|KiB) / \d+(\.\d)? (B|KiB)")
 
@@ -1239,8 +1217,8 @@ class ProgressTests(EzTestCase):
         code, out = self.run_tty("preview", env={"COLUMNS": "100"})
         self.assertEqual(code, 0, out)
         self.assertIn("Listing Drive", out)
-        self.ok("backup")
-        code, out = self.run_tty("undo", "last", "backup", "--yes", env={"COLUMNS": "100"})
+        self.ok("sync")
+        code, out = self.run_tty("undo", "--yes", env={"COLUMNS": "100"})
         self.assertEqual(code, 0, out)
         self.assertIn("Undoing", out)
 
@@ -1295,17 +1273,6 @@ class ExcludedWalkTests(EzTestCase):
         self.assertFalse((self.home / "Code/proj/node_modules").exists())
         self.assertTrue(self.drive_exists("/my-files/Code/proj/node_modules/lib/deep/x.js"))
 
-    def test_mirror_backup_trashes_an_excluded_drive_folder_without_opening_it(self):
-        self.backup("~/Documents : mirror")
-        self.mkfile("Documents/a.txt")
-        self.ok("backup")
-        self.drive_put(f"{BACKUP_ROOT}/Documents/node_modules/deep/x.js", "dep")
-        self.exclude("node_modules")
-        self.clear_calls()
-        self.ok("backup")
-        self.assertIn("node_modules", self.drive_trash_names())
-        self.assertNotIn("node_modules", self.listed_folders())
-        self.assertNotIn("deep", self.listed_folders())
 
 
 # --------------------------------------------------------------------------------------------
@@ -1667,7 +1634,7 @@ class SdkTests(EzTestCase):
         self.assertEqual(self.helpers(), 1)
         self.assertFalse((self.drive_root / "shells.log").exists())
         self.assertIn("through ezproton-drive", self.ok("check").stdout)
-        self.assertIn('$ ezproton-drive upload {"files": ["', self.ok("last", "sync", "--log").stdout)
+        self.assertIn('$ ezproton-drive upload {"files": ["', self.ok("last", "--log").stdout)
 
     def test_without_it_proton_drive_is_used(self):
         (self.tmp / "bin/ezproton-drive").unlink()
@@ -1771,7 +1738,7 @@ class SdkTests(EzTestCase):
             self.drive_put("/my-files/here", content)
             with self.drive() as d:
                 d.trash(d.resolve_live("/my-files/here"))
-        self.ok("undo", "last", "sync", "--yes")
+        self.ok("undo", "--yes")
         self.assertEqual(self.drive_read("/my-files/Music/here"), "H")
         self.assertEqual(self.drive_trash_names(), ["here", "here"])
 
@@ -1884,7 +1851,7 @@ class RefusalTests(EzTestCase):
         (self.home / "Music/a.mp3").unlink()
         self.ok("sync")
         self.drive_put("/my-files/Music/a.mp3", "in its place")
-        result = self.run_ez("undo", "last", "--yes")
+        result = self.run_ez("undo", "--yes")
         self.assertEqual(result.returncode, 2, result.stdout)
         self.assertIn("already exists", result.stdout + result.stderr)
 
@@ -1897,18 +1864,15 @@ class RefusalTests(EzTestCase):
 class LockedCacheTests(EzTestCase):
     def setUp(self):
         super().setUp()
-        self.backup("~/Documents")
-        self.sync("~/Music : /my-files/Music")
+        self.sync("~/Documents : /my-files/Documents", "~/Music : /my-files/Music")
         self.mkfile("Documents/a.txt", "A")
         (self.home / "Music").mkdir()
         self.drive_put("/my-files/Music/album/song.mp3", "S")
 
     def test_a_locked_cache_is_retried_for_any_command(self):
         env = {"FAKE_PD_LOCKED": "3", "EZPROTON_RETRY_DELAY": "0.05"}
-        self.ok("backup", env=env)
-        self.assertEqual(self.drive_read(f"{BACKUP_ROOT}/Documents/a.txt"), "A")
-        (self.drive_root / "locked.count").unlink()
         self.ok("sync", env=env)
+        self.assertEqual(self.drive_read("/my-files/Documents/a.txt"), "A")
         self.assertEqual(self.read("Music/album/song.mp3"), "S")
 
     def test_errors_show_the_meaningful_line(self):
@@ -1958,7 +1922,7 @@ class PreviewSummaryTests(EzTestCase):
         self.assertNotIn("preview.txt", out)
 
     def test_the_deletion_limit_stop_shows_a_summary(self):
-        self.settings(f"backup-root = {BACKUP_ROOT}\ndelete-limit = 5\n")
+        self.settings("delete-limit = 5\n")
         self.ok("sync")
         shutil.rmtree(self.home / "Music")
         (self.home / "Music").mkdir()
@@ -1997,14 +1961,6 @@ class PlanningFailureTests(EzTestCase):
         self.ok("sync", env={"FAKE_PD_FLAKY": "2", "EZPROTON_RETRY_DELAY": "0.01"})
         self.assertEqual(self.read("Music/album/song.mp3"), "S")
 
-    def test_backup_keeps_a_log_too(self):
-        self.backup("~/Documents : mirror")
-        self.mkfile("Documents/a.txt")
-        self.drive_put(f"{BACKUP_ROOT}/Documents/x.txt", "x")
-        result = self.run_ez("backup", env={"FAKE_PD_LIST_FAIL_AFTER": "0"})
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("backup.log", result.stderr)
-        self.assertTrue((self.state / "backup.log").exists())
 
 
 # --------------------------------------------------------------------------------------------
@@ -2041,7 +1997,7 @@ class ReadOnlyTests(EzTestCase):
 
     def test_the_run_is_recorded(self):
         self.run_ez("sync")
-        out = self.ok("last", "sync").stdout.lower()
+        out = self.ok("last").stdout.lower()
         self.assertIn("partial", out)
         self.assertNotIn("running", out)
 
@@ -2053,7 +2009,7 @@ class ReadOnlyTests(EzTestCase):
         self.assertEqual(result.returncode, 1)
         self.assertNotIn("Traceback", result.stderr)
         self.assertIn("sync.log", result.stderr)
-        self.assertNotIn("running", self.ok("last", "sync").stdout.lower())
+        self.assertNotIn("running", self.ok("last").stdout.lower())
 
 
 # --------------------------------------------------------------------------------------------
@@ -2178,11 +2134,6 @@ echo "ESTAB 0 0 10.0.0.1:99 1.2.3.4:443 users:((\\"other\\",pid=1,fd=9)) bbr byt
         self.follow("sync")
         self.assertEqual(self.drive_read("/my-files/Music/film"), "x" * 20000)
 
-    def test_a_backup_can_be_followed(self):
-        self.backup("~/Music")
-        self.mkfile("Music/film", "x" * 20000)
-        self.follow("backup")
-
     def test_a_killed_run_is_not_shown_as_running(self):
         self.sync("~/Music : /my-files/Music")
         self.mkfile("Music/a", "A")
@@ -2288,13 +2239,13 @@ class OddNameTests(EzTestCase):
         self.assertEqual(self.read("Music/odd:/in/b"), "odd:/in/b")
         self.assertEqual(len(self.calls_of("download")), 2)
 
-    def test_backup_of_a_folder_with_brackets(self):
-        self.backup("~/Docs [2026]")
+    def test_a_pair_with_brackets_in_its_name(self):
+        self.sync("~/Docs [2026] : /my-files/Docs [2026]")
         self.mkfile("Docs [2026]/a[1]", "A")
-        self.ok("backup")
+        self.ok("sync")
         self.mkfile("Docs [2026]/a[1]", "BB")
-        self.ok("backup")
-        self.assertEqual(self.drive_read(f"{BACKUP_ROOT}/Docs [2026]/a[1]"), "BB")
+        self.ok("sync")
+        self.assertEqual(self.drive_read("/my-files/Docs [2026]/a[1]"), "BB")
 
 
 class UploadCheckTests(EzTestCase):
@@ -2337,17 +2288,11 @@ class ThumbnailTests(EzTestCase):
         self.assertEqual(self.drive_read("/my-files/Pics/odd.png"), "not really a png")
         self.assertEqual(self.drive_read("/my-files/Pics/sub/odd2.png"), "nope")
 
-    def test_backup_too(self):
-        self.backup("~/Pics")
-        self.mkfile("Pics/odd.png", "x")
-        self.ok("backup", env={"FAKE_PD_THUMB_FAIL": "*.png"})
-        self.assertEqual(self.drive_read(f"{BACKUP_ROOT}/Pics/odd.png"), "x")
-
     @only_through_cli
     def test_other_files_keep_their_thumbnails(self):
-        self.backup("~/Pics")
+        self.sync("~/Pics : /my-files/Pics")
         self.mkfile("Pics/fine.jpg", "j")
-        self.ok("backup")
+        self.ok("sync")
         uploads = self.calls_of("upload")
         self.assertTrue(uploads)
         self.assertFalse(any("--skip-thumbnails" in call for call in uploads))
@@ -2395,16 +2340,16 @@ class LongNameTests(EzTestCase):
 
 class SkippedSummaryTests(EzTestCase):
     def test_skipped_files_are_grouped_by_reason(self):
-        self.backup("~/Documents")
+        self.sync("~/Documents : /my-files/Documents")
         for n in range(20):
             self.mkfile(f"Documents/f{n:02}.bad", "x")
         self.mkfile("Documents/good.txt", "g")
-        result = self.run_ez("backup", env={"FAKE_PD_FAIL": "*.bad"})
+        result = self.run_ez("sync", env={"FAKE_PD_FAIL": "*.bad"})
         self.assertEqual(result.returncode, 2)
         self.assertLess(len(result.stdout.splitlines()), 12, result.stdout)
         self.assertRegex(result.stdout, r"20 files .*upload failed")
-        self.assertIn("ezproton last backup", result.stdout)
-        out = self.ok("last", "backup").stdout
+        self.assertIn("ezproton last", result.stdout)
+        out = self.ok("last").stdout
         for n in range(20):
             self.assertIn(f"f{n:02}.bad", out)
 
@@ -2484,7 +2429,7 @@ class SyncMoveTests(MoveTestCase):
         self.assertEqual(self.drive_names(self.remote), ["album"])
 
     def test_big_folder_renamed_on_the_laptop_is_one_call_and_not_a_deletion(self):
-        self.settings(f"backup-root = {BACKUP_ROOT}\ndelete-limit = 2\n")
+        self.settings("delete-limit = 2\n")
         for n in range(10):
             self.mkfile(f"Music/old/{n}.mp3", str(n))
         self.mkfile("Music/old/deep/x.mp3", "x")
@@ -2734,7 +2679,7 @@ class SyncMoveTests(MoveTestCase):
         os.rename(self.home / "Music/a.mp3", self.home / "Music/a2.mp3")
         self.drive_move(f"{self.remote}/b.mp3", self.remote, "b2.mp3")
         self.clear_calls()
-        out = self.ok("preview", "sync").stdout
+        out = self.ok("preview").stdout
         self.assertIn("move on Drive", out)
         self.assertIn("move locally", out)
         self.assertIn("a2.mp3", out)
@@ -2751,7 +2696,7 @@ class SyncMoveTests(MoveTestCase):
         self.drive_move(f"{self.remote}/dir", self.remote, "dir2")
         self.ok("sync")
         self.assertEqual(self.local_names("Music"), ["a2.mp3", "dir2"])
-        self.ok("undo", "last", "sync", "--yes")
+        self.ok("undo", "--yes")
         # The run's own moves are reversed; the ones made by hand stay.
         self.assertEqual(self.local_names("Music"), ["a2.mp3", "dir"])
         self.assertEqual(self.drive_names(self.remote), ["a.mp3", "dir2"])
@@ -2760,75 +2705,6 @@ class SyncMoveTests(MoveTestCase):
         self.assertEqual(self.transfers(), [])
         self.assertEqual(self.local_names("Music"), ["a2.mp3", "dir2"])
         self.assertEqual(self.drive_names(self.remote), ["a2.mp3", "dir2"])
-
-
-class BackupMoveTests(MoveTestCase):
-    def setUp(self):
-        super().setUp()
-        self.backup("~/Documents")
-        self.root = f"{BACKUP_ROOT}/Documents"
-
-    def test_folder_renamed_on_the_laptop_is_renamed_in_the_backup(self):
-        self.settings(f"backup-root = {BACKUP_ROOT}\ndelete-limit = 2\n")
-        for n in range(5):
-            self.mkfile(f"Documents/old/{n}.txt", str(n))
-        self.ok("backup")
-        os.rename(self.home / "Documents/old", self.home / "Documents/new")
-        self.clear_calls()
-        result = self.ok("backup")
-        self.assertEqual(self.calls_of("upload"), [])
-        self.assertEqual(self.calls_of("trash"), [])
-        self.assertEqual(self.drive_names(self.root), ["new"])
-        self.assertEqual(self.drive_read(f"{self.root}/new/3.txt"), "3")
-        self.assertIn("1 moved", result.stdout)
-        self.clear_calls()
-        self.ok("backup")
-        self.assertEqual(self.calls_of("upload") + self.move_calls() + self.calls_of("trash"), [])
-
-    def test_file_moved_on_the_laptop_is_moved_in_the_backup(self):
-        self.mkfile("Documents/a.txt", "A")
-        self.mkfile("Documents/sub/b.txt", "B")
-        self.ok("backup")
-        os.rename(self.home / "Documents/a.txt", self.home / "Documents/sub/c.txt")
-        self.clear_calls()
-        self.ok("backup")
-        self.assertEqual(self.calls_of("upload"), [])
-        self.assertEqual(self.drive_names(f"{self.root}/sub"), ["b.txt", "c.txt"])
-        self.assertEqual(self.drive_names(self.root), ["sub"])
-
-    def test_moved_file_missing_from_drive_is_uploaded(self):
-        self.mkfile("Documents/a.txt", "A")
-        self.ok("backup")
-        self.drive_trash(f"{self.root}/a.txt")
-        os.rename(self.home / "Documents/a.txt", self.home / "Documents/b.txt")
-        self.ok("backup")
-        self.assertEqual(self.drive_read(f"{self.root}/b.txt"), "A")
-        self.clear_calls()
-        self.ok("backup")
-        self.assertEqual(self.calls_of("upload") + self.move_calls(), [])
-
-    def test_mirror_mode_moves_too(self):
-        self.backup("~/Documents : mirror")
-        self.mkfile("Documents/a.txt", "A")
-        self.ok("backup")
-        os.rename(self.home / "Documents/a.txt", self.home / "Documents/b.txt")
-        self.clear_calls()
-        self.ok("backup")
-        self.assertEqual(self.calls_of("upload"), [])
-        self.assertEqual(self.drive_names(self.root), ["b.txt"])
-
-    def test_undo_moves_the_backup_copy_back(self):
-        self.mkfile("Documents/a.txt", "A")
-        self.ok("backup")
-        os.rename(self.home / "Documents/a.txt", self.home / "Documents/b.txt")
-        self.ok("backup")
-        self.ok("undo", "last", "backup", "--yes")
-        self.assertEqual(self.drive_names(self.root), ["a.txt"])
-
-
-# --------------------------------------------------------------------------------------------
-# README (issue #2)
-# --------------------------------------------------------------------------------------------
 
 
 # --------------------------------------------------------------------------------------------
@@ -3034,6 +2910,26 @@ class ModeTests(RuleTestCase):
         self.ok("sync")
         self.assertEqual(self.read("School/up/f"), "F")
         self.assertEqual(self.drive_trash_names(), [])
+
+
+class OneWayCopyTests(RuleTestCase):
+    """A whole pair in upload mode is a backup: the README says so."""
+
+    def test_the_computer_decides(self):
+        for name in ("edited", "deleted", "sub/changed on Drive"):
+            self.mkfile(f"School/{name}", "1")
+        self.ok("mode", "School", "upload", "delete")
+        self.ok("sync")
+        self.mkfile("School/edited", "two")
+        (self.home / "School/deleted").unlink()
+        self.drive_put(f"{self.remote}/added on Drive", "theirs")
+        self.drive_put(f"{self.remote}/sub/changed on Drive", "theirs")
+        self.ok("sync")
+        self.assertEqual(self.drive_read(f"{self.remote}/edited"), "two")
+        self.assertEqual(self.drive_trash_names(), ["deleted"])
+        self.assertEqual(self.drive_read(f"{self.remote}/added on Drive"), "theirs")
+        self.assertFalse((self.home / "School/added on Drive").exists())
+        self.assertEqual(self.read("School/sub/changed on Drive"), "1")
 
 
 class NestedModeTests(RuleTestCase):
@@ -3290,7 +3186,7 @@ class OffloadTests(RuleTestCase):
 
     def test_undo_after_offloading_says_how_to_get_files_back_and_stays_safe(self):
         self.ok("offload", "School/Old", "--now")
-        result = self.run_ez("undo", "last", "--yes")
+        result = self.run_ez("undo", "--yes")
         self.assertEqual(result.returncode, 2)
         self.assertIn("ezproton restore", result.stdout)
         self.assertNotIn("Old/a.txt", self.record())
@@ -3463,7 +3359,7 @@ class PartialSyncTests(RuleTestCase):
         self.changed("a")
         self.changed("a")
         self.assertIn("1 file uploaded", self.ok("last").stdout)
-        self.ok("undo", "last", "--yes")
+        self.ok("undo", "--yes")
         self.assertEqual(self.drive_names(f"{self.remote}/a"), ["f"])
 
 
@@ -3667,7 +3563,7 @@ class RandomTests(RuleTestCase):
                 (self.tmp / "changed.json").write_text(
                     json.dumps({pair: dict.fromkeys(rels, True) for pair, rels in folders.items()}))
                 log.append(self.ok("sync", env={"EZPROTON_CHANGED": str(self.tmp / "changed.json")}).stdout)
-                left = self.ok("preview", "sync").stdout
+                left = self.ok("preview").stdout
                 self.assertIn("nothing to do", left, "\n".join(log) + left)
             self.tearDown()
             self.setUp()
@@ -4013,7 +3909,7 @@ class DriveReportsTests(ServiceTestCase):
         self.assertEqual(self.files(), {"a/g": "a/g", "c/f": "a/f"})
         # And the records are right: a full sync has nothing to do.
         self.stop()
-        self.assertIn("nothing to do", self.ok("preview", "sync").stdout)
+        self.assertIn("nothing to do", self.ok("preview").stdout)
 
     def test_deleted_for_good(self):
         self.start()
@@ -4189,33 +4085,50 @@ class FolioTests(RuleTestCase):
         self.assertIn("upload failed", self.folio("act", path, target="offload-now")["error"][1])
 
 
-class ReadmeTests(EzTestCase):
-    def readme(self):
-        return (HERE.parent / "README.md").read_text()
+# --------------------------------------------------------------------------------------------
+# Documentation
+# --------------------------------------------------------------------------------------------
 
-    def test_readme_is_no_longer_a_specification(self):
-        text = self.readme().lower()
-        self.assertNotIn("status: specification", text)
-        self.assertNotIn("written before the code", text)
 
-    def test_readme_names_the_tested_proton_drive_version(self):
-        self.assertRegex(self.readme(), r"(?i)tested with[^\n]*0\.9\.0|0\.9\.0[^\n]*tested")
+class DocumentationTests(EzTestCase):
+    ROOT = HERE.parent
+    PAGES = [ROOT / "README.md", ROOT / "CHANGELOG.md", *sorted((ROOT / "docs").glob("*.md"))]
 
-    def test_readme_covers_every_command_and_option_in_the_help(self):
-        help_text, readme = self.ok("--help").stdout, self.readme()
-        commands = set(re.findall(r"^  ezproton (\w+)", help_text, re.M))
-        options = set(re.findall(r"(--[a-z][a-z-]+)", help_text))
-        self.assertTrue(commands and options)
-        for word in sorted(commands):
-            self.assertIn(f"ezproton {word}", readme)
-        for option in sorted(options):
-            self.assertIn(option, readme)
+    def test_the_readme_covers_every_command_and_option(self):
+        readme = (self.ROOT / "README.md").read_text()
+        for name, command in load_ezproton().COMMANDS.items():
+            line = next((line for line in readme.splitlines() if line.startswith("| ") and f"`ezproton {name}" in line), "")
+            self.assertTrue(line, name)
+            for option in command.options:
+                self.assertIn(option, line, name)
 
-    def test_readme_documents_behaviour_without_a_terminal(self):
-        readme = self.readme()
-        self.assertRegex(readme, r"(?s)`check`.{0,600}exits with 1")
-        self.assertRegex(readme, r"(?s)Without a terminal.{0,200}`--yes`")
-        self.assertRegex(readme, r"(?s)Without a terminal.{0,200}not saved")
+    def test_every_setting_and_mode_is_documented(self):
+        module = load_ezproton()
+        text = (self.ROOT / "docs/configuration.md").read_text()
+        for name in module.CONFIG_FILES:
+            self.assertIn(f"## `{name}`", text)
+        for setting in re.findall(r"^# ([a-z-]+) +=", module.TEMPLATES["settings"], re.M):
+            self.assertIn(f"| `{setting}` |", text)
+        for mode in module.MODES:
+            self.assertIn(f"| `{mode}` |", (self.ROOT / "docs/how-it-works.md").read_text())
+
+    def test_links_lead_somewhere(self):
+        def anchors(page):
+            headings = re.findall(r"^#+ (.*)", page.read_text(), re.M)
+            return {re.sub(r"[^\w -]", "", h.lower()).replace(" ", "-") for h in headings}
+
+        for page in self.PAGES:
+            for link in re.findall(r"\]\((?!https?:)([^)]+)\)", page.read_text()):
+                with self.subTest(page=page.name, link=link):
+                    path, _, anchor = link.partition("#")
+                    target = (page.parent / path).resolve() if path else page
+                    self.assertTrue(target.exists())
+                    if anchor:
+                        self.assertIn(anchor, anchors(target))
+
+    def test_the_tested_proton_drive_version_is_the_one_installed(self):
+        version = re.search(r"^pinned_version=(.+)$", (self.ROOT / "install.sh").read_text(), re.M)[1]
+        self.assertIn(f"tested with `proton-drive` {version}", (self.ROOT / "README.md").read_text())
 
 
 # --------------------------------------------------------------------------------------------

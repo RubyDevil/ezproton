@@ -1,0 +1,34 @@
+# Changelog
+
+## 0.3.0 (unreleased)
+
+### Removed
+- `ezproton backup`, with its `backup` file and the `backup-root` setting. A pair in `upload` mode
+  [does the same](README.md#one-way-backups). What was backed up stays on Drive.
+- The word `backup` or `sync` after `check`, `preview`, `last` and `undo`: there's only sync now.
+- The `separator` setting. Write `\:` for a `:` in a path.
+- `edit --editor`. Set `$EDITOR`.
+
+ezproton stops with a message if the settings file still has `backup-root` or `separator`: delete those lines.
+
+### Changed
+- `undo last` is now `undo`.
+- `ezproton COMMAND --help` explains that command, and `ezproton --help` is a short list.
+- `check` exits with 1 when it can't reach Drive.
+- Listing Drive is more than twice as fast.
+- A pause, or Ctrl-C, also stops an upload that's running.
+
+### Added
+- `ezproton-drive`, an optional and experimental way to reach Drive, with which the service hears about
+  changes within a minute. See [docs/ezproton-drive.md](docs/ezproton-drive.md).
+
+### Fixed
+- Trash and restore actions that Drive refused counted as done.
+- Names with characters such as `:` were changed when downloading.
+- Ctrl-C could hang while Drive was being listed.
+
+## 0.2.0
+
+- Modes per file or folder: two-way, upload, download, offload or ignore.
+- Offloading: files on Drive only, with placeholders here.
+- The background service, `status`, and the optional Folio and Omarchy integrations.
