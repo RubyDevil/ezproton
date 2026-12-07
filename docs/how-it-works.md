@@ -137,6 +137,7 @@ trash, ezproton asks whether to leave it to you, move them aside for a moment, o
   goes to Drive's trash or the desktop trash.
 - **Deletion limit:** a sync that would delete more than `delete-limit` items stops before changing
   anything.
+- **A single file is never deleted** because it's gone from the other side.
 - **A missing folder never counts as emptied.** If a pair's folder doesn't exist, that pair isn't synced, and
   the others are.
 - **Drive is asked twice** before something is deleted here because it's gone from Drive.

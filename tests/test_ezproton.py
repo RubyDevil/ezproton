@@ -3760,6 +3760,197 @@ class NestedPairTests(RuleTestCase):
         self.assertEqual(self.drive_trash_names(), [])
 
 
+class FilePairTests(RuleTestCase):
+    """A single file as a pair: ~/.rc is /my-files/PC/.rc."""
+
+    REMOTE = "/my-files/PC/.rc"
+
+    def setUp(self):
+        super().setUp()
+        self.sync(f"~/.rc : {self.REMOTE}")
+
+    def begin(self, text="one"):
+        self.mkfile(".rc", text)
+        self.mkfile("private", "P")
+        self.ok("sync")
+        self.assertEqual(self.there(), {"PC/.rc": text})
+
+    def there(self):
+        with self.drive() as d:
+            return {d.path_of(n)[len("/my-files/"):]: d.content(n).decode()
+                    for n in d.nodes() if d.is_live(n) and n["type"] == "file"}
+
+    def here(self):
+        return {p.name: p.read_text() for p in self.home.iterdir() if p.is_file()}
+
+    def test_both_ways(self):
+        self.begin()
+        self.drive_put("/my-files/PC/other", "O")
+        self.assertQuiet()
+        self.mkfile(".rc", "here")
+        self.ok("sync", ".rc")
+        self.assertEqual(self.there(), {"PC/.rc": "here", "PC/other": "O"})
+        self.drive_put(self.REMOTE, "there")
+        self.assertIn("download (replace)       1 file, 5 B              ~/.rc\n", self.ok("preview").stdout)
+        self.ok("sync")
+        self.assertEqual(self.here(), {".rc": "there", "private": "P"})
+        self.assertQuiet()
+        self.assertFalse((self.home / ".ezproton-tmp").exists())
+
+    def test_it_begins_on_drive(self):
+        self.drive_put(self.REMOTE, "D")
+        self.assertIn("on this computer: on Drive only", self.ok("check").stdout)
+        self.ok("sync")
+        self.assertEqual(self.here(), {".rc": "D"})
+        self.assertQuiet()
+
+    def test_a_first_sync_with_different_files(self):
+        self.mkfile(".rc", "here")
+        self.drive_put(self.REMOTE, "there")
+        self.ok("sync")
+        self.assertEqual(self.here()[".rc"], "there")
+        self.assertEqual(sorted(self.here().values()), ["here", "there"])
+        self.assertEqual(sorted(self.there().values()), ["here", "there"])
+        self.assertQuiet()
+
+    def test_deleted_on_one_side_it_comes_back(self):
+        self.begin()
+        (self.home / ".rc").unlink()
+        self.ok("sync")
+        self.assertEqual(self.here()[".rc"], "one")
+        self.drive_trash(self.REMOTE)
+        self.ok("sync")
+        self.assertEqual((self.here()[".rc"], self.there()), ("one", {"PC/.rc": "one"}))
+        self.drive_trash("/my-files/PC")
+        self.ok("sync")
+        self.assertEqual(self.there(), {"PC/.rc": "one"})
+        with self.subTest("on both"):
+            (self.home / ".rc").unlink()
+            self.drive_trash(self.REMOTE)
+            result = self.run_ez("sync")
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("~/.rc doesn't exist", result.stderr)
+
+    def test_a_file_that_cant_be_read_isnt_gone(self):
+        self.begin()
+        (self.home / ".rc").chmod(0)
+        self.drive_put(self.REMOTE, "new")
+        self.assertEqual(self.run_ez("sync").returncode, 2)
+        (self.home / ".rc").chmod(0o600)
+        self.ok("sync")
+        self.assertEqual(self.here(), {".rc": "new", "private": "P"})
+
+    def test_moved_on_drive(self):
+        self.begin()
+        with self.subTest("to another folder: its line follows"):
+            self.drive_move(self.REMOTE, "/my-files/Laptop", ".rc")
+            self.mkfile(".rc", "two")
+            self.ok("sync")
+            self.assertEqual((self.config / "sync").read_text(), "~/.rc : /my-files/Laptop/.rc\n")
+            self.assertEqual(self.there(), {"Laptop/.rc": "two"})
+        with self.subTest("renamed: it's uploaded again, since the names must be the same"):
+            self.drive_move("/my-files/Laptop/.rc", "/my-files/Laptop", "old")
+            self.ok("sync")
+            self.assertEqual(self.there(), {"Laptop/.rc": "two", "Laptop/old": "two"})
+
+    def test_inside_another_pair(self):
+        self.mkfile("PC/list", "L")
+        self.mkfile(".rc", "one")
+        self.sync("~/PC : /my-files/PC", f"~/.rc : {self.REMOTE}")
+        self.ok("sync")
+        self.assertEqual(self.there(), {"PC/.rc": "one", "PC/list": "L"})
+        self.assertEqual(os.readlink(self.home / "PC/.rc"), str(self.home / ".rc"))
+        self.assertEqual(self.status("PC/.rc")["paths"][0]["path"], str(self.home / ".rc"))
+        self.drive_move("/my-files/PC", "/my-files", "Laptop")
+        self.run_ez("sync")
+        self.mkfile(".rc", "two")
+        self.ok("sync", ".rc")
+        self.assertEqual(self.there()["Laptop/.rc"], "two")
+
+    def test_edit_moves_it(self):
+        self.mkfile("PC/.rc", "one")
+        self.sync("~/PC : /my-files/PC")
+        self.ok("sync")
+        self.clear_calls()
+        script = self.tmp / "editor.py"
+        text = f"~/PC : /my-files/PC\n~/.rc : {self.REMOTE}\n"
+        script.write_text(f"import sys\nopen(sys.argv[1], 'w').write({text!r})\n")
+        code, out = self.run_tty("edit", "sync", env={"EDITOR": f"{sys.executable} {script}"}, answers=["y"])
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.here(), {".rc": "one"})
+        self.assertTrue((self.home / "PC/.rc").is_symlink())
+        self.assertQuiet()
+
+    def test_modes(self):
+        self.begin()
+        with self.subTest("upload"):
+            self.ok("mode", ".rc", "upload")
+            self.assertIn("~/.rc  upload", self.ok("status").stdout)
+            self.drive_put(self.REMOTE, "there")
+            self.assertQuiet()
+            self.mkfile(".rc", "two")
+            self.ok("sync")
+            self.assertEqual(self.there(), {"PC/.rc": "two"})
+        with self.subTest("offload"):
+            self.ok("offload", ".rc", "--now")
+            self.assertEqual(set(self.here()), {".rc.offloaded", "private"})
+            self.assertEqual(self.status()["paths"][0]["status"], "offloaded")
+            self.assertQuiet()
+            self.ok("check")
+            self.ok("restore", ".rc.offloaded")
+            self.assertEqual(self.here(), {".rc": "two", "private": "P"})
+        with self.subTest("offloaded before it was uploaded"):
+            self.mkfile(".rc", "three")
+            self.ok("offload", ".rc", "--now")
+            self.assertEqual((set(self.here()), self.there()), ({".rc.offloaded", "private"}, {"PC/.rc": "three"}))
+            self.ok("restore", ".rc")
+            self.assertEqual(self.here()[".rc"], "three")
+        with self.subTest("ignore"):
+            self.ok("mode", ".rc", "ignore")
+            self.mkfile(".rc", "four")
+            self.assertQuiet()
+            self.assertEqual(self.there(), {"PC/.rc": "three"})
+
+    def test_its_own_line_goes_before_the_exclude_file(self):
+        self.exclude(".*")
+        self.begin()
+        self.mkfile(".rc", "two")
+        self.assertEqual(self.status(".rc")["paths"][0]["status"], "waiting")
+        self.ok("sync")
+        self.assertEqual(self.there(), {"PC/.rc": "two"})
+
+    def test_undo(self):
+        self.begin()
+        self.drive_put(self.REMOTE, "two")
+        self.ok("sync")
+        self.ok("undo", ".rc", "--yes")
+        self.assertEqual(self.here()[".rc"], "one")
+
+    def test_what_cant_be_a_file_pair(self):
+        self.mkfile("real", "R")
+        self.mkfile("dir/f")
+        (self.home / "link").symlink_to("real")
+        self.drive_put("/my-files/dir", "a file there")
+        self.drive_put("/my-files/real/f", "a folder there")
+        for line, said in (
+                ("~/real : /my-files/other", "~/real is a file, so it needs the same name on Drive: /my-files/real"),
+                ("~/real : /my-files/real\n~/dir : /my-files/real/x", "/my-files/real/x can't be inside /my-files/real, which is a file"),
+                ("~/link : /my-files/link", "~/link is a symlink, so it wasn't synced. Sync the file it leads to: ~/real"),
+                ("~/dir : /my-files/dir", "~/dir is a file on one side and a folder on the other"),
+                ("~/real : /my-files/real", "~/real is a file on one side and a folder on the other"),
+                ("~/no/real : /my-files/new/real", "~/no/real doesn't exist"),
+                ("~/gone : /my-files/dir", "~/gone doesn't exist")):
+            with self.subTest(line):
+                self.sync(line)
+                result = self.run_ez("sync")
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(said, result.stderr)
+        self.drive_put("/my-files/new/real", "R")
+        self.sync("~/no/real : /my-files/new/real")
+        self.assertIn("~/no doesn't exist, so ~/no/real wasn't synced.", self.run_ez("sync").stderr)
+        self.assertEqual(self.calls_of("upload") + self.calls_of("trash"), [])
+
+
 class OffloadTests(RuleTestCase):
     def setUp(self):
         super().setUp()
@@ -4916,11 +5107,33 @@ class DriveReportsTests(ServiceTestCase):
     def test_a_folder_that_comes_later_is_watched(self):
         self.sync(f"~/School : {self.remote}", "~/Later : /my-files/Later")
         self.start()
+        self.wait(lambda: self.service_state()["state"] == "attention", "the warning")
         self.mkfile("Later/a", "A")
-        self.mkfile("School/a/f", "edited")   # any sync notices it
-        self.wait(lambda: self.drive_read(f"{self.remote}/a/f") == "edited", "the next sync")
+        self.wait(lambda: self.drive_exists("/my-files/Later/a"), "the folder")
         self.mkfile("Later/b", "B")
-        self.wait(lambda: self.drive_read("/my-files/Later/b") == "B", "a change there")
+        self.wait(lambda: self.drive_exists("/my-files/Later/b"), "a change there")
+
+    def test_single_files(self):
+        self.drive_put("/my-files/PC/.rc", "there")
+        self.exclude(".*")
+        self.mkfile("notes", "N")
+        self.sync("~/.rc : /my-files/PC/.rc", "~/notes : /my-files/notes")
+        self.start()
+        self.wait(lambda: self.read(".rc") == "there" and self.drive_exists("/my-files/notes"), "the first sync")
+        self.settle()
+        self.mkfile("unrelated", "U")
+        self.mkfile(".rc", "here")
+        self.wait(lambda: self.drive_read("/my-files/PC/.rc") == "here", "a change here")
+        self.settle()
+        self.drive_put("/my-files/notes", "changed")
+        self.wait(lambda: self.read("notes") == "changed", "a change there")
+        (self.home / ".rc").unlink()
+        self.wait(lambda: (self.home / ".rc").exists(), "the file to come back")
+        self.settle()
+        self.clear_calls()
+        self.mkfile("unrelated", "U2")
+        self.settle()
+        self.assertEqual(self.calls(), [])
 
     def test_signing_in_later_is_noticed(self):
         self.env["FAKE_EZ_LOGGED_OUT"] = str(self.tmp / "signed-out")

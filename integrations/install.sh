@@ -25,8 +25,8 @@ done
 install_folio() {
     local manifest
     manifest=$(ezproton status --json | python3 -c '
-import json, sys
-folders = [row["path"] + "/" for row in json.load(sys.stdin)["paths"]]
+import json, os, sys
+folders = [row["path"] + "/" for row in json.load(sys.stdin)["paths"] if not os.path.isfile(row["path"])]
 if not folders:
     sys.exit("Nothing to sync yet. Add folders with \"ezproton edit sync\" first.")
 manifest = json.load(open(sys.argv[1]))
