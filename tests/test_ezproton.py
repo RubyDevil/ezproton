@@ -12,6 +12,7 @@ import contextlib
 import fcntl
 import fnmatch
 import hashlib
+import importlib.machinery
 import json
 import os
 import pty
@@ -24,6 +25,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from pathlib import Path
 
@@ -39,6 +41,13 @@ only_through_cli = unittest.skipIf(THROUGH_SDK, "about something only proton-dri
 # --------------------------------------------------------------------------------------------
 # Test helpers
 # --------------------------------------------------------------------------------------------
+
+
+def load_ezproton():
+    loader = importlib.machinery.SourceFileLoader("ezproton_module", str(EZPROTON))
+    module = types.ModuleType(loader.name)
+    loader.exec_module(module)
+    return module
 
 
 class EzTestCase(unittest.TestCase):
@@ -1442,6 +1451,37 @@ class StuckWalkTests(EzTestCase):
         self.assertLessEqual(len(self.calls_of("list")), 12 + 4 + 2)
         self.assertLess(time.time() - started, 15)
 
+    def test_a_signal_never_interrupts_a_pool_at_work(self):
+        """Wherever the main thread is, the error comes out of results(), or of shutdown()."""
+        ez = load_ezproton()
+        signals = []
+
+        def give_signal():
+            signals.append(1)
+            ez._signals = 0
+            ez._on_signal(2, None)
+
+        with self.assertRaises(ez.Interrupted):
+            give_signal()   # no pool: at once
+        done = []
+        with self.assertRaises(ez.Interrupted):
+            with ez.Pool(2) as pool:
+                pool.start("a", done.append, "a")
+                give_signal()
+                pool.start("b", done.append, "b")
+                done.append("no error yet")
+                for _ in pool.results():
+                    done.append("never")
+        self.assertIn("no error yet", done)
+        self.assertNotIn("never", done)
+        with self.assertRaises(ez.Interrupted):
+            with ez.Pool(2) as pool:
+                self.assertEqual(pool.map(str, range(20)), [str(n) for n in range(20)])
+                give_signal()
+                done.append("after results()")
+        self.assertEqual(done[-1], "after results()")
+        self.assertEqual((ez.Pool.open, len(signals)), ([], 3))
+
     def test_retries_are_shown_while_they_happen(self):
         env = {"FAKE_PD_THROTTLE": "2", "EZPROTON_RETRY_DELAY": "0.8", "EZPROTON_LIST_WORKERS": "4"}
         self.assertIn("retrying", self.ok("sync", env=env).stderr)
@@ -2151,10 +2191,7 @@ class TimeLeftTests(unittest.TestCase):
     """Time left weighs files and bytes together."""
 
     def phase_detail(self, done, total, done_bytes, total_bytes, elapsed):
-        import importlib.machinery, types
-        loader = importlib.machinery.SourceFileLoader("ezproton_module", str(EZPROTON))
-        module = types.ModuleType(loader.name)
-        loader.exec_module(module)
+        module = load_ezproton()
         phase = module.Phase(module.Progress("quiet"), "Downloading", total, total_bytes)
         phase.done, phase.done_bytes = done, done_bytes
         phase.started = time.time() - elapsed

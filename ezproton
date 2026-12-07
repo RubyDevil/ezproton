@@ -216,7 +216,10 @@ def _on_signal(signum, frame):
     _signals += 1
     if _signals > 1:
         os._exit(INTERRUPTED)   # a second Ctrl-C quits immediately
-    raise Interrupted(signum)
+    if Pool.open:
+        Pool.open[-1].interrupt(Interrupted(signum))
+    else:
+        raise Interrupted(signum)
 
 
 # --------------------------------------------------------------------------------------------
@@ -1150,13 +1153,28 @@ def is_json(text):
 
 
 class Pool(concurrent.futures.ThreadPoolExecutor):
-    """Threads that hand back results as they come. Unlike concurrent.futures.wait and as_completed,
-    which can keep a job's lock when a signal stops them, so that its thread never ends."""
+    """Threads that hand back results as they come. For use by the main thread.
+
+    An error that a signal raises just anywhere can leave one of the locks that threads share taken,
+    so that they never end. While a pool is open, signals therefore wait for results() or shutdown()."""
+
+    open = []
 
     def __init__(self, workers):
         super().__init__(workers)
         self.running = 0
-        self.done = queue.SimpleQueue()
+        self.done = queue.SimpleQueue()   # the one kind that a signal may put something into
+        self.interrupted = None
+        self.open.append(self)
+
+    def interrupt(self, error):
+        self.interrupted = error
+        self.done.put(None)
+
+    def check_interrupted(self):
+        if self.interrupted:
+            error, self.interrupted = self.interrupted, None
+            raise error
 
     def start(self, key, work, *args):
         self.running += 1
@@ -1171,10 +1189,24 @@ class Pool(concurrent.futures.ThreadPoolExecutor):
     def __exit__(self, kind, *rest):
         self.shutdown(cancel_futures=kind is not None)   # what hasn't started never will
 
+    def shutdown(self, wait=True, *, cancel_futures=False):
+        super().shutdown(wait, cancel_futures=cancel_futures)
+        if self in self.open:
+            self.open.remove(self)
+        self.check_interrupted()
+
+    def map(self, work, items):
+        """The result for each item, in their order."""
+        for number, item in enumerate(items):
+            self.start(number, work, item)
+        return [result for _, result in sorted(self.results(), key=lambda pair: pair[0])]
+
     def results(self):
         """(key, result) of every job, also of those started meanwhile. The first error is raised."""
         while self.running:
-            key, result, error = self.done.get()
+            done = self.done.get()
+            self.check_interrupted()
+            key, result, error = done
             self.running -= 1
             if error:
                 raise error
@@ -2664,7 +2696,7 @@ def backup_moves(plan, entry, manifest, local, remote, drive):
             return manifest, remote
         todo = [a.source for a in moves.actions if a.source not in found]
         if todo:
-            with concurrent.futures.ThreadPoolExecutor(LIST_WORKERS) as pool:
+            with Pool(LIST_WORKERS) as pool:
                 paths = [drive_join(entry.remote, *source.split("/")) for source in todo]
                 found.update(zip(todo, pool.map(drive.info, paths)))
         missing = set()
@@ -3401,8 +3433,10 @@ def run_moves(plan, drive, outcome, drive_path, local_path, folder_uid, taken_on
                 return {a.uid: results.get(f"{DRIVE_ROOT}/{a.uid}") for a in group}
 
             if jobs:
-                with concurrent.futures.ThreadPoolExecutor(MOVE_WORKERS) as pool:
-                    for (group, target), results in zip(jobs, pool.map(run_job, jobs)):
+                with Pool(MOVE_WORKERS) as pool:
+                    for job in jobs:
+                        pool.start(job, run_job, job)
+                    for (group, _), results in pool.results():
                         for action in group:
                             phase.advance()
                             why = results.get(action.uid)
@@ -3637,7 +3671,7 @@ def run_backup(plan, config, drive, outcome):
                 return path, node.get("uid") if node else None
 
             trashing = PROGRESS.phase("Trashing on Drive", total=len(targets), unit="items")
-            with concurrent.futures.ThreadPoolExecutor(LIST_WORKERS) as pool:
+            with Pool(LIST_WORKERS) as pool:
                 uids = dict(pool.map(uid_for, targets.items()))
             existing = {f"{DRIVE_ROOT}/{uids[p]}": p for p in targets if uids.get(p)}
             failed = set(drive.trash(list(existing)))
@@ -3821,7 +3855,7 @@ def run_sync(plan, config, drive, outcome):
         if uploaded:
             # Learn the new revisions, and check that Drive has what was hashed.
             folders = sorted({parent_rel(rel) for kind, rel, _, _ in uploaded if kind == "file"})
-            with concurrent.futures.ThreadPoolExecutor(LIST_WORKERS) as pool:
+            with Pool(LIST_WORKERS) as pool:
                 listings = dict(zip(folders, pool.map(lambda p: drive.list(rpath(p)), folders)))
             seen = {}
             for parent, items in listings.items():
@@ -3831,7 +3865,7 @@ def run_sync(plan, config, drive, outcome):
                         seen[f"{parent}/{name}" if parent else name] = node
             new_folders = {rel: rpath(rel) for kind, rel, _, _ in uploaded if kind == "dir"}
             checked = drive.walk(new_folders, label="Checking uploads") if new_folders else {}
-            with concurrent.futures.ThreadPoolExecutor(LIST_WORKERS) as pool:
+            with Pool(LIST_WORKERS) as pool:
                 folder_ids = dict(zip(new_folders, pool.map(lambda path: (drive.info(path) or {}).get("uid", ""),
                                                             new_folders.values())))
             trees = {rel: {key[len(rel) + 1:]: r for key, r in checked.items() if key.startswith(rel + "/")}
@@ -3995,8 +4029,8 @@ def run_sync(plan, config, drive, outcome):
             except DriveError as error:
                 return f"not trashed: {error}"
 
-        with concurrent.futures.ThreadPoolExecutor(LIST_WORKERS) as pool:
-            doubts = list(pool.map(still_on_drive, local_trash))
+        with Pool(LIST_WORKERS) as pool:
+            doubts = pool.map(still_on_drive, local_trash)
         for action, doubt in zip(local_trash, doubts):
             trashing.advance()
             path = lpath(action.rel)
@@ -4133,7 +4167,7 @@ def free_files(entry, actions, drive, outcome, rpath, lpath, forget, save):
     file that's gone here is never taken for one you deleted."""
     phase = PROGRESS.phase("Freeing space", total=len(actions), total_bytes=sum(a.local.size for a in actions))
     folders = sorted({parent_rel(a.rel) for a in actions})
-    with concurrent.futures.ThreadPoolExecutor(LIST_WORKERS) as pool:
+    with Pool(LIST_WORKERS) as pool:
         listings = dict(zip(folders, pool.map(lambda folder: drive.list(rpath(folder)), folders)))
     on_drive = {}
     for folder, nodes in listings.items():
@@ -4778,7 +4812,7 @@ def check(kind, paths, drive):
             print(f"  {DIM}nothing set up (ezproton edit sync){RESET}")
         remote_exists = {}
         if online and pairs:
-            with concurrent.futures.ThreadPoolExecutor(LIST_WORKERS) as pool:
+            with Pool(LIST_WORKERS) as pool:
                 remote_exists = dict(zip([p.remote for p in pairs],
                                          pool.map(lambda p: drive.info(p.remote) is not None, pairs)))
         for pair in pairs:
