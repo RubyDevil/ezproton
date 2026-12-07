@@ -2,7 +2,7 @@
 
 Sync folders on a Linux computer with Proton Drive.
 
-- **Two-way sync** between any local folder and any Drive folder.
+- **Two-way sync** between any local folder and any Drive folder, also one inside another on Drive.
 - **A mode for every file or folder:** both ways, upload only, download only, or not at all.
 - **Offloading:** keep old files on Drive only and get the disk space back. They stay visible as small
   placeholders, and come back when you ask.

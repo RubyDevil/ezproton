@@ -17,8 +17,12 @@ ezproton stops with a message if the settings file still has `backup-root` or `s
 - `check` exits with 1 when it can't reach Drive.
 - Listing Drive is more than twice as fast.
 - A pause, or Ctrl-C, also stops an upload that's running.
+- When a pair's folder is missing, the other pairs are still synced.
+- When a pair's Drive folder is moved or renamed, ezproton changes its line in `sync` and goes on.
 
 ### Added
+- A pair's Drive folder can be [inside another's](docs/configuration.md#folders-inside-each-other-on-drive),
+  and is shown there with a symlink (`autolink`). `/my-files` itself can be synced too.
 - `ezproton-drive`, an optional and experimental way to reach Drive, with which the service hears about
   changes within a minute. See [docs/ezproton-drive.md](docs/ezproton-drive.md).
 
