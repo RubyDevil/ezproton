@@ -16,6 +16,7 @@ import functools
 import hashlib
 import json
 import os
+import queue
 import random
 import re
 import select as select_module
@@ -1146,6 +1147,35 @@ def is_json(text):
         return False
 
 
+class Pool(concurrent.futures.ThreadPoolExecutor):
+    """Threads that hand back results as they come. Unlike concurrent.futures.wait and as_completed,
+    which can keep a job's lock when a signal stops them, so that its thread never ends."""
+
+    def __init__(self, workers):
+        super().__init__(workers)
+        self.running = 0
+        self.done = queue.SimpleQueue()
+
+    def start(self, key, work, *args):
+        self.running += 1
+        self.submit(self._run, key, work, args)
+
+    def _run(self, key, work, args):
+        try:
+            self.done.put((key, work(*args), None))
+        except BaseException as error:
+            self.done.put((key, None, error))
+
+    def results(self):
+        """(key, result) of every job, also of those started meanwhile. The first error is raised."""
+        while self.running:
+            key, result, error = self.done.get()
+            self.running -= 1
+            if error:
+                raise error
+            yield key, result
+
+
 class Shell:
     """A proton-drive that stays open and answers one lookup after another. Starting it takes ten
     times as long as an answer. It ends by itself when ezproton does, since its input closes then."""
@@ -1562,52 +1592,46 @@ class Drive:
         {prefix: Drive folder}, to walk several folders at once (results keyed "prefix/rel")."""
         found = {}
         bases = base if isinstance(base, dict) else {"": base}
-        pool = concurrent.futures.ThreadPoolExecutor(LIST_WORKERS)
-        pending = {}
+        pool = Pool(LIST_WORKERS)
         try:
             with PROGRESS.phase(label, total=len(bases), unit="folders", open_ended=True) as phase:
                 for prefix, path in bases.items():
-                    pending[pool.submit(self.list, path)] = prefix
-                self._walk(pool, pending, found, phase, prune)
+                    pool.start(prefix, self.list, path)
+                self._walk(pool, found, phase, prune)
         except BaseException:
             # Stop now: cancel everything queued, and make retrying listings give up.
             self.stop.set()
-            for future in pending:
-                future.cancel()
             pool.shutdown(wait=False, cancel_futures=True)
             raise
         pool.shutdown(wait=True)
         return found
 
-    def _walk(self, pool, pending, found, phase, prune):
-        while pending:
-            done, _ = concurrent.futures.wait(pending, return_when=concurrent.futures.FIRST_COMPLETED)
-            for future in done:
-                prefix = pending.pop(future)
-                phase.advance()
-                for item in future.result():
-                    name = (item.get("name") or {}).get("value")
-                    if not (item.get("name") or {}).get("ok", True) or not name:
-                        continue
-                    if "/" in name or "\0" in name:
-                        self.unusable.append((f"{prefix}/{name}" if prefix else name,
-                                              "its name contains a / or NUL character, which this computer "
-                                              "doesn't allow: rename it on drive.proton.me"))
-                        continue
-                    rel = f"{prefix}/{name}" if prefix else name
-                    if item.get("type") == "folder":
-                        found[rel] = Remote(rel, "dir", item.get("uid", ""))
-                        if prune is None or not prune(name, rel):
-                            pending[pool.submit(self.list, f"{DRIVE_ROOT}/{item['uid']}")] = rel
-                            phase.grow(1)
-                    elif item.get("type") == "file":
-                        rev = item.get("activeRevision") or {}
-                        found[rel] = Remote(
-                            rel, "file", item.get("uid", ""), rev.get("uid", ""),
-                            int(rev.get("claimedSize") or item.get("totalStorageSize") or 0),
-                            ((rev.get("claimedDigests") or {}).get("sha1") or "").lower(),
-                            parse_time(rev.get("claimedModificationTime")) or parse_time(item.get("modificationTime")) or 0,
-                        )
+    def _walk(self, pool, found, phase, prune):
+        for prefix, items in pool.results():
+            phase.advance()
+            for item in items:
+                name = (item.get("name") or {}).get("value")
+                if not (item.get("name") or {}).get("ok", True) or not name:
+                    continue
+                if "/" in name or "\0" in name:
+                    self.unusable.append((f"{prefix}/{name}" if prefix else name,
+                                          "its name contains a / or NUL character, which this computer "
+                                          "doesn't allow: rename it on drive.proton.me"))
+                    continue
+                rel = f"{prefix}/{name}" if prefix else name
+                if item.get("type") == "folder":
+                    found[rel] = Remote(rel, "dir", item.get("uid", ""))
+                    if prune is None or not prune(name, rel):
+                        pool.start(rel, self.list, f"{DRIVE_ROOT}/{item['uid']}")
+                        phase.grow(1)
+                elif item.get("type") == "file":
+                    rev = item.get("activeRevision") or {}
+                    found[rel] = Remote(
+                        rel, "file", item.get("uid", ""), rev.get("uid", ""),
+                        int(rev.get("claimedSize") or item.get("totalStorageSize") or 0),
+                        ((rev.get("claimedDigests") or {}).get("sha1") or "").lower(),
+                        parse_time(rev.get("claimedModificationTime")) or parse_time(item.get("modificationTime")) or 0,
+                    )
 
 
 # --------------------------------------------------------------------------------------------
@@ -3290,12 +3314,12 @@ def run_backup(plan, config, drive, outcome):
             results = []
             with PROGRESS.phase("Uploading", total=sum(f for f, _ in sizes.values()),
                                 total_bytes=sum(b for _, b in sizes.values())) as phase, \
-                    concurrent.futures.ThreadPoolExecutor(UPLOAD_WORKERS) as pool:
-                futures = {pool.submit(do_batch, key, functools.partial(phase.sending, key, sizes[key])): key
-                           for key in batches}
-                for future in concurrent.futures.as_completed(futures):
-                    results.append(future.result())
-                    phase.sent(futures[future], sizes[futures[future]])
+                    Pool(UPLOAD_WORKERS) as pool:
+                for key in batches:
+                    pool.start(key, do_batch, key, functools.partial(phase.sending, key, sizes[key]))
+                for key, result in pool.results():
+                    results.append(result)
+                    phase.sent(key, sizes[key])
             for items, failed, sources in results:
                 for action in items:
                     path = rel_join(local_base, action.rel)
@@ -3532,12 +3556,12 @@ def run_sync(plan, config, drive, outcome):
             sizes = {parent: group_size(parent) for parent in groups}
             with PROGRESS.phase("Uploading", total=sum(f for f, _ in sizes.values()),
                                 total_bytes=sum(b for _, b in sizes.values())) as phase, \
-                    concurrent.futures.ThreadPoolExecutor(UPLOAD_WORKERS) as pool:
-                futures = {pool.submit(do_upload, parent, functools.partial(phase.sending, parent, sizes[parent])): parent
-                           for parent in groups}
-                for future in concurrent.futures.as_completed(futures):
-                    uploaded.extend(future.result())
-                    phase.sent(futures[future], sizes[futures[future]])
+                    Pool(UPLOAD_WORKERS) as pool:
+                for parent in groups:
+                    pool.start(parent, do_upload, parent, functools.partial(phase.sending, parent, sizes[parent]))
+                for parent, done in pool.results():
+                    uploaded.extend(done)
+                    phase.sent(parent, sizes[parent])
         if uploaded:
             # Learn the new revisions, and check that Drive has what was hashed.
             folders = sorted({parent_rel(rel) for kind, rel, _, _ in uploaded if kind == "file"})
@@ -3619,14 +3643,13 @@ def run_sync(plan, config, drive, outcome):
                     streamed[staging] = streamed.get(staging, 0) + delta
                     downloading.advance(0, delta)
 
-                return job, drive.download(sources, staging, on_progress=arrived)
+                return drive.download(sources, staging, on_progress=arrived)
 
-            pool = concurrent.futures.ThreadPoolExecutor(DOWNLOAD_WORKERS)
-            futures = []
+            pool = Pool(DOWNLOAD_WORKERS)
             try:
-                futures = [pool.submit(fetch, job) for job in jobs]
-                for future in concurrent.futures.as_completed(futures):
-                    (kind, what, staging, files, nbytes), (ok, stalled) = future.result()
+                for job in jobs:
+                    pool.start(job, fetch, job)
+                for (kind, what, staging, files, nbytes), (ok, stalled) in pool.results():
                     # Count the rest of this job's bytes (some were counted as they arrived).
                     downloading.advance(files, max(0, nbytes - streamed.get(staging, 0)))
                     if stalled:
@@ -3679,8 +3702,6 @@ def run_sync(plan, config, drive, outcome):
                     outcome.add({"op": "download_new", "local": target, "dir": True})
             except BaseException:
                 drive.stop.set()   # stop downloads still running, and don't start queued ones
-                for future in futures:
-                    future.cancel()
                 pool.shutdown(wait=True, cancel_futures=True)
                 raise
             finally:
