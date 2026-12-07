@@ -2573,6 +2573,19 @@ class SyncMoveTests(MoveTestCase):
         self.assertEqual(self.drive_read(f"{self.remote}/{conflict}"), "A")
         self.assertNotIn("a.mp3", self.drive_names(self.remote))
 
+    def test_moved_and_renamed_with_both_names_taken_in_between(self):
+        """The old name is taken in the new folder, and the new name in the old folder."""
+        for name in ("a/one", "a/two", "b/one"):
+            self.mkfile(f"Music/{name}", name)
+        self.ok("sync")
+        self.clear_calls()
+        os.rename(self.home / "Music/a/one", self.home / "Music/b/two")
+        self.ok("sync")
+        self.assertEqual(self.transfers(), [])
+        self.assertEqual((self.drive_names("/my-files/Music/a"), self.drive_names("/my-files/Music/b")),
+                         (["two"], ["one", "two"]))
+        self.assertEqual(self.drive_read("/my-files/Music/b/two"), "a/one")
+
     def test_failed_move_is_left_for_the_next_run(self):
         self.mkfile("Music/old/1.mp3", "1")
         self.mkfile("Music/old/2.mp3", "2")
