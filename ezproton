@@ -38,7 +38,7 @@ USAGE = """Usage:
   ezproton restore PATH... [--for TIME]
   ezproton mode    PATH [two-way|upload|download|offload|ignore|default] [OPTION]
   ezproton status  [PATH...] [--json]
-  ezproton service
+  ezproton service [on|off]
   ezproton pause   [--for TIME]
   ezproton resume
   ezproton check   [backup|sync] [PATH...]
@@ -65,7 +65,9 @@ Commands:
   restore     Bring offloaded files or folders back, for good or --for a while
   mode        Show or set how a file or folder inside a sync pair is synced
   status      How files and folders stand. Reads only this computer, so it's quick
-  service     Sync by itself in the background, until stopped
+  service     Sync by itself: on = in the background, now and at every login;
+              off = no longer (refused while something is still to be synced);
+              without either, here, until stopped
   pause       Make the service wait (offload and restore still work)
   resume      End a pause
   check       Show what's set up, without changing anything
@@ -4923,6 +4925,7 @@ class Service:
         self.child = None
         self.state = None
         self.message = ""
+        self.warning = ""        # stays until a sync clears it, also during a pause
         self.last_ok = read_json(service_path("service.json"), {}).get("last_ok", {})
         self.watcher = None
         self.load()
@@ -5015,6 +5018,8 @@ class Service:
         if until is not None:
             self.say("paused", "Until you resume it." if until == 0 else f"Until {when(until)}.")
             return None, min(until or now + 60, now + 60)
+        if self.state == "paused":
+            self.say("attention" if self.warning else "idle", self.warning)
         if self.changed:
             ready = min(self.latest + self.SETTLE, self.first + self.LONGEST)
             if now >= ready:
@@ -5074,10 +5079,10 @@ class Service:
                      "you. Look with \"ezproton preview\", then run \"ezproton sync --yes\".", tell=True)
         elif code == PARTIAL:
             self.say("attention", "Some files were skipped: see \"ezproton last sync\".")
-        elif what == "full" or self.message == "":
+        elif what == "full" or self.warning == "":
             self.say("idle")
         else:
-            self.say("attention", self.message)   # still true until everything was looked at again
+            self.say("attention", self.warning)   # still true until everything was looked at again
 
     def put_back(self, what, argument):
         if what == "changed":
@@ -5091,18 +5096,27 @@ class Service:
         if (state, message) == (self.state, self.message) and state != "idle":
             return
         if state == "syncing":
-            message = self.message   # a warning stays until a sync clears it
-        self.state, self.message = state, message
-        atomic_write(service_path("service.json"), json.dumps(
-            {"pid": os.getpid(), "state": state, "message": message, "since": time.time(), "last_ok": self.last_ok}))
+            message = self.warning
+        elif state in ("idle", "attention"):
+            self.warning = message
+        self.state, self.message, self.since = state, message, time.time()
+        self.write()
         if tell and shutil.which("notify-send"):
             subprocess.run(["notify-send", "--app-name=ezproton", "Proton Drive sync", message], check=False,
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def write(self):
+        self.pending = bool(self.changed)
+        atomic_write(service_path("service.json"), json.dumps(
+            {"pid": os.getpid(), "state": self.state, "message": self.message, "since": self.since,
+             "pending": self.pending and self.state != "off", "last_ok": self.last_ok}))
 
     def run(self):
         self.say("idle")
         while True:
             self.notice()
+            if self.pending != bool(self.changed):
+                self.write()
             if self.child is not None:
                 code = self.child.poll()
                 if code is not None:
@@ -5130,6 +5144,35 @@ class Service:
             except subprocess.TimeoutExpired:
                 self.child.kill()
         self.say("off")
+
+
+def unfinished(memory):
+    """Why the service shouldn't be turned off right now, or ""."""
+    if lock_is_held() or read_json(service_path("service.json"), {}).get("state") == "syncing":
+        return "a sync is running"
+    if memory["todo"] or read_json(service_path("service.json"), {}).get("pending"):
+        return "changes are waiting to be synced" + (" (it's paused)" if paused_until(memory) is not None else "")
+    return ""
+
+
+def switch_service(on):
+    if on and not config_or_die().pairs:
+        raise EzError("there's nothing to sync yet. Add folders with \"ezproton edit sync\".")
+    command = ["systemctl", "--user", "enable" if on else "disable", "--now", "ezproton.service"]
+    why = unfinished(load_memory()) if not on and service_is_running() else ""
+    if why:
+        raise EzError(f"the service stays on for now: {why}. To stop it anyway: {shlex.join(command)}")
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    except FileNotFoundError:
+        raise EzError("turning the service on or off needs systemd. Without it, run \"ezproton service\" yourself.")
+    if result.returncode != 0:
+        raise EzError(f"systemd couldn't turn the service {'on' if on else 'off'}: "
+                      + (result.stderr.strip().splitlines() or ["no reason given"])[-1])
+    if not on and service_is_running():
+        raise EzError("the service was started some other way, and is still running.")
+    print("The service is on, now and at every login." if on else "The service is off. Nothing syncs by itself.")
+    return OK
 
 
 def cmd_service():
@@ -5529,7 +5572,11 @@ def main(argv):
     else:
         PROGRESS.mode = "quiet"
 
-    if command in ("service", "pause", "resume") and positional:
+    if command == "service" and positional:
+        if positional not in (["on"], ["off"]):
+            raise UsageError("use: ezproton service [on|off]")
+        return switch_service(positional == ["on"])
+    if command in ("pause", "resume") and positional:
         raise UsageError(f"{command} takes no path")
     if command == "offload":
         if flags["--now"] and times["--after"] is not None:

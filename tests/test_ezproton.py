@@ -3211,6 +3211,10 @@ class ServiceTests(RuleTestCase):
 
     def tearDown(self):
         self.stop()
+        try:
+            os.kill(int((self.home / "service-pid").read_text()), 15)   # see fake_systemd
+        except (OSError, ValueError):
+            pass
         super().tearDown()
 
     def start(self, **env):
@@ -3240,6 +3244,59 @@ class ServiceTests(RuleTestCase):
             time.sleep(0.1)
         log = self.state / "service.log"
         self.fail(f"waited too long for {what}: {self.service_state()}\n{log.read_text() if log.exists() else ''}")
+
+    def fake_systemd(self):
+        """systemctl that starts and stops the service the way systemd would."""
+        fake = self.tmp / "bin" / "systemctl"
+        fake.write_text(f"""#!/bin/sh
+echo "$*" >>"$HOME/systemctl-calls"
+[ -e "$HOME/no-unit" ] && {{ echo "Failed to enable unit: Unit ezproton.service does not exist" >&2; exit 1; }}
+if [ "$2" = enable ]; then
+    setsid "{sys.executable}" "{EZPROTON}" service >/dev/null 2>&1 </dev/null & echo $! >"$HOME/service-pid"
+else
+    kill "$(cat "$HOME/service-pid")"; while [ "$(jq -r .state "$HOME/.local/state/ezproton/service.json")" != off ]; do sleep 0.1; done; sleep 0.3
+fi
+""".replace('$(jq -r .state "$HOME/.local/state/ezproton/service.json")',
+            '$(sed -n \'s/.*"state": "\\([a-z]*\\)".*/\\1/p\' "$HOME/.local/state/ezproton/service.json")'))
+        fake.chmod(0o755)
+
+    def test_turning_it_on_and_off(self):
+        self.fake_systemd()
+        self.assertIn("is on", self.ok("service", "on").stdout)
+        self.wait(lambda: (self.service_state() or {}).get("state") == "idle" and self.service_state()["last_ok"], "the first sync")
+        self.ok("pause")
+        self.wait(lambda: self.service_state()["state"] == "paused", "the pause")
+        # Changed here, and not synced yet.
+        self.mkfile("School/a/new", "N")
+        self.wait(lambda: self.service_state()["pending"], "the change to be noticed")
+        result = self.run_ez("service", "off")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("waiting to be synced (it's paused)", result.stderr)
+        self.assertNotIn("disable", (self.home / "systemctl-calls").read_text())
+        self.ok("resume")
+        self.wait(lambda: self.drive_exists("/my-files/School/a/new") and not self.service_state()["pending"]
+                  and self.service_state()["state"] == "idle", "the change to be synced")
+        # While any run is busy, also one started by hand.
+        with open(self.state / "lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            result = self.run_ez("service", "off")
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("a sync is running", result.stderr)
+        # A pause with nothing to do ends by itself, too.
+        self.ok("pause")
+        self.wait(lambda: self.service_state()["state"] == "paused", "the pause")
+        self.ok("resume")
+        self.wait(lambda: self.service_state()["state"] == "idle", "the end of the pause")
+        self.assertIn("is off", self.ok("service", "off").stdout)
+        self.assertFalse(json.loads(self.ok("status", "--json").stdout)["service"]["running"])
+
+    def test_turning_it_on_can_fail(self):
+        self.fake_systemd()
+        (self.home / "no-unit").touch()
+        result = self.run_ez("service", "on")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("does not exist", result.stderr)
+        self.assertEqual(self.run_ez("service", "maybe").returncode, 1)
 
     def test_names_this_computer_cannot_hold_are_no_alarm(self):
         self.drive_put(f"/my-files/School/{LONG_NAME}", "x")

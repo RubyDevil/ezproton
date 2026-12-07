@@ -96,7 +96,7 @@ ezproton offload PATH... [--now | --after TIME]
 ezproton restore PATH... [--for TIME]
 ezproton mode    PATH [two-way|upload|download|offload|ignore|default] [OPTION]
 ezproton status  [PATH...] [--json]
-ezproton service
+ezproton service [on|off]
 ezproton pause   [--for TIME]
 ezproton resume
 ezproton check   [backup|sync] [PATH...]
@@ -119,7 +119,7 @@ else.
 | `restore` | Brings offloaded files or folders back, for good or only `--for` a while. |
 | `mode` | Shows how a file or folder is synced, or sets it (see [Modes](#modes)). `default` removes its own rule. |
 | `status` | How every pair and every folder with a rule stands: what's here, on Drive only, waiting to be synced or about to be offloaded, and what the service is doing. It only reads this computer, so it's quick and works offline. `--json` is for scripts and plugins. |
-| `service` | Syncs by itself until stopped (see [Running it automatically](#running-it-automatically)). `pause` makes it wait, and `resume` ends that. |
+| `service` | `on` syncs by itself in the background from now on, and `off` ends that; without either, it syncs by itself in this terminal until stopped (see [Running it automatically](#running-it-automatically)). `pause` makes it wait, and `resume` ends that. |
 | `check` | Shows what's set up, and changes nothing. One line per backup folder: whether it exists, file count, size, excluded paths, its Drive folder, and the last backup. One line per sync pair: both folders, whether each exists, and the last sync. Before those it shows the login status and any config problems. It exits with 1 when it finds a problem (such as a missing folder), so scripts can rely on it. |
 | `preview` | A dry run. It reads Drive but changes nothing. Shows what `backup` or `sync` would do: for each kind of action (upload, download, conflict, what goes to which trash) the number of files, their size and a few example paths. `--list` prints every path instead; the full list is also saved in `~/.local/state/ezproton/preview.txt`. Warns if the deletion limit would be hit. `--excluded` also lists every skipped path and why. |
 | `last` | How the last run went for each folder or pair: the result, when, how long, what was transferred, and what was skipped. `--log` prints the full output of that run. |
@@ -509,11 +509,15 @@ and checks it before restoring:
 ### Sync: the service
 
 ```sh
-systemctl --user enable --now ezproton      # start it now and at every login
-systemctl --user disable --now ezproton     # stop it for good
-ezproton status                             # what it's doing
-ezproton pause --for 2h                     # or without --for, until "ezproton resume"
+ezproton service on         # start it now and at every login
+ezproton service off        # stop it for good
+ezproton status             # what it's doing
+ezproton pause --for 2h     # or without --for, until "ezproton resume"
 ```
+
+`off` is refused while a sync is running or changes here are still to be synced, also during a
+pause or without a connection. `systemctl --user disable --now ezproton` stops it anyway; whatever
+wasn't finished is picked up by the next sync.
 
 - **Changes here** are synced a few seconds after they stop.
 - **Changes on Drive** are found by looking through it, since `proton-drive` can't announce them:
@@ -583,7 +587,8 @@ integrations/install.sh --uninstall folio
   the sync pairs.
 - **Omarchy:** a cloud on the bar that shows whether the service is up to date, syncing, paused,
   off or needs a look. Click it for how far the current run is, also one you started by hand, and
-  for every pair and every folder with its own mode; right-click to pause or resume.
+  for every pair and every folder with its own mode, and to turn the service on or off;
+  right-click to pause or resume.
 
 Both only call the `ezproton` command, so other programs can do the same: `ezproton status --json`
 has everything they show.
