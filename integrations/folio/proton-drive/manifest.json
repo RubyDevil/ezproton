@@ -1,0 +1,10 @@
+{
+  "folio": 1,
+  "requires": ["ezproton", "python3"],
+  "poll": { "command": ["./proton-drive", "poll"], "every": 10 },
+  "actions": [
+    { "id": "sync", "label": "Proton Drive", "to": "items", "command": ["./proton-drive", "act"],
+      "under": [], "busy": "Proton Drive: %1…" }
+  ],
+  "details": { "command": ["./proton-drive", "details"], "under": [] }
+}

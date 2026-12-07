@@ -3313,6 +3313,57 @@ class ServiceTests(RuleTestCase):
         self.assertEqual(self.calls(), [])   # it waits before trying again
 
 
+class FolioTests(RuleTestCase):
+    """The optional Folio menu, installed the way a person would and run the way Folio does."""
+
+    def setUp(self):
+        super().setUp()
+        (self.tmp / "bin" / "ezproton").symlink_to(EZPROTON)
+        self.mkfile("School/Old/it's a file.txt", "AAA")
+        self.ok("sync")
+        self.extras("folio")
+        self.plugin = self.home / ".local/share/folio/plugins/proton-drive"
+
+    def extras(self, *args):
+        return subprocess.run([str(HERE.parent / "integrations/install.sh"), *args], env=self.env, check=True,
+                              capture_output=True, text=True)
+
+    def folio(self, what, *paths, target=None):
+        env = dict(self.env, **({"FOLIO_TARGET": target} if target else {}))
+        result = subprocess.run(["./proton-drive", what, *map(str, paths)], cwd=self.plugin, env=env, check=True,
+                                capture_output=True, text=True)
+        return json.loads(result.stdout)
+
+    def test_the_menu_is_limited_to_the_pairs_and_can_be_removed(self):
+        manifest = json.loads((self.plugin / "manifest.json").read_text())
+        self.assertEqual(manifest["actions"][0]["under"], [f"{self.home}/School/"])
+        self.assertEqual(manifest["details"]["under"], [f"{self.home}/School/"])
+        self.assertEqual(self.plugin.stat().st_mode & 0o022, 0)   # or Folio refuses it
+        self.extras("--uninstall", "folio")
+        self.assertFalse(self.plugin.exists())
+
+    def test_every_entry_works(self):
+        path = self.home / "School/Old/it's a file.txt"
+        placeholder = Path(f"{path}.offloaded")
+        self.assertIn("notice", self.folio("act", path, target="offload-now"))
+        self.assertTrue(placeholder.exists() and not path.exists())
+        self.assertEqual(self.folio("details", placeholder)[0], ["Proton Drive", "on Drive only"])
+        for item in self.folio("poll")["items"]:
+            # Each on an offloaded file, as right-clicking its placeholder would.
+            self.folio("act", path, target="offload-now")
+            with self.subTest(item=item["id"]):
+                result = self.folio("act", placeholder, target=item["id"])
+                self.assertIn("notice", result, result)
+                self.assertEqual(path.exists(), item["id"].startswith("restore"))
+
+    def test_problems_are_said(self):
+        path = self.home / "School/Old"
+        self.assertIn("isn't offloaded", self.folio("act", path, target="restore")["error"][1])
+        self.mkfile("School/Old/new", "N")
+        self.env["FAKE_PD_FAIL"] = "new"
+        self.assertIn("upload failed", self.folio("act", path, target="offload-now")["error"][1])
+
+
 class ReadmeTests(EzTestCase):
     def readme(self):
         return (HERE.parent / "README.md").read_text()

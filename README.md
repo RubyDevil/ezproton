@@ -564,6 +564,30 @@ A run stopped by the deletion limit exits with code 3 and waits for you to run i
 
 ---
 
+## Optional extras
+
+ezproton is complete without these, and `install.sh` never installs them. Each is separate, needs
+no `sudo`, and is removed with `--uninstall`:
+
+```sh
+integrations/install.sh folio       # for the Folio file manager
+integrations/install.sh omarchy     # for the Omarchy bar
+integrations/install.sh --uninstall folio
+```
+
+- **Folio:** a *Proton Drive* submenu on files and folders in your sync pairs: download an
+  offloaded one for 24 hours, 7 days, 30 days or for good, offload it, or change its mode. In the
+  columns layout, the details of a selected file say how it stands. Run it again after changing
+  the sync pairs.
+- **Omarchy:** a cloud on the bar that shows whether the service is up to date, syncing, paused,
+  off or needs a look. Click it for how far the current run is, also one you started by hand, and
+  for every pair and every folder with its own mode; right-click to pause or resume.
+
+Both only call the `ezproton` command, so other programs can do the same: `ezproton status --json`
+has everything they show.
+
+---
+
 ## Good to know
 
 - **Speed:** listing a Drive folder takes about 3 seconds, so ezproton lists up to 32 folders at
