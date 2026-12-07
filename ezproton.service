@@ -7,7 +7,7 @@ After=graphical-session.target
 
 [Service]
 ExecStart=@BIN@/ezproton service
-Environment=PATH=@BIN@:/usr/local/bin:/usr/bin:/bin
+Environment=PATH=@BIN@:/usr/local/bin:/usr/bin:/bin:%h/.local/bin
 Restart=on-failure
 RestartSec=60
 Nice=10
