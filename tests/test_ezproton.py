@@ -1585,6 +1585,39 @@ class ShellTests(EzTestCase):
 
 
 # --------------------------------------------------------------------------------------------
+# Items Drive refuses to trash or restore (issue #26)
+# --------------------------------------------------------------------------------------------
+
+
+class RefusalTests(EzTestCase):
+    def setUp(self):
+        super().setUp()
+        self.sync("~/Music : /my-files/Music")
+        for name in "abc":
+            self.mkfile(f"Music/{name}.mp3", name)
+        self.ok("sync")
+
+    def test_what_drive_refuses_to_trash_isnt_counted_as_trashed(self):
+        for name in "abc":
+            (self.home / f"Music/{name}.mp3").unlink()
+        result = self.run_ez("sync", env={"FAKE_PD_REFUSES": "b.mp3"})
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertIn("b.mp3", result.stdout + result.stderr)
+        self.assertEqual(sorted(self.drive_trash_names()), ["a.mp3", "c.mp3"])
+        self.ok("sync")   # it's trashed then, not downloaded as if it were new
+        self.assertEqual(sorted(self.drive_trash_names()), ["a.mp3", "b.mp3", "c.mp3"])
+        self.assertIsNone(self.read("Music/b.mp3"))
+
+    def test_undo_says_what_wasnt_restored(self):
+        (self.home / "Music/a.mp3").unlink()
+        self.ok("sync")
+        self.drive_put("/my-files/Music/a.mp3", "in its place")
+        result = self.run_ez("undo", "last", "--yes")
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertIn("already exists", result.stdout + result.stderr)
+
+
+# --------------------------------------------------------------------------------------------
 # A locked proton-drive cache (issue #11)
 # --------------------------------------------------------------------------------------------
 
@@ -4207,13 +4240,20 @@ def fake_trash(d, args, options, as_json):
             return 1
         nodes.append(node)
     for node in nodes:
+        if fake_refuses(node) or node["trashed"] is not None:
+            print(f"❌ {node['name']}: simulated refusal")
+            continue
         d.trash(node)
         print(f"✅ {node['name']}")
     return 0
 
 
+def fake_refuses(node):
+    """Like proton-drive 0.9.0, the commands that use this print ❌, and their exit status is still 0."""
+    return fnmatch.fnmatch(node["name"], os.environ.get("FAKE_PD_REFUSES", ""))
+
+
 def fake_restore(d, args, options, as_json):
-    status = 0
     for path in args:
         if not path.startswith("/trash/"):
             print(f'Path "{path}" is not supported', file=sys.stderr)
@@ -4225,16 +4265,14 @@ def fake_restore(d, args, options, as_json):
         parent = d.db["nodes"].get(node["parent"])
         if parent is None or not d.is_live(parent):
             print(f"❌ {node['name']}: Parent folder not found")
-            status = 1
             continue
         if any(k["name"] == node["name"] for k in d.children(parent)):
             print(f"❌ {node['name']}: A file or folder with that name already exists")
-            status = 1
             continue
         node["trashed"] = None
         node["trash_seq"] = None
         print(f"✅ {node['name']}")
-    return status
+    return 0
 
 
 def fake_delete(d, args, options, as_json):
@@ -4243,6 +4281,9 @@ def fake_delete(d, args, options, as_json):
         if node is None:
             print("Trashed node not found", file=sys.stderr)
             return 1
+        if fake_refuses(node):
+            print(f"❌ {node['name']}: simulated refusal")
+            continue
         for n in [node] + d.descendants(node):
             d.db["nodes"].pop(n["uid"], None)
         print(f"✅ {node['name']}")

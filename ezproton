@@ -1320,6 +1320,11 @@ class Drive:
         return result
 
     @staticmethod
+    def worked(result):
+        """Whether a call that says ✅ or ❌ for each item did them all. The exit code is 0 either way."""
+        return result.returncode == 0 and not any(line.startswith("❌") for line in result.stdout.splitlines())
+
+    @staticmethod
     def not_found(result):
         text = result.stdout + result.stderr
         return "not found" in text.lower()
@@ -1508,14 +1513,14 @@ class Drive:
         """Trash several paths; on a failure, retry one by one. Returns the paths that failed."""
         if not paths:
             return []
-        result = self.run("filesystem", "trash", *paths)
-        if result.returncode == 0:
+        if self.worked(self.run("filesystem", "trash", *paths)):
             return []
         failed = []
         for path in paths:
-            single = self.run("filesystem", "trash", path)
-            if single.returncode != 0 and not (self.not_found(single) and self.info(path) is None):
-                failed.append(path)
+            if not self.worked(self.run("filesystem", "trash", path)):
+                node = self.info(path)
+                if node is not None and not node.get("trashTime"):   # else it's in the trash, or gone
+                    failed.append(path)
         return failed
 
     def move(self, sources, parent):
@@ -1542,10 +1547,10 @@ class Drive:
     def restore(self, name):
         result = self.run("filesystem", "restore", drive_join("/trash", name))
         text = (result.stdout + result.stderr).strip()
-        return result.returncode == 0, text
+        return self.worked(result), text
 
     def delete_trashed(self, name):
-        return self.run("filesystem", "delete", drive_join("/trash", name)).returncode == 0
+        return self.worked(self.run("filesystem", "delete", drive_join("/trash", name)))
 
     def first_in_trash(self, name):
         node = self.info(drive_join("/trash", name))
