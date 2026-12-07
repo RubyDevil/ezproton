@@ -85,6 +85,10 @@ def act(paths):
     return {"notice": done}
 
 
+def files(count):
+    return f"{count} file" + ("" if count == 1 else "s")
+
+
 def human(size):
     for unit in ("B", "KB", "MB", "GB"):
         if size < 1000:
@@ -112,9 +116,9 @@ def details(path):
         rows.append(["Offloads", "at the next sync" if row["leaves_at"] <= time.time() else
                      time.strftime("%-d %b, %H:%M", time.localtime(row["leaves_at"]))])
     if row["offloaded_files"]:
-        rows.append(["On Drive", (f"{row['offloaded_files']} files, " if folder else "") + human(row["offloaded_bytes"])])
+        rows.append(["On Drive", (f"{files(row['offloaded_files'])}, " if folder else "") + human(row["offloaded_bytes"])])
     if folder and row["waiting_files"]:
-        rows.append(["Waiting", f"{row['waiting_files']} files, {human(row['waiting_bytes'])}"])
+        rows.append(["Waiting", f"{files(row['waiting_files'])}, {human(row['waiting_bytes'])}"])
     return rows
 
 
