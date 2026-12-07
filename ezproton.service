@@ -1,0 +1,17 @@
+# Keeps the sync pairs of ezproton in sync in the background. install.sh puts this file in place;
+# turn it on with: systemctl --user enable --now ezproton
+[Unit]
+Description=ezproton: sync folders with Proton Drive
+Documentation=https://github.com/RubyDevil/ezproton
+After=graphical-session.target
+
+[Service]
+ExecStart=@BIN@/ezproton service
+Environment=PATH=@BIN@:/usr/local/bin:/usr/bin:/bin
+Restart=on-failure
+RestartSec=60
+Nice=10
+IOSchedulingClass=idle
+
+[Install]
+WantedBy=graphical-session.target

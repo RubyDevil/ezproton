@@ -42,9 +42,11 @@ done
 
 if $user; then
     bin_dir=${XDG_BIN_HOME:-$HOME/.local/bin}
+    unit_dir=${XDG_DATA_HOME:-$HOME/.local/share}/systemd/user
     sudo=()
 else
     bin_dir=/usr/local/bin
+    unit_dir=/usr/local/lib/systemd/user
     sudo=()
     if ((EUID != 0)); then
         command -v sudo >/dev/null || { echo "sudo is needed to install into $bin_dir (or use --user)." >&2; exit 1; }
@@ -56,7 +58,8 @@ say() { printf '%s\n' "$*"; }
 
 if $uninstall; then
     if [[ -e "$bin_dir/ezproton" ]]; then
-        "${sudo[@]}" rm -f -- "$bin_dir/ezproton"
+        systemctl --user disable --now ezproton.service 2>/dev/null || true
+        "${sudo[@]}" rm -f -- "$bin_dir/ezproton" "$unit_dir/ezproton.service"
         say "Removed $bin_dir/ezproton."
     else
         say "ezproton isn't installed in $bin_dir."
@@ -86,11 +89,12 @@ if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
     here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 fi
 if [[ -n "$here" && -f "$here/ezproton" ]]; then
-    cp -- "$here/ezproton" "$temporary/ezproton"
+    cp -- "$here/ezproton" "$here/ezproton.service" "$temporary/"
 else
     command -v curl >/dev/null || { echo "curl is needed to download ezproton." >&2; exit 1; }
     say "Downloading ezproton..."
     curl -fsSL --max-time 120 "$repo_raw/ezproton" -o "$temporary/ezproton"
+    curl -fsSL --max-time 120 "$repo_raw/ezproton.service" -o "$temporary/ezproton.service"
 fi
 python3 -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' "$temporary/ezproton" ||
     { echo "The downloaded ezproton is not a valid Python file; nothing was installed." >&2; exit 1; }
@@ -99,6 +103,18 @@ python3 -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' "$temporary/ez
 "${sudo[@]}" install -m 755 -- "$temporary/ezproton" "$bin_dir/ezproton.new"
 "${sudo[@]}" mv -f -- "$bin_dir/ezproton.new" "$bin_dir/ezproton"
 say "Installed $("$bin_dir/ezproton" --version) at $bin_dir/ezproton."
+sed -i "s|@BIN@|$bin_dir|g" "$temporary/ezproton.service"
+if $user; then
+    mkdir -p -- "$unit_dir"
+else
+    # With a strict umask, mkdir would make folders that only root can open.
+    "${sudo[@]}" install -d -m 755 -- "$(dirname -- "$unit_dir")" "$unit_dir"
+fi
+"${sudo[@]}" install -m 644 -- "$temporary/ezproton.service" "$unit_dir/ezproton.service"
+if command -v systemctl >/dev/null && systemctl --user daemon-reload 2>/dev/null; then
+    systemctl --user try-restart ezproton.service 2>/dev/null || true
+    say "To sync by itself in the background: systemctl --user enable --now ezproton"
+fi
 
 # --- proton-drive -----------------------------------------------------------------------
 

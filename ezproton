@@ -6,18 +6,22 @@ Only Python's standard library is used.
 """
 
 import concurrent.futures
+import ctypes
 import datetime
 import errno
 import fcntl
 import fnmatch
+import functools
 import hashlib
 import json
 import os
 import random
 import re
+import select as select_module
 import shlex
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -26,15 +30,22 @@ import time
 import urllib.parse
 from dataclasses import dataclass, field, replace
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 USAGE = """Usage:
   ezproton backup  [PATH...] [--yes] [--quiet]
-  ezproton sync    [PATH...] [--yes] [--quiet]
+  ezproton sync    [PATH...] [--full] [--yes] [--quiet]
+  ezproton offload PATH... [--now | --after TIME]
+  ezproton restore PATH... [--for TIME]
+  ezproton mode    PATH [two-way|upload|download|offload|ignore|default] [OPTION]
+  ezproton status  [PATH...] [--json]
+  ezproton service
+  ezproton pause   [--for TIME]
+  ezproton resume
   ezproton check   [backup|sync] [PATH...]
   ezproton preview [backup|sync] [PATH...] [--list] [--excluded]
   ezproton last    [backup|sync] [PATH...] [--log]
   ezproton undo last [backup|sync] [PATH...] [--yes] [--quiet]
-  ezproton edit    [backup|sync|exclude|settings] [--editor COMMAND]
+  ezproton edit    [backup|sync|rules|exclude|settings] [--editor COMMAND]
   ezproton --help | --version"""
 
 HELP = USAGE + """
@@ -45,7 +56,18 @@ Back up and sync folders with Proton Drive, using Proton's official CLI
 Commands:
   backup      Copy the folders listed in ~/.config/ezproton/backup to Drive
               (one way: deletions on the computer are mirrored to Drive's trash)
-  sync        Two-way sync of the folder pairs in ~/.config/ezproton/sync
+  sync        Sync the folder pairs in ~/.config/ezproton/sync (two-way, unless a
+              rule says otherwise). A PATH inside a pair syncs only that part,
+              without deleting anything
+  offload     Keep files or folders on Drive only. Each file leaves a small
+              NAME.offloaded file behind, and the space is freed after a while
+              (offload-after in settings), or at once with --now
+  restore     Bring offloaded files or folders back, for good or --for a while
+  mode        Show or set how a file or folder inside a sync pair is synced
+  status      How files and folders stand. Reads only this computer, so it's quick
+  service     Sync by itself in the background, until stopped
+  pause       Make the service wait (offload and restore still work)
+  resume      End a pause
   check       Show what's set up, without changing anything
   preview     Dry run: list what backup or sync would do
   last        Show how the last run of each folder or pair went
@@ -54,11 +76,19 @@ Commands:
 
 Without backup or sync, check, preview, last and undo cover both. Without
 PATH, a command covers everything configured. PATH must be a configured
-backup folder or the laptop folder of a sync pair.
+backup folder or the laptop folder of a sync pair; for sync, offload, restore,
+mode and status it can also be anything inside a pair.
+
+TIME is a number and a unit: 30m, 24h, 7d, 2w.
 
 Options:
   --yes             Go past the deletion limit (backup, sync), or don't ask
                     before undoing
+  --full            sync: also look through offloaded folders on Drive
+  --now             offload: free the space right away
+  --after TIME      offload: free the space after this long
+  --for TIME        restore, pause: only for this long
+  --json            status: print JSON
   --list            preview: print every path, not a summary
   --excluded        preview: also list every skipped path and why
   --log             last: print the full output of the last run
@@ -71,8 +101,10 @@ Options:
 Files:
   ~/.config/ezproton/backup     folders to back up:  PATH [: own|mirror]
   ~/.config/ezproton/sync       folder pairs:  LAPTOP FOLDER : DRIVE FOLDER
+  ~/.config/ezproton/rules      how parts of a pair are synced:  PATH : MODE [: OPTION]
   ~/.config/ezproton/exclude    names to skip anywhere (wildcards work)
-  ~/.config/ezproton/settings   backup-root, separator, delete-limit
+  ~/.config/ezproton/settings   backup-root, separator, delete-limit,
+                                offload-after, drive-check
   ~/.local/state/ezproton/      what ezproton remembers between runs
 
 Exit status:
@@ -129,13 +161,31 @@ TRANSIENT = ("too many requests", "429", "rate limit", "try again", "fetch faile
 # Quick proton-drive calls (info, list, trash...) that take longer than this count as hung.
 # Transfers (upload, download) have no limit: they take as long as the connection needs.
 CALL_TIMEOUT = float(os.environ.get("EZPROTON_CALL_TIMEOUT") or 300)
+SENT_EVERY = float(os.environ.get("EZPROTON_SENT_EVERY") or 2)   # seconds between looks at how far uploads are
 HOSTNAME = os.uname().nodename
+
+# How a file or folder inside a sync pair can be synced (the rules file).
+MODES = ("two-way", "upload", "download", "offload", "ignore")
+# An offloaded file leaves NAME + SUFFIX behind: a small text file saying where the real one is.
+# A name of its own, rather than an empty file with the real name, means nothing can mistake it
+# for the document, or ever upload it over the real one.
+SUFFIX = ".offloaded"
+PLACEHOLDER_MAX = 4096
+# Offloaded folders are looked through on Drive this often, for changes made elsewhere.
+OFFLOAD_REFRESH = 7 * 86400
+# Downloads never fill the disk beyond this.
+KEEP_FREE = int(os.environ.get("EZPROTON_KEEP_FREE") or 1024 ** 3)
+CLOCK = float(os.environ.get("EZPROTON_CLOCK") or 0)   # seconds added to the clock, for the tests
+
+
+def clock():
+    return time.time() + CLOCK
 
 HOME = os.path.expanduser("~")
 CONFIG_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"), "ezproton")
 STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local", "state"), "ezproton")
 DATA_HOME = os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local", "share")
-CONFIG_FILES = ("backup", "sync", "exclude", "settings")
+CONFIG_FILES = ("backup", "sync", "rules", "exclude", "settings")
 
 COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
 BOLD, DIM, RED, YELLOW, GREEN, RESET = (
@@ -208,6 +258,21 @@ def ago(epoch):
     if seconds < 48 * 3600:
         return f"{int(seconds // 3600)} h ago"
     return f"{int(seconds // 86400)} days ago"
+
+
+def parse_duration(text):
+    """30m, 24h, 7d or 2w as seconds, or None."""
+    match = re.fullmatch(r"(\d{1,5})\s*(s|m|h|d|w)", text.strip().lower())
+    return int(match[1]) * {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}[match[2]] if match else None
+
+
+def in_time(seconds):
+    """How long until something, roughly: "3 days", "5 h", "20 min"."""
+    if seconds >= 2 * 86400:
+        return f"{round(seconds / 86400)} days"
+    if seconds >= 2 * 3600:
+        return f"{round(seconds / 3600)} h"
+    return f"{max(1, round(seconds / 60))} min"
 
 
 def when(epoch):
@@ -301,6 +366,7 @@ class Phase:
         self.note = ""
         self.total, self.total_bytes = total, total_bytes
         self.done = self.done_bytes = 0
+        self.under_way = {}   # {batch: (files, bytes)} sent so far of batches that aren't finished
         self.started = time.time()
         self.last_plain = self.started
         self.lock = threading.Lock()
@@ -311,6 +377,25 @@ class Phase:
             self.done += count
             self.done_bytes += nbytes
         self.progress.tick(self)
+
+    def sending(self, batch, size, nbytes):
+        """So many bytes of a batch have been sent. How many of its files that is isn't known, so
+        they count in the bar and the time left, but not in the number of files shown."""
+        files, total = size
+        nbytes = min(nbytes, total)
+        with self.lock:
+            self.under_way[batch] = (files * nbytes / total if total else 0, nbytes)
+        self.progress.tick(self)
+
+    def sent(self, batch, size):
+        with self.lock:
+            self.under_way.pop(batch, None)
+        self.advance(*size)
+
+    def so_far(self):
+        """(files, bytes) done, with what's under way."""
+        return (self.done + sum(files for files, _ in self.under_way.values()),
+                self.done_bytes + sum(nbytes for _, nbytes in self.under_way.values()))
 
     def grow(self, count=0, nbytes=0):
         with self.lock:
@@ -330,7 +415,8 @@ class Phase:
 
     def detail(self, final=False):
         with self.lock:
-            done, total, done_bytes, total_bytes = self.done, self.total, self.done_bytes, self.total_bytes
+            done, total, total_bytes = self.done, self.total, self.total_bytes
+            files, done_bytes = self.so_far()
         elapsed = time.time() - self.started
         parts = []
         if self.open_ended:
@@ -357,7 +443,7 @@ class Phase:
             if total_bytes and total and (done or done_bytes):
                 # Time goes both into moving bytes and into each file's own overhead, so weigh
                 # files and bytes equally: many tiny files no longer give absurd estimates.
-                share = (min(1.0, done_bytes / total_bytes) + min(1.0, done / total)) / 2
+                share = (min(1.0, done_bytes / total_bytes) + min(1.0, files / total)) / 2
                 if share > 0:
                     parts.append(f"{duration(elapsed * (1 - share) / share)} left")
             elif total_bytes and done_bytes:
@@ -377,8 +463,9 @@ class Phase:
         if self.open_ended:
             return None
         with self.lock:
+            files, nbytes = self.so_far()
             if self.total_bytes and self.total:
-                return (min(1.0, max(0, self.done_bytes) / self.total_bytes) + min(1.0, self.done / self.total)) / 2
+                return (min(1.0, max(0, nbytes) / self.total_bytes) + min(1.0, files / self.total)) / 2
             if self.total_bytes:
                 return min(1.0, max(0, self.done_bytes) / self.total_bytes)
             if self.total:
@@ -399,6 +486,9 @@ class Progress:
         self.lock = threading.RLock()
         self.spin = 0
         self.ticker = None
+        self.stage = "checking"   # then "running", once something may change
+        self.public = False       # whether this is the run others can follow (see Lock)
+        self.about = ""           # the folder it's working on
 
     def header(self, text):
         if self.mode == "quiet":
@@ -426,6 +516,7 @@ class Progress:
                     self.draw(self.current)
 
     def tick(self, phase, now=False):
+        self.publish(phase)
         if self.mode == "tty":
             if now:
                 with self.lock:
@@ -434,6 +525,26 @@ class Progress:
         elif self.mode == "plain" and time.time() - phase.last_plain >= 60:
             phase.last_plain = time.time()
             print(f"  {phase.label}: {phase.detail()}", file=sys.stderr, flush=True)
+
+    def publish(self, phase):
+        """For "ezproton status", the service and the bar: what's going on, in a small file, at
+        most once a second, or as soon as another step starts."""
+        if not self.public or (time.time() - getattr(self, "published", 0) < 1 and self.step is phase):
+            return
+        self.published, self.step = time.time(), phase
+        self.write({"stage": self.stage, "path": self.about, "step": phase.label, "detail": phase.detail(),
+                    "fraction": phase.fraction()})
+
+    def open_to_others(self, public):
+        self.public, self.step = public, None
+        self.write({})
+
+    @staticmethod
+    def write(what):
+        try:
+            atomic_write(os.path.join(STATE_DIR, "progress.json"), json.dumps(what))
+        except OSError:
+            pass
 
     def width(self):
         return max(10, shutil.get_terminal_size((80, 24)).columns)
@@ -532,6 +643,15 @@ TEMPLATES = {
 #   ~/Music    : /my-files/Music
 #   ~/Pictures : /my-files/Photos/Laptop
 """,
+    "rules": """# How files and folders inside your sync pairs are synced. The closest rule wins, and
+# anything without one is two-way.
+#   PATH : two-way              changes go both ways
+#   PATH : upload   [: delete]  laptop to Drive only   (delete: deletions are copied too)
+#   PATH : download [: delete]  Drive to laptop only
+#   PATH : offload  [: TIME]    kept on Drive only, TIME after it arrived (30m, 24h, 7d, 2w)
+#   PATH : ignore               not synced at all
+# "ezproton mode", "offload" and "restore" write these lines for you.
+""",
     "exclude": """# Names to skip anywhere inside backup folders and sync pairs. Wildcards work.
 # Examples:
 #   node_modules
@@ -542,6 +662,8 @@ TEMPLATES = {
 # backup-root  = /my-files/Backups/<hostname>   # Drive folder that backups go into
 # separator    = :                              # separator used in the backup and sync files
 # delete-limit = 50                             # most deletions a run may make without --yes
+# offload-after = 3d                            # how long offloaded files stay on this computer first
+# drive-check  = 30m                            # how often the service looks for changes on Drive
 """,
 }
 
@@ -624,10 +746,58 @@ class SyncPair:
 
 
 @dataclass
+class Rule:
+    path: str              # on the laptop, absolute
+    mode: str = "two-way"
+    delete: bool = False   # upload, download: copy deletions too
+    after: int = None      # offload: seconds a file stays here first (None: the offload-after setting)
+
+
+class PairRules:
+    """The rules inside one sync pair, by path relative to it. The closest one wins."""
+
+    def __init__(self, pair, rules):
+        self.pair = pair
+        self.rules = {}
+        for rule in rules:
+            if rule.path == pair.local or rule.path.startswith(pair.local + "/"):
+                self.rules[rule.path[len(pair.local) + 1:]] = rule
+        self.cache = {}
+
+    def find(self, rel):
+        """(where the rule is, the rule), or (None, None)."""
+        if not self.rules:
+            return None, None
+        if rel not in self.cache:
+            if rel in self.rules:
+                self.cache[rel] = (rel, self.rules[rel])
+            else:
+                self.cache[rel] = self.find(parent_rel(rel)) if rel else (None, None)
+        return self.cache[rel]
+
+    def mode(self, rel):
+        rule = self.find(rel)[1]
+        return rule.mode if rule else "two-way"
+
+    def copies_deletions(self, rel):
+        rule = self.find(rel)[1]
+        return rule is None or rule.mode == "two-way" or rule.delete
+
+    def moved(self, mapping):
+        """The same rules, where their folders will be once a run's moves are done."""
+        other = PairRules(self.pair, [])
+        other.rules = {mapping(rel): rule for rel, rule in self.rules.items()}
+        return other
+
+
+@dataclass
 class Config:
     backup_root: str = ""
     separator: str = ":"
     delete_limit: int = 50
+    offload_after: int = 3 * 86400
+    drive_check: int = 30 * 60
+    rules: list = field(default_factory=list)
     backups: list = field(default_factory=list)
     pairs: list = field(default_factory=list)
     excludes: list = field(default_factory=list)
@@ -639,6 +809,27 @@ class Config:
             if fnmatch.fnmatchcase(name, rule):
                 return rule
         return None
+
+
+def parse_rule(fields):
+    """A rules line, split into fields, as (Rule, problem): one of them is None."""
+    local = config_path(fields[0])
+    if local is None:
+        return None, f"\"{fields[0]}\" is not an absolute path. Start it with / or ~/."
+    if len(fields) not in (2, 3):
+        return None, "expected \"path : mode\" or \"path : mode : option\""
+    rule, option = Rule(local, fields[1].lower()), fields[2].lower() if len(fields) == 3 else ""
+    if rule.mode not in MODES:
+        return None, f"unknown mode \"{fields[1]}\" (use {', '.join(MODES)})"
+    if option and rule.mode == "offload":
+        rule.after = parse_duration(option)
+        if rule.after is None:
+            return None, f"\"{option}\" isn't a time (write 30m, 24h, 7d or 2w)"
+    elif option and rule.mode in ("upload", "download") and option in ("delete", "keep"):
+        rule.delete = option == "delete"
+    elif option:
+        return None, f"\"{option}\" doesn't apply to {rule.mode}"
+    return rule, None
 
 
 def load_config(overrides=None):
@@ -683,6 +874,14 @@ def load_config(overrides=None):
                 config.delete_limit = int(value)
             else:
                 problems.append(f"{where}: delete-limit must be a whole number, got \"{value}\"")
+        elif key in ("offload-after", "drive-check"):
+            seconds = parse_duration(value)
+            if seconds is None:
+                problems.append(f"{where}: {key} must be a time such as 30m, 24h or 7d, got \"{value}\"")
+            elif key == "offload-after":
+                config.offload_after = seconds
+            else:
+                config.drive_check = max(60, seconds)
         else:
             problems.append(f"{where}: unknown setting \"{key}\"")
     if config.backup_root == DRIVE_ROOT:
@@ -756,6 +955,23 @@ def load_config(overrides=None):
             problems.append(f"{where}: {show(local)} is listed twice in sync")
             continue
         config.pairs.append(SyncPair(local, remote))
+
+    # rules
+    for number, line in clean_lines(texts["rules"]):
+        rule, problem = parse_rule(split_fields(line, sep))
+        if problem:
+            problems.append(f"rules line {number}: {problem}")
+        elif any(r.path == rule.path for r in config.rules):
+            problems.append(f"rules line {number}: {show(rule.path)} has two rules")
+        elif not any(is_under(rule.path, p.local) for p in config.pairs):
+            config.warnings.append(f"rules line {number}: {show(rule.path)} isn't inside a sync pair. Ignored.")
+        else:
+            config.rules.append(rule)
+    for rule in config.rules:
+        outer = next((r for r in config.rules if r.mode == "ignore" and r is not rule
+                      and is_under(rule.path, r.path)), None)
+        if outer:
+            problems.append(f"rules: {show(rule.path)} is inside {show(outer.path)}, which is ignored")
 
     # overlaps
     def nested(a, b):
@@ -870,6 +1086,65 @@ GATE = Gate(LIST_WORKERS)
 THROTTLE_WORDS = ("too many requests", "429", "rate limit", "slow down")
 
 
+def run_and_watch(command, on_sent, **options):
+    """subprocess.run, telling on_sent every two seconds how many bytes the program has sent.
+    proton-drive says nothing until an upload is over, but the system counts what each of its
+    connections got across ("ss", from iproute2; without it, on_sent just isn't called)."""
+    if on_sent is None or not shutil.which("ss"):
+        return subprocess.run(command, **options)
+    options.pop("timeout")
+    options.pop("capture_output")
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options) as process:
+        connections, total = {}, 0
+        try:
+            while True:
+                try:
+                    stdout, stderr = process.communicate(timeout=SENT_EVERY)
+                    return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+                except subprocess.TimeoutExpired:
+                    pass
+                for connection, nbytes in bytes_sent(process.pid).items():
+                    before = connections.get(connection, 0)
+                    total += nbytes - before if nbytes >= before else nbytes   # less: a new one, same port
+                    connections[connection] = nbytes
+                if total:
+                    on_sent(total)
+        except BaseException:
+            process.kill()
+            raise
+
+
+def bytes_sent(pid):
+    """{connection: bytes the other side confirmed} of a program's open connections."""
+    try:
+        said = subprocess.run(["ss", "-tinpHO"], capture_output=True, text=True, timeout=5, stdin=subprocess.DEVNULL).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    out = {}
+    for line in said.splitlines():
+        sent = re.search(r"\bbytes_acked:(\d+)", line)
+        if sent and f"pid={pid}," in line:
+            out[tuple(line.split()[3:5])] = int(sent[1])
+    return out
+
+
+def upload_pattern(name):
+    """A file name as proton-drive's upload takes it. It reads local paths as patterns, so
+    "[ABC-123]" would mean one of those characters, and "a?" would upload "ab" too. A backslash
+    doesn't help, but [x] means exactly x. Nothing does for { and \\: ? stands for any character
+    there (see only_match). The folder is given as the working directory, which isn't a pattern."""
+    return "./" + "".join("?" if c in "{\\" else f"[{c}]" if c in "[]*?()|@+" else c for c in name)
+
+
+def only_match(path):
+    """Whether upload_pattern's pattern for this file matches nothing else next to it."""
+    folder, name = os.path.split(path)
+    if not set(name) & set("{\\"):
+        return True
+    like = re.compile("".join("." if c in "{\\" else re.escape(c) for c in name), re.S)
+    return not any(other != name and like.fullmatch(other) for other in os.listdir(folder))
+
+
 class Drive:
     """Calls Proton's CLI. Every call is logged, so 'last --log' can show it."""
 
@@ -879,22 +1154,28 @@ class Drive:
         self.stop = threading.Event()   # set to make retrying listings give up at once
         self.unusable = []              # (rel, reason): Drive names with / or NUL in them
 
-    def run(self, *args, timeout=CALL_TIMEOUT):
+    def run(self, *args, timeout=CALL_TIMEOUT, cwd=None, on_sent=None):
         # proton-drive keeps a local SQLite cache. With many calls at once, one sometimes starts while
         # another holds it and fails at start-up ("database is locked"), before doing anything,
         # so it's safe to try again.
         for attempt in range(LOCK_RETRIES + 1):
             try:
-                result = subprocess.run(
-                    ["proton-drive", *args], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=timeout
+                result = run_and_watch(
+                    ["proton-drive", *args], on_sent, capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                    timeout=timeout, cwd=cwd
                 )
             except FileNotFoundError:
+                if cwd and not os.path.isdir(cwd):
+                    raise DriveError(f"{show(cwd)} is gone.")
                 raise DriveError("proton-drive is not installed. Install it with ezproton's install.sh, "
                                  "or from https://proton.me/download/drive/cli")
             except subprocess.TimeoutExpired:
                 raise DriveError(f"proton-drive {' '.join(args[:2])} timed out after {timeout:g} s "
                                  "(check the internet connection)")
-            entry = f"$ proton-drive {shlex.join(args)}\n{result.stdout}{result.stderr}"
+            said = result.stdout
+            if args[1:2] == ("list",) and result.returncode == 0 and len(said) > 1000:
+                said = f"({len(said)} characters of listing)\n"   # thousands of them fill the disk
+            entry = f"$ proton-drive {shlex.join(args)}\n{said}{result.stderr}"
             self.log.append(entry)
             if self.also is not None:
                 self.also.append(entry)
@@ -937,11 +1218,18 @@ class Drive:
                 with GATE:
                     result = self.run("filesystem", "list", "--json", path)
                 error = explain(result) if result.returncode != 0 else ""
+                if not error:
+                    items = json.loads(result.stdout or "[]")
+                    GATE.succeeded()
+                    return items
             except DriveError as timeout:
-                result, error = None, str(timeout)
-            if not error:
-                GATE.succeeded()
-                break
+                error = str(timeout)
+            except ValueError as unreadable:
+                # Seen once in 5,000 listings; the same folder was fine right after.
+                error = f"unreadable answer ({unreadable})"
+                self.log.append(f"That listing in full, since it couldn't be read:\n{result.stdout}")
+                if self.also is not None:
+                    self.also.append(self.log[-1])
             lowered = error.lower()
             transient = any(word in lowered for word in TRANSIENT)
             permanent = any(word in lowered for word in PERMANENT)
@@ -959,10 +1247,6 @@ class Drive:
             PROGRESS.notice(f"{reason}: retrying in {duration(delay)}")
             if self.stop.wait(delay):
                 raise DriveError("stopped")
-        try:
-            return json.loads(result.stdout or "[]")
-        except ValueError:
-            raise DriveError(f"unexpected output from proton-drive list {path}")
 
     def create_folder(self, parent, name):
         """Create a Drive folder. Returns its ID when proton-drive shows it (it prints the new node)."""
@@ -985,21 +1269,27 @@ class Drive:
             current = target
         return True
 
-    def upload(self, sources, parent):
-        """Upload local files or folders into a Drive folder. Returns (ok, failed names).
+    def upload(self, sources, parent, on_sent=None):
+        """Upload local files or folders, all from one folder, into a Drive folder. Returns
+        (ok, failed names).
         Files proton-drive refuses only because it can't make a thumbnail (an image it can't read)
         are uploaded again without one; files already uploaded are skipped by proton-drive."""
         base = ("filesystem", "upload", "--file-conflict-strategy", "create-new-revision",
                 "--folder-conflict-strategy", "merge")
-        result = self.run(*base, *sources, parent, timeout=None)
+        folder = os.path.dirname(sources[0])
+        unclear = {os.path.basename(s) for s in sources if not only_match(s)}
+        sources = [upload_pattern(os.path.basename(s)) for s in sources if os.path.basename(s) not in unclear]
+        if not sources:
+            return False, unclear
+        result = self.run(*base, *sources, parent, timeout=None, cwd=folder, on_sent=on_sent)
         failed = self.upload_failures(result)
         if failed and any("failed to generate thumbnails" in why.lower() for why in failed.values()):
-            result = self.run(*base, "--skip-thumbnails", *sources, parent, timeout=None)
+            result = self.run(*base, "--skip-thumbnails", *sources, parent, timeout=None, cwd=folder)
             failed = self.upload_failures(result)
         names = set(failed)
         if result.returncode != 0 and not names:
             names.add("*")
-        return result.returncode == 0, names
+        return result.returncode == 0 and not unclear, names | unclear
 
     @staticmethod
     def upload_failures(result):
@@ -1130,7 +1420,7 @@ class Drive:
 
     def walk(self, base, prune=None, label="Listing Drive"):
         """Everything below a Drive folder as {rel: Remote}, listing folders in parallel.
-        Folders whose name `prune(name)` accepts are recorded but not opened. `base` can also be
+        Folders that `prune(name, rel)` accepts are recorded but not opened. `base` can also be
         {prefix: Drive folder}, to walk several folders at once (results keyed "prefix/rel")."""
         found = {}
         bases = base if isinstance(base, dict) else {"": base}
@@ -1169,7 +1459,7 @@ class Drive:
                     rel = f"{prefix}/{name}" if prefix else name
                     if item.get("type") == "folder":
                         found[rel] = Remote(rel, "dir", item.get("uid", ""))
-                        if prune is None or not prune(name):
+                        if prune is None or not prune(name, rel):
                             pending[pool.submit(self.list, f"{DRIVE_ROOT}/{item['uid']}")] = rel
                             phase.grow(1)
                     elif item.get("type") == "file":
@@ -1194,6 +1484,7 @@ class Local:
     size: int = 0
     mtime_ns: int = 0
     ino: int = 0       # inode: stays the same when the item is moved or renamed
+    ctime: float = 0   # when it arrived here or last changed
 
 
 @dataclass
@@ -1202,6 +1493,7 @@ class Scan:
     unreadable: dict = field(default_factory=dict)  # rel -> reason
     excluded: dict = field(default_factory=dict)    # rel -> rule or "(symlink)"
     dirty: set = field(default_factory=set)         # folders with something skipped inside
+    placeholders: dict = field(default_factory=dict)   # rel of the real file -> what its placeholder says
 
     def mark_dirty(self, rel):
         while True:
@@ -1213,8 +1505,9 @@ class Scan:
                 return
 
 
-def scan_local(root, config, single_file=False):
-    """Walk a local folder. Symlinks, excluded names and ezproton's temp folder are skipped."""
+def scan_local(root, config, single_file=False, rules=None, start=""):
+    """Walk a local folder. Symlinks, excluded names, ignored folders, placeholders of offloaded
+    files and ezproton's temp folder are skipped. `start`: only this part of it."""
     scan = Scan()
     if single_file:
         name = os.path.basename(root)
@@ -1241,11 +1534,19 @@ def scan_local(root, config, single_file=False):
             if name == TMP_NAME:
                 continue
             rule = config.excluded_by(name)
+            if not rule and rules and rules.mode(child) == "ignore":
+                rule = "(ignored by a rule)"
             if rule:
                 scan.excluded[child] = rule
                 scan.mark_dirty(child)
                 continue
             try:
+                if name.endswith(SUFFIX):
+                    said = read_placeholder(entry.path)
+                    if said:
+                        scan.placeholders[child[:-len(SUFFIX)]] = said
+                        scan.mark_dirty(child)
+                        continue
                 if entry.is_symlink():
                     scan.excluded[child] = "(symlink)"
                     scan.mark_dirty(child)
@@ -1257,7 +1558,8 @@ def scan_local(root, config, single_file=False):
                     if PROGRESS.current is not None:
                         PROGRESS.current.advance()
                     if os.access(entry.path, os.R_OK):
-                        scan.entries[child] = Local(child, "file", info.st_size, info.st_mtime_ns, info.st_ino)
+                        scan.entries[child] = Local(child, "file", info.st_size, info.st_mtime_ns, info.st_ino,
+                                                    info.st_ctime)
                     else:
                         scan.unreadable[child] = "can't be read"
                         scan.mark_dirty(child)
@@ -1269,7 +1571,7 @@ def scan_local(root, config, single_file=False):
                 scan.mark_dirty(child)
 
     with PROGRESS.phase("Scanning laptop"):
-        walk(root, "")
+        walk(rel_join(root, start), start)
     return scan
 
 
@@ -1300,6 +1602,40 @@ def stat_matches(path, size, mtime_ns):
     except OSError:
         return False
     return info.st_size == size and info.st_mtime_ns == mtime_ns
+
+
+# Placeholders: what an offloaded file leaves behind -----------------------------------------
+
+
+def read_placeholder(path):
+    """What a placeholder says about its file, or None if this isn't one of ours."""
+    try:
+        info = os.lstat(path)
+        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= PLACEHOLDER_MAX:
+            return None
+        with open(path) as handle:
+            said = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    return said if isinstance(said, dict) and said.get("ezproton") == "offloaded" else None
+
+
+def write_placeholder(path, r):
+    """Leave path.offloaded for the Drive file `r`. It never replaces anything but a placeholder."""
+    target = path + SUFFIX
+    if os.path.lexists(target) and read_placeholder(target) is None:
+        raise OSError(errno.EEXIST, f"{show(target)} is in the way")
+    text = json.dumps({"ezproton": "offloaded",
+                       "note": "This file is on Proton Drive only. To bring it back: ezproton restore",
+                       "size": r.size, "sha1": r.sha1, "rev": r.rev, "uid": r.uid}, indent=1) + "\n"
+    atomic_write(target, text)
+    if r.mtime:
+        os.utime(target, (r.mtime, r.mtime))
+
+
+def drop_placeholder(path):
+    if read_placeholder(path + SUFFIX) is not None:
+        os.unlink(path + SUFFIX)
 
 
 # Desktop trash (freedesktop.org standard) ---------------------------------------------------
@@ -1370,6 +1706,113 @@ def save_state(entry, items):
     atomic_write(state_path(entry), json.dumps({"local": entry.local, "items": items}))
 
 
+# What ezproton remembers about rules, in rules.json:
+#   rules   path -> mode, since when, inode (to find a folder that was renamed), and for offloaded
+#           folders when they were last looked through on Drive
+#   wishes  path -> "now" (free it now) or "hold" (keep it here until a time). The newest one
+#           on the way up from a file counts.
+#   seen    pair -> the modes its last full sync used
+#   todo    paths the service should sync first
+#   paused  until when the service waits (0: until resumed)
+
+
+def memory_path():
+    return os.path.join(STATE_DIR, "rules.json")
+
+
+def load_memory():
+    memory = read_json(memory_path(), {})
+    for key in ("rules", "wishes", "seen"):
+        memory.setdefault(key, {})
+    memory.setdefault("todo", [])
+    return memory
+
+
+def change_memory(change):
+    """Change rules.json (and the rules file, if `change` does). One process at a time, so a
+    command typed during a long sync isn't lost when that sync finishes."""
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(os.path.join(STATE_DIR, "rules.lock"), "w") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        memory = load_memory()
+        result = change(memory)
+        atomic_write(memory_path(), json.dumps(memory))
+        return result
+
+
+def write_rule(config, path, rule, new_path=None):
+    """Set, replace or (rule=None) remove the rules line for a path, leaving the rest of the file
+    alone. Call it inside change_memory."""
+    file = os.path.join(CONFIG_DIR, "rules")
+    sep = config.separator
+    try:
+        with open(file) as handle:
+            lines = handle.read().splitlines()
+    except FileNotFoundError:
+        lines = TEMPLATES["rules"].splitlines()
+    line = None
+    if rule is not None:
+        shown = show(new_path or path)
+        if shown != shown.strip() or any(c in shown for c in "\n\r") or shown.endswith("\\"):
+            raise EzError(f"{shown} can't have a rule: its name starts or ends with a space or \\, or has a line break.")
+        fields = [shown.replace(sep, "\\" + sep), rule.mode]
+        if rule.mode == "offload" and rule.after is not None:
+            fields.append(f"{rule.after // 60}m" if rule.after % 60 == 0 else f"{rule.after}s")
+            for unit, size in (("h", 3600), ("d", 86400)):
+                if rule.after and rule.after % size == 0:
+                    fields[-1] = f"{rule.after // size}{unit}"
+        elif rule.delete:
+            fields.append("delete")
+        line = f" {sep} ".join(fields)
+    out, placed = [], False
+    for old in lines:
+        text = old.strip()
+        if text and not text.startswith("#") and config_path(split_fields(text, sep)[0]) == path:
+            if line is not None and not placed:
+                out.append(line)
+                placed = True
+            continue
+        out.append(old)
+    if line is not None and not placed:
+        out.append(line)
+    text = "\n".join(out) + "\n"
+    problems = load_config({"rules": text}).problems
+    if problems:
+        raise EzError("the rules weren't changed:\n" + "\n".join(f"  {p}" for p in problems))
+    atomic_write(file, text)
+
+
+def newest_wish(memory, path):
+    """(path it was made for, the wish) that counts for a file or folder, or (None, None)."""
+    best = (None, None)
+    while True:
+        wish = memory["wishes"].get(path)
+        if wish and (best[1] is None or wish["set"] > best[1]["set"]):
+            best = (path, wish)
+        if path in ("/", ""):
+            return best
+        path = os.path.dirname(path)
+
+
+def leaves_at(path, rule, config, memory, ctime, mtime):
+    """When a file in an offloaded folder may leave this computer (epoch seconds)."""
+    wait = config.offload_after if rule.after is None else rule.after
+    _, wish = newest_wish(memory, path)
+    if wish and wish["kind"] == "now" and ctime <= wish["set"]:
+        return 0
+    if wish and wish["kind"] == "hold":
+        # Downloaded for a while: until then, or longer if it was edited meanwhile.
+        return max(wish["until"], mtime + wait if mtime > wish["set"] else 0)
+    since = memory["rules"].get(rule.path, {}).get("since", clock())
+    return max(since, ctime) + wait
+
+
+def is_wanted(path, memory):
+    """Whether an offloaded file was asked for (restore --for) and hasn't been downloaded yet."""
+    _, wish = newest_wish(memory, path)
+    return bool(wish and wish["kind"] == "hold" and wish["until"] > clock() and not wish.get("done"))
+
+
 def lock_is_held():
     try:
         with open(os.path.join(STATE_DIR, "lock")) as handle:
@@ -1391,9 +1834,11 @@ class Lock:
         except OSError:
             self.handle.close()
             raise EzError("another ezproton run is already running.")
+        PROGRESS.open_to_others(True)
         return self
 
     def __exit__(self, *exc):
+        PROGRESS.open_to_others(False)
         self.handle.close()
 
 
@@ -1405,7 +1850,8 @@ class Lock:
 @dataclass
 class Action:
     op: str            # upload, upload_dir, mkdir_remote, trash_remote, download, download_dir,
-                       # mkdir_local, trash_local, conflict, move_remote, move_local
+                       # mkdir_local, trash_local, conflict, move_remote, move_local,
+                       # placeholder (show a Drive file as offloaded), free (remove the laptop copy)
     rel: str           # moves: where the item ends up
     new: bool = True   # upload/download: a new item (not a new version / not replacing)
     count: int = 1     # files affected (for deletion counting)
@@ -1417,6 +1863,8 @@ class Action:
     uid: str = ""             # move_remote: the Drive node
     from_parent: str = ""     # move_remote: the Drive ID of the folder it's in now (for undo)
     rename_only: bool = False # move_remote: stays in the same Drive folder, only the name changes
+    stays: bool = False       # conflict: the renamed laptop copy isn't uploaded (download mode)
+    fetch: bool = True        # conflict: the Drive copy is downloaded (not in offloaded folders)
 
 
 @dataclass
@@ -1429,6 +1877,15 @@ class Plan:
     unsyncable: list = field(default_factory=list)   # (rel, reason): Drive items this computer can't hold
     state: dict = None       # the record of the last run, keyed by where things are once moves are done
     moves: object = None     # Moves, when something was moved or renamed since the last run
+    # Sync only:
+    outside: dict = field(default_factory=dict)   # the part of the record this run doesn't look at
+    forget: list = field(default_factory=list)    # on one side on purpose: no longer on record
+    stale: list = field(default_factory=list)     # (rel, remove anyway): placeholders to remove, if the
+                                                  # file is there again or in any case
+    scope: object = None
+    made: float = field(default_factory=lambda: clock())
+    listed: list = field(default_factory=list)    # offloaded folders looked through on Drive
+    modes: dict = field(default_factory=dict)     # the pair's rules, as {rel: mode}
 
     @property
     def deletions(self):
@@ -1447,6 +1904,8 @@ LABELS = {
     "conflict": "conflict",
     "move_remote": "move on Drive",
     "move_local": "move locally",
+    "placeholder": "show as offloaded",
+    "free": "free on this computer",
 }
 
 
@@ -1712,7 +2171,7 @@ def plan_backup(entry, config, drive):
     remote = None
     if entry.mode == "mirror":
         remote_base = config.backup_root if single else entry.remote
-        remote = drive.walk(remote_base, prune=config.excluded_by) if drive.info(remote_base) else {}
+        remote = drive.walk(remote_base, prune=lambda name, rel: config.excluded_by(name)) if drive.info(remote_base) else {}
         if single:
             remote = {k: v for k, v in remote.items() if k == entry.name}
         plan.remote = remote
@@ -1819,15 +2278,187 @@ def backup_moves(plan, entry, manifest, local, remote, drive):
 # Sync planning ------------------------------------------------------------------------------
 
 
-def plan_sync(entry, config, drive):
+class Scope:
+    """Which part of a pair a run looks at. The content of a folder is either compared, or only
+    passed through on the way to one that is, or not looked at.
+
+    full     everything, except offloaded folders with nothing new in them (`resting`)
+    changed  the folders the service saw changing
+    only     the paths a command was given; never deletes or moves anything"""
+
+    def __init__(self, kind, flat=(), deep=(), resting=None, through=()):
+        self.kind, self.flat, self.deep, self.resting = kind, set(flat), set(deep), resting
+        self.passage = set()
+        for rel in self.flat | self.deep | set(through):
+            while rel:
+                rel = parent_rel(rel)
+                self.passage.add(rel)
+        self.cache = {}
+
+    def compares(self, folder):
+        if folder not in self.cache:
+            rel = folder
+            found = folder in self.flat or (self.kind == "full" and not (self.resting and self.resting(folder)))
+            while not found:
+                found = rel in self.deep
+                if not rel:
+                    break
+                rel = parent_rel(rel)
+            self.cache[folder] = found
+        return self.cache[folder]
+
+    def opens(self, folder):
+        return folder in self.passage or self.compares(folder)
+
+    def covers(self, rel):
+        """Whether this file or folder itself is part of the run."""
+        if rel in self.flat or rel in self.deep or rel in self.passage:
+            return True
+        return self.compares(parent_rel(rel))
+
+
+def follow_rules(entry, config, scan, memory, write):
+    """Rules whose folder was moved or renamed on the laptop follow it: found by inode, and by
+    name or modification time, since an inode can be used again. Returns whether any did."""
+    moved = {}
+    by_ino = None
+    for rule in config.rules:
+        known = memory["rules"].get(rule.path, {})
+        if not is_under(rule.path, entry.local) or rule.path == entry.local or not known.get("ino"):
+            continue
+        if os.path.lexists(rule.path) or os.path.lexists(rule.path + SUFFIX):
+            continue
+        if by_ino is None:
+            by_ino = {}
+            for rel, item in scan.entries.items():
+                by_ino.setdefault(item.ino, []).append(rel)
+        for rel in by_ino.get(known["ino"], []):
+            path = rel_join(entry.local, rel)
+            if any(r.path == path for r in config.rules):
+                continue
+            if os.path.basename(path) == os.path.basename(rule.path) or os.lstat(path).st_mtime_ns == known.get("mtime_ns"):
+                moved[rule.path] = path
+    if not moved:
+        return False
+
+    def change(stored):
+        for rule in config.rules:
+            if rule.path in moved:
+                old, new = rule.path, moved[rule.path]
+                try:
+                    if write:
+                        write_rule(config, old, rule, new)
+                except EzError as error:
+                    warn(str(error))
+                    continue
+                rule.path = new
+                for kept in (stored, memory):
+                    if old in kept["rules"]:
+                        kept["rules"][new] = kept["rules"].pop(old)
+                        kept["rules"][new].pop("listed", None)
+                    for path in [p for p in kept["wishes"] if is_under(p, old)]:
+                        kept["wishes"][new + path[len(old):]] = kept["wishes"].pop(path)
+
+    change_memory(change) if write else change(load_memory())
+    for old, new in moved.items():
+        PROGRESS.header(f"{show(old)} is now {show(new)}: its rule follows it")
+    return True
+
+
+def note_rules(entry, config, memory, write):
+    """Remember since when each rule applies, and which folder it's for."""
+    def change(stored):
+        for kept in (stored, memory):
+            for rule in config.rules:
+                if not is_under(rule.path, entry.local):
+                    continue
+                known = kept["rules"].setdefault(rule.path, {})
+                if known.get("mode") != rule.mode:
+                    known.clear()
+                    known.update(mode=rule.mode, since=clock())
+                try:
+                    info = os.lstat(rule.path)
+                    known.update(ino=info.st_ino, mtime_ns=info.st_mtime_ns)
+                except OSError:
+                    pass
+
+    if any(is_under(rule.path, entry.local) for rule in config.rules):
+        change_memory(change) if write else change(load_memory())
+
+
+def make_scope(entry, config, rules, scan, state, memory, seen, kind, rels, look_everywhere):
+    """The Scope of a run (see above). state: the whole record. seen: the rules of the last full sync."""
+    local = scan.entries
+    if kind == "only":
+        return Scope("only", deep=rels)
+    if kind == "changed":
+        flat = set()
+        for rel in rels:
+            while rel and not (rel in local and local[rel].type == "dir"):
+                rel = parent_rel(rel)
+            flat.add(rel)
+        # New folders, and folders that are gone, are compared with everything inside.
+        deep = {rel for rel, item in local.items() if item.type == "dir" and rel not in state
+                and (parent_rel(rel) in flat)}
+        deep |= {rel for rel, rec in state.items() if rec.get("type") == "dir" and rel not in local
+                 and parent_rel(rel) in flat and rules.mode(rel) != "ignore"}
+        return Scope("changed", flat=flat, deep=deep)
+
+    def resting(folder):
+        """An offloaded folder that was looked through on Drive lately."""
+        where, rule = rules.find(folder)
+        if rule is None or rule.mode != "offload" or look_everywhere or seen.mode(folder) != "offload":
+            return False
+        return clock() - memory["rules"].get(rule.path, {}).get("listed", 0) < OFFLOAD_REFRESH
+
+    if not any(rule.mode == "offload" for rule in rules.rules.values()):
+        return Scope("full")
+    flat, deep, through = set(), set(), set()
+    now = clock()
+    for rel, item in local.items():
+        parent = parent_rel(rel)
+        if not resting(parent):
+            continue
+        rec = state.get(rel)
+        if item.type == "dir":
+            if rec is None:
+                flat |= {parent, rel}
+        elif rec is None or rec.get("size") != item.size or rec.get("mtime_ns") != item.mtime_ns or \
+                leaves_at(rel_join(entry.local, rel), rules.find(rel)[1], config, memory, item.ctime,
+                          item.mtime_ns / 1e9) <= now:
+            flat.add(parent)
+    for rel, rec in state.items():
+        if rel not in local and resting(parent_rel(rel)):
+            (deep if rec.get("type") == "dir" else flat).add(rel if rec.get("type") == "dir" else parent_rel(rel))
+    for path, wish in memory["wishes"].items():
+        if wish["kind"] == "hold" and wish["until"] > now and not wish.get("done") and is_under(path, entry.local):
+            deep.add(path[len(entry.local) + 1:])
+    for rel in rules.rules:
+        if rel and not resting(rel) and resting(parent_rel(rel)):
+            through.add(rel)
+    return Scope("full", flat, deep, resting, through)
+
+
+def plan_sync(entry, config, drive, kind="full", rels=(), look_everywhere=False, write=False):
+    """What a sync would do. kind and rels: see Scope. write: this is a real run, so rules may be
+    updated (a preview only works them out)."""
     plan = Plan(entry)
     if not os.path.isdir(entry.local):
         raise EzError(f"{show(entry.local)} doesn't exist, so it wasn't synced.")
-    scan = scan_local(entry.local, config)
+    memory = load_memory()
+    rules = PairRules(entry, config.rules)
+    scan = scan_local(entry.local, config, rules=rules)
+    if follow_rules(entry, config, scan, memory, write):
+        rules = PairRules(entry, config.rules)
+        scan = scan_local(entry.local, config, rules=rules)
+    note_rules(entry, config, memory, write)
     plan.scan = scan
     state = load_state(entry)
     if state is None:
         warn_big_first_sync(entry, scan)
+    seen = PairRules(entry, [Rule(rel_join(entry.local, rel), mode)
+                             for rel, mode in memory["seen"].get(entry.key, {}).items()])
+    scope = plan.scope = make_scope(entry, config, rules, scan, state or {}, memory, seen, kind, rels, look_everywhere)
     root = drive.info(entry.remote)
     if root is None:
         if state:
@@ -1838,7 +2469,17 @@ def plan_sync(entry, config, drive):
         everything = {}
         plan.actions.append(Action("mkdir_remote", ""))
     else:
-        everything = drive.walk(entry.remote, prune=config.excluded_by)
+        everything = drive.walk(entry.remote, prune=lambda name, rel: config.excluded_by(name)
+                                or rules.mode(rel) == "ignore" or not scope.opens(rel))
+    # A folder that's gone from Drive needs no listing: everything inside it can be compared.
+    for rel, rec in (state or {}).items():
+        if rec.get("type") == "dir" and rel not in everything and scope.compares(parent_rel(rel)) \
+                and not excluded_path(rel, config) and not scope.compares(rel):
+            scope.deep.add(rel)
+            scope.cache.clear()
+    plan.modes = {rel: rule.mode for rel, rule in rules.rules.items()}
+    plan.listed = [rule.path for rel, rule in rules.rules.items() if rule.mode == "offload" and kind == "full"
+                   and not (scope.resting and scope.resting(rel))]
     remote, remote_dirty = {}, set()
     try:
         name_max = os.pathconf(entry.local, "PC_NAME_MAX")
@@ -1864,12 +2505,21 @@ def plan_sync(entry, config, drive):
         plan.unsyncable.append((rel, reason))
         mark_dirty(rel)
     for rel, r in everything.items():
-        if excluded_path(rel, config):
+        if excluded_path(rel, config) or rules.mode(rel) == "ignore":
+            mark_dirty(rel)
+        elif not scope.covers(rel):
             mark_dirty(rel)
         elif not any(is_under(rel, other) for other, _ in plan.unsyncable):
             remote[rel] = r
-    state = state or {}
-    local = scan.entries
+    unopened = {rel for rel, r in remote.items() if r.type == "dir" and not scope.compares(rel)}
+    for rel in unopened:
+        mark_dirty(f"{rel}/")
+    whole = state = state or {}
+    plan.outside = {rel: rec for rel, rec in state.items() if not scope.covers(rel)}
+    state = {rel: rec for rel, rec in state.items() if rel not in plan.outside}
+    scan.entries = local = {rel: item for rel, item in scan.entries.items() if scope.covers(rel)}
+    placeholders = {rel: said for rel, said in scan.placeholders.items() if scope.covers(rel)}
+    on_drive = set(everything)
     physical = {}   # laptop path once moves are done -> where it is now, for hashing
     hashes = {}
 
@@ -1882,7 +2532,20 @@ def plan_sync(entry, config, drive):
                 hashes[rel] = None
         return hashes[rel]
 
-    moves = find_moves(state, local, remote, local_sha1)
+    # One-way folders: the side that only receives can't move things on the other one.
+    one_way = {"upload": "R", "download": "L"}
+    banned = {(one_way[rules.mode(rel)], rel) for rel in state if rules.mode(rel) in one_way} if rules.rules else set()
+    if kind == "changed":
+        banned |= {("R", rel) for rel in state}   # moves made on Drive are for a full sync to find
+    moves = None
+    while kind != "only":
+        moves = find_moves(state, local, remote, local_sha1, banned=banned)
+        wrong = set() if not moves else {
+            (side, a.item) for a in moves.actions for side in ("L" if a.op == "move_remote" else "R",)
+            if one_way.get(rules.mode(a.rel)) == side or one_way.get(rules.mode(a.source)) == side}
+        if not wrong - banned:
+            break
+        banned |= wrong
     if moves:
         original_remote = remote
         state, local, remote = moves.state, remap(local, moves.local_map), remap(remote, moves.remote_map)
@@ -1892,13 +2555,16 @@ def plan_sync(entry, config, drive):
         scan.excluded = {moves.local_map(r): why for r, why in scan.excluded.items()}
         scan.dirty = {moves.local_map(r) for r in scan.dirty}
         remote_dirty = {moves.remote_map(r) for r in remote_dirty}
+        placeholders = {moves.local_map(r): said for r, said in placeholders.items()}
+        on_drive = {moves.remote_map(r) for r in on_drive}
+        unopened = {moves.remote_map(r) for r in unopened}
+        rules = rules.moved(moves.local_map)
         root_uid = (root or {}).get("uid", "")
         for action in moves.actions:
             if action.op == "move_remote":
                 parent = parent_rel(action.source)
                 action.from_parent = original_remote[parent].uid if parent else root_uid
         plan.moves = moves
-    plan.state = state
     plan.remote = remote
 
     def protected(rel):
@@ -1912,28 +2578,122 @@ def plan_sync(entry, config, drive):
         s, r = state.get(rel), remote.get(rel)
         return r is not None and (s is None or s.get("rev") != r.rev)
 
+    def same(rel, l, r):
+        return l.size == r.size and bool(r.sha1) and local_sha1(rel) == r.sha1
+
+    def lpath(rel):
+        return rel_join(entry.local, physical.get(rel, rel))
+
     actions, trash_remote, trash_local = [], [], []
+    clashes = set()    # a file on one side and a folder on the other, and all that's inside
+    left = set()       # on one side only, or different, on purpose
+    moved_here = set() # "only" runs: part of a move the next full sync will make
+    if kind == "only":
+        gone = {rec.get("ino") for rel, rec in whole.items() if rec.get("ino")
+                and not os.path.lexists(rel_join(entry.local, rel))}
+        moved_here = {rel for rel, l in local.items() if l.ino in gone and rel not in whole}
+
+    def leave(rel, s):
+        left.add(rel)
+        if s is not None:
+            plan.forget.append(rel)
+
+    def plan_folder(rel, mode, l, r, s):
+        deletes = rules.copies_deletions(rel)
+        if l and not r:
+            if mode == "download":
+                trash_local.append(rel) if s and deletes else leave(rel, s)
+            elif s and mode != "upload":
+                trash_local.append(rel)
+            else:
+                actions.append(Action("mkdir_remote", rel))
+        elif r and not l:
+            if mode == "upload":
+                trash_remote.append(rel) if s and deletes else leave(rel, s)
+            elif s and mode == "two-way":
+                trash_remote.append(rel)
+            elif rel in unopened and rel not in scope.passage:
+                leave(rel, s)   # new on Drive, and not looked into: a full sync brings it
+            else:
+                actions.append(Action("mkdir_local", rel, remote=r))
+
+    def plan_one_way(rel, mode, l, r, s):
+        """Files in upload and download folders. Nothing is ever lost: Drive keeps old versions,
+        and a laptop copy that would be replaced but was edited here is kept under another name."""
+        deletes = rules.copies_deletions(rel)
+        if mode == "upload":
+            if l and r:
+                edited = not same(rel, l, r) if s is None else (
+                    local_changed(rel) and local_sha1(rel) not in (s.get("sha1"), r.sha1))
+                if edited:
+                    actions.append(Action("upload", rel, new=False, local=l))
+            elif l:
+                actions.append(Action("upload", rel, new=True, local=l))
+            elif r:
+                trash_remote.append(rel) if s and deletes else leave(rel, s)
+            return
+        if l and r:
+            if same(rel, l, r) if s is None or local_changed(rel) else s.get("sha1") == r.sha1:
+                return
+            if s is not None and not remote_changed(rel):
+                return   # edited here, and nothing newer on Drive
+            if s is not None and (not local_changed(rel) or local_sha1(rel) == s.get("sha1")):
+                actions.append(Action("download", rel, new=False, local=l, remote=r))
+            else:
+                actions.append(Action("conflict", rel, local=l, remote=r, stays=True))
+        elif r:
+            actions.append(Action("download", rel, new=True, remote=r))
+        elif l:
+            edited = s is None or (local_changed(rel) and local_sha1(rel) != s.get("sha1"))
+            trash_local.append(rel) if deletes and not edited else leave(rel, s)
+
+    def plan_offloaded(rel, r, s):
+        """A file that's only on Drive, in an offloaded folder."""
+        if s is not None:
+            plan.forget.append(rel)
+        if is_wanted(lpath(rel), memory):
+            actions.append(Action("download", rel, new=True, remote=r))
+            return
+        left.add(rel)
+        said = placeholders.get(rel)
+        if (said is None or said.get("rev") != r.rev) and len((rel_name(rel) + SUFFIX).encode()) <= name_max:
+            actions.append(Action("placeholder", rel, remote=r, new=said is None))
+
     names = sorted(set(local) | set(remote) | set(state))
     comparing = PROGRESS.phase("Comparing", total=len(names), unit="items")
     for rel in names:
         comparing.advance()
-        if protected(rel):
+        if clashes and parent_rel(rel) in clashes:
+            clashes.add(rel)
+        if protected(rel) or rel in moved_here or rel in clashes:
+            left.add(rel)
             continue
         l, r, s = local.get(rel), remote.get(rel), state.get(rel)
-        if l and r and l.type != r.type:
-            plan.notes.append(f"{rel}: a file on one side and a folder on the other, so it was skipped")
+        mode = rules.mode(rel)
+        if mode == "ignore":
             continue
-        kind = (l or r).type if (l or r) else (s or {}).get("type")
-        if kind == "dir":
-            if l and not r:
-                (trash_local.append(rel) if s else actions.append(Action("mkdir_remote", rel)))
-            elif r and not l:
-                (trash_remote.append(rel) if s else actions.append(Action("mkdir_local", rel, remote=r)))
+        if s is not None and (l is None) != (r is None) and (rules.rules or seen.rules) and seen.mode(rel) != mode:
+            # The mode changed since the last full sync, so a missing side says nothing about what
+            # you deleted: merge, as on a first sync.
+            s = None
+            plan.forget.append(rel)
+        if l and r and l.type != r.type:
+            plan.notes.append(f"{show(rel_join(entry.local, rel))} (a file on one side and a folder on the other: "
+                              "rename one of them)")
+            left.add(rel)
+            clashes.add(rel)
+            continue
+        item_type = (l or r).type if (l or r) else (s or {}).get("type")
+        if item_type == "dir":
+            plan_folder(rel, mode, l, r, s)
+            continue
+        if mode in one_way:
+            plan_one_way(rel, mode, l, r, s)
             continue
         if l and r:
             if s is None:
-                if not (l.size == r.size and r.sha1 and local_sha1(rel) == r.sha1):
-                    actions.append(Action("conflict", rel, local=l, remote=r))
+                if not same(rel, l, r):
+                    actions.append(Action("conflict", rel, local=l, remote=r, fetch=mode != "offload"))
                 continue
             lc, rc = local_changed(rel), remote_changed(rel)
             if lc and not rc:
@@ -1958,7 +2718,9 @@ def plan_sync(entry, config, drive):
             else:
                 trash_local.append(rel)
         elif r:
-            if s is None or (remote_changed(rel) and r.sha1 != s.get("sha1")):
+            if mode == "offload":
+                plan_offloaded(rel, r, s)
+            elif s is None or (remote_changed(rel) and r.sha1 != s.get("sha1")):
                 actions.append(Action("download", rel, new=True, remote=r))
             else:
                 trash_remote.append(rel)
@@ -1966,49 +2728,101 @@ def plan_sync(entry, config, drive):
     comparing.finish()
 
     # A folder is trashed whole only when nothing inside it is kept; otherwise it's recreated.
-    kept = {a.rel for a in actions}
+    # Kept: whatever has something to do, is there on purpose, has a rule of its own, or wasn't
+    # looked into during this run.
+    kept = {a.rel for a in actions} | left
 
-    def keeps_something(rel):
-        return any(is_under(k, rel) for k in kept) or any(is_under(p, rel) for p in scan.unreadable)
+    def ancestors(rels_):
+        out = set()
+        for rel in rels_:
+            while rel:
+                out.add(rel)
+                rel = parent_rel(rel)
+        return out
+
+    holding = ancestors(kept | set(scan.unreadable))
+    ruled = {"remote": {rel for rel in rules.rules if rel in on_drive},
+             "local": {rel for rel in rules.rules if os.path.lexists(lpath(rel)) or os.path.lexists(lpath(rel) + SUFFIX)}}
+    leaving = {"remote": set(trash_remote), "local": set(trash_local)}
+    holding_side = {side: holding | ancestors(parent_rel(rel) for rel in ruled[side] if rel and rel not in leaving[side])
+                    for side in ruled}
+    holding_side["remote"] |= ancestors(unopened)
 
     def resolve(candidates, side):
         chosen = []
         for rel in topmost(candidates):
-            if keeps_something(rel):
-                if side == "remote" and rel in remote and remote[rel].type == "dir":
+            if rel in holding_side[side]:
+                mode = rules.mode(rel)
+                if side == "remote" and rel in remote and remote[rel].type == "dir" and mode != "upload":
                     actions.append(Action("mkdir_local", rel, remote=remote[rel]))
-                if side == "local" and rel in local and local[rel].type == "dir":
+                if side == "local" and rel in local and local[rel].type == "dir" and mode != "download":
                     actions.append(Action("mkdir_remote", rel))
                 chosen.extend(resolve([c for c in candidates if c != rel and is_under(c, rel)], side))
             else:
                 chosen.append(rel)
         return chosen
 
+    # What a run may delete: nothing when it was given paths, and on the laptop only a full sync,
+    # since a file missing from the one Drive folder looked at may just have been moved.
     for rel in resolve(trash_remote, "remote"):
-        actions.append(Action("trash_remote", rel, count=count_under(rel, remote), remote=remote.get(rel)))
+        if kind != "only":
+            actions.append(Action("trash_remote", rel, count=count_under(rel, remote), remote=remote.get(rel)))
     for rel in resolve(trash_local, "local"):
-        actions.append(Action("trash_local", rel, count=count_under(rel, local), local=local.get(rel)))
+        if kind == "full":
+            actions.append(Action("trash_local", rel, count=count_under(rel, local), local=local.get(rel)))
+
+    # Whatever goes to Drive needs its folder there, even when that folder's own mode wouldn't send it.
+    sending = {a.rel for a in actions if a.op in ("upload", "mkdir_remote") or (a.op == "conflict" and not a.stays)}
+    made = {a.rel for a in actions if a.op == "mkdir_remote"}
+    for rel in sorted(ancestors(parent_rel(rel) for rel in sending)):
+        if rel not in remote and rel not in made:
+            actions.append(Action("mkdir_remote", rel))
+            left.discard(rel)
 
     # New folders that are clean go over in one transfer instead of file by file.
     def compact(make_op, dir_op, file_op, dirty, items):
-        out, covered = [], []
+        fresh = {a.rel for a in actions if a.op in (make_op, file_op) and a.new}
+        mixed = set()
+        for rel in items:
+            if rel not in fresh:
+                rel = parent_rel(rel)
+                while rel and rel not in mixed:
+                    mixed.add(rel)
+                    rel = parent_rel(rel)
+        out, covered = [], set()
         for action in sorted(actions, key=lambda a: a.rel):
-            if any(is_under(action.rel, c) for c in covered) and action.op in (make_op, file_op) and action.new:
+            parent = parent_rel(action.rel)
+            if action.op in (make_op, file_op) and action.new and parent in covered:
+                covered.add(action.rel)
                 continue
-            if action.op == make_op and action.rel and action.rel not in dirty:
-                inside = [r for r in items if is_under(r, action.rel)]
-                if all(any(a.rel == r and a.op in (make_op, file_op) and a.new for a in actions)
-                       for r in inside if r != action.rel):
-                    files = sum(1 for r in inside if items[r].type == "file")
-                    out.append(Action(dir_op, action.rel, count=files, remote=items.get(action.rel)
-                                      if dir_op == "download_dir" else None))
-                    covered.append(action.rel)
-                    continue
+            if action.op == make_op and action.rel and action.rel not in dirty and action.rel not in mixed:
+                files = sum(1 for r in items if items[r].type == "file" and is_under(r, action.rel))
+                out.append(Action(dir_op, action.rel, count=files, remote=items.get(action.rel)
+                                  if dir_op == "download_dir" else None))
+                covered.add(action.rel)
+                continue
             out.append(action)
         return out
 
     actions = compact("mkdir_remote", "upload_dir", "upload", scan.dirty, local)
     actions = compact("mkdir_local", "download_dir", "download", remote_dirty, remote)
+
+    # Offloaded files whose time has come, and that nothing else is planned for.
+    if any(rule.mode == "offload" for rule in rules.rules.values()):
+        busy = {a.rel for a in actions}
+        now = clock()
+        for rel, l in local.items():
+            r = remote.get(rel)
+            if rel in clashes or l.type != "file" or r is None or r.type != "file" or not r.sha1 or r.size != l.size or rel in busy:
+                continue
+            rule = rules.find(rel)[1]
+            if rule is None or rule.mode != "offload" or len((rel_name(rel) + SUFFIX).encode()) > name_max:
+                continue
+            if leaves_at(lpath(rel), rule, config, memory, l.ctime, l.mtime_ns / 1e9) <= now:
+                actions.append(Action("free", rel, local=l, remote=r))
+    # Placeholders go when the file is back, is no longer on Drive, or was never wanted here.
+    plan.stale = [(rel, rel not in remote or rules.mode(rel) == "upload") for rel in placeholders]
+    plan.state = state
     if moves:
         plan.actions.extend(moves.actions)
     plan.actions.extend(actions)
@@ -2051,6 +2865,10 @@ class Outcome:
     conflicts: int = 0
     moved_remote: int = 0
     moved_local: int = 0
+    offloaded: int = 0
+    freed: int = 0      # bytes
+    sent: list = field(default_factory=list)      # files uploaded and checked
+    waiting: int = 0    # files due to be offloaded, but open in a program
     skipped: list = field(default_factory=list)   # "path (reason)"
     failed: list = field(default_factory=list)
 
@@ -2299,11 +3117,11 @@ def run_backup(plan, config, drive, outcome):
             elif action.op in ("upload", "upload_dir"):
                 batches.setdefault((parent_rel(action.rel), "in"), []).append(action)
 
-        def do_batch(key):
+        def do_batch(key, on_sent):
             parent, how = key
             items = batches[key]
             if how == "root":
-                ok, failed = drive.upload([entry.local], config.backup_root)
+                ok, failed = drive.upload([entry.local], config.backup_root, on_sent)
                 return items, failed, {entry.local}
             sources = []
             for action in items:
@@ -2313,7 +3131,7 @@ def run_backup(plan, config, drive, outcome):
                 sources.append(path)
             if not sources:
                 return items, set(), set()
-            ok, failed = drive.upload(sources, rpath(parent))
+            ok, failed = drive.upload(sources, rpath(parent), on_sent)
             return items, failed, set(sources)
 
         if batches:
@@ -2334,10 +3152,11 @@ def run_backup(plan, config, drive, outcome):
             with PROGRESS.phase("Uploading", total=sum(f for f, _ in sizes.values()),
                                 total_bytes=sum(b for _, b in sizes.values())) as phase, \
                     concurrent.futures.ThreadPoolExecutor(UPLOAD_WORKERS) as pool:
-                futures = {pool.submit(do_batch, key): key for key in batches}
+                futures = {pool.submit(do_batch, key, functools.partial(phase.sending, key, sizes[key])): key
+                           for key in batches}
                 for future in concurrent.futures.as_completed(futures):
                     results.append(future.result())
-                    phase.advance(*sizes[futures[future]])
+                    phase.sent(futures[future], sizes[futures[future]])
             for items, failed, sources in results:
                 for action in items:
                     path = rel_join(local_base, action.rel)
@@ -2428,7 +3247,9 @@ def run_sync(plan, config, drive, outcome):
     remote = plan.remote or {}
     original = load_state(entry) or {}
     state = plan.state if plan.state is not None else original
-    new_state = dict(state)
+    new_state = {**plan.outside, **state}
+    for rel in plan.forget:
+        new_state.pop(rel, None)
     written = set()
     blocked = []
     settled = set()
@@ -2443,6 +3264,7 @@ def run_sync(plan, config, drive, outcome):
         outcome.skipped.append(f"{show(rel_join(base, rel))} ({scan.unreadable[rel]})")
     for rel, reason in plan.unsyncable:
         outcome.skipped.append(f"{show(rel_join(base, rel))} (not synced: {reason})")
+    outcome.skipped.extend(plan.notes)
 
     def rpath(rel):
         return drive_join(entry.remote, *rel.split("/")) if rel else entry.remote
@@ -2498,6 +3320,7 @@ def run_sync(plan, config, drive, outcome):
         # 2. Conflicts: the laptop copy is renamed and uploaded; the Drive copy is downloaded.
         uploads = [(a.rel, a.local, a.new) for a in actions if a.op == "upload"]
         downloads = [a for a in actions if a.op == "download"]
+        placeholders = [a for a in actions if a.op == "placeholder"]
         for action in (a for a in actions if a.op == "conflict"):
             path = lpath(action.rel)
             if not stat_matches(path, action.local.size, action.local.mtime_ns):
@@ -2513,8 +3336,13 @@ def run_sync(plan, config, drive, outcome):
             outcome.add({"op": "rename_local", "from": path, "to": renamed})
             new_rel = os.path.relpath(renamed, base)
             info = os.stat(renamed)
-            uploads.append((new_rel, Local(new_rel, "file", info.st_size, info.st_mtime_ns), True))
-            downloads.append(Action("download", action.rel, new=True, remote=action.remote))
+            if not action.stays:
+                uploads.append((new_rel, Local(new_rel, "file", info.st_size, info.st_mtime_ns), True))
+            if action.fetch:
+                downloads.append(Action("download", action.rel, new=True, remote=action.remote))
+            else:
+                forget(action.rel)
+                placeholders.append(action)
             outcome.conflicts += 1
 
         # 3. Uploads, grouped by Drive folder; whole new folders in one go.
@@ -2524,7 +3352,7 @@ def run_sync(plan, config, drive, outcome):
         for action in (a for a in actions if a.op == "upload_dir"):
             groups.setdefault(parent_rel(action.rel), []).append(("dir", action.rel, None, True))
 
-        def do_upload(parent):
+        def do_upload(parent, on_sent):
             sources = []
             for kind, rel, item, is_new in groups[parent]:
                 if kind == "dir":
@@ -2536,7 +3364,7 @@ def run_sync(plan, config, drive, outcome):
                     outcome.skipped.append(f"{show(lpath(rel))} (changed during the run; left for next time)")
             if not sources:
                 return []
-            ok, failed = drive.upload([lpath(rel) for _, rel, _, _ in sources], rpath(parent))
+            ok, failed = drive.upload([lpath(rel) for _, rel, _, _ in sources], rpath(parent), on_sent)
             done = []
             for kind, rel, data, is_new in sources:
                 if kind == "dir" and failed:
@@ -2565,10 +3393,11 @@ def run_sync(plan, config, drive, outcome):
             with PROGRESS.phase("Uploading", total=sum(f for f, _ in sizes.values()),
                                 total_bytes=sum(b for _, b in sizes.values())) as phase, \
                     concurrent.futures.ThreadPoolExecutor(UPLOAD_WORKERS) as pool:
-                futures = {pool.submit(do_upload, parent): parent for parent in groups}
+                futures = {pool.submit(do_upload, parent, functools.partial(phase.sending, parent, sizes[parent])): parent
+                           for parent in groups}
                 for future in concurrent.futures.as_completed(futures):
                     uploaded.extend(future.result())
-                    phase.advance(*sizes[futures[future]])
+                    phase.sent(futures[future], sizes[futures[future]])
         if uploaded:
             # Learn the new revisions, and check that Drive has what was hashed.
             folders = sorted({parent_rel(rel) for kind, rel, _, _ in uploaded if kind == "file"})
@@ -2600,6 +3429,7 @@ def run_sync(plan, config, drive, outcome):
                             if r.sha1 == digest and stat_matches(lpath(full), item.size, item.mtime_ns):
                                 remember(full, {"type": "file", "size": item.size, "mtime_ns": item.mtime_ns,
                                                 "sha1": digest, "rev": r.rev, "uid": r.uid})
+                                outcome.sent.append(full)
                     outcome.uploaded += len(data)
                     outcome.add({"op": "upload_new", "remote": rpath(rel), "dir": True})
                     continue
@@ -2613,6 +3443,7 @@ def run_sync(plan, config, drive, outcome):
                 if remote_sha1 == digest and stat_matches(lpath(rel), item.size, item.mtime_ns):
                     remember(rel, {"type": "file", "size": item.size, "mtime_ns": item.mtime_ns,
                                    "sha1": digest, "rev": rev.get("uid", ""), "uid": node.get("uid", "")})
+                    outcome.sent.append(rel)
                 else:
                     # It changed while uploading: forget it, so the next run compares both sides again.
                     forget(rel)
@@ -2620,6 +3451,7 @@ def run_sync(plan, config, drive, outcome):
         # 4. Downloads into a temporary folder inside the pair, then moved into place. Several
         #    Drive folders download at once; files are put in place one at a time, here.
         dir_downloads = [a for a in actions if a.op == "download_dir"]
+        downloads, dir_downloads = leave_room(base, remote, downloads, dir_downloads, outcome)
         if downloads or dir_downloads:
             os.makedirs(tmp_root, exist_ok=True)
             in_dirs = [r for a in dir_downloads for rel, r in remote.items()
@@ -2734,9 +3566,23 @@ def run_sync(plan, config, drive, outcome):
                                         "name": os.path.basename(action.rel)})
                 forget(action.rel)
             trashing.advance(len(remote_trash))
-        for action in local_trash:
+        def still_on_drive(action):
+            """A listing that left something out must not delete it here, so ask for the item itself."""
+            if action.rel in remote:
+                return ""   # something else took its place
+            try:
+                return "" if drive.info(rpath(action.rel)) is None else "it's still on Drive; left for next time"
+            except DriveError as error:
+                return f"not trashed: {error}"
+
+        with concurrent.futures.ThreadPoolExecutor(LIST_WORKERS) as pool:
+            doubts = list(pool.map(still_on_drive, local_trash))
+        for action, doubt in zip(local_trash, doubts):
             trashing.advance()
             path = lpath(action.rel)
+            if doubt:
+                outcome.skipped.append(f"{show(path)} ({doubt})")
+                continue
             if action.local and action.local.type == "file" and not stat_matches(path, action.local.size, action.local.mtime_ns):
                 outcome.skipped.append(f"{show(path)} (changed during the run; left for next time)")
                 continue
@@ -2750,13 +3596,30 @@ def run_sync(plan, config, drive, outcome):
             forget(action.rel)
         if trashing:
             trashing.finish()
+
+        # 6. Offloaded files: placeholders, then the laptop copies whose time has come.
+        for action in placeholders:
+            try:
+                if os.path.isdir(os.path.dirname(lpath(action.rel))) and not os.path.lexists(lpath(action.rel)):
+                    write_placeholder(lpath(action.rel), action.remote)
+            except OSError as error:
+                outcome.skipped.append(f"{show(lpath(action.rel))} (couldn't be shown as offloaded: {local_problem(error)})")
+        freeing = still_due(entry, [a for a in actions if a.op == "free" and a.rel not in written])
+        if freeing:
+            free_files(entry, freeing, drive, outcome, rpath, lpath, forget, lambda: save_state(entry, new_state))
+        for rel, anyway in plan.stale:
+            try:
+                if anyway or os.path.lexists(lpath(rel)):
+                    drop_placeholder(lpath(rel))
+            except OSError:
+                pass
     except BaseException:
         # Moves that never happened mustn't be on record as done.
         undo_moves(plan, unsettled_moves(plan, settled), new_state, original)
         save_state(entry, new_state)
         raise
 
-    # 6. Everything that was already in sync is remembered as it is now, with the inode and
+    # 7. Everything that was already in sync is remembered as it is now, with the inode and
     #    Drive ID that let the next run recognise it if it's moved.
     for rel, item in scan.entries.items():
         r = remote.get(rel)
@@ -2778,17 +3641,124 @@ def run_sync(plan, config, drive, outcome):
             continue
         if not stat_matches(lpath(rel), item.size, item.mtime_ns):
             continue
-        if old and old.get("sha1") and old.get("sha1") == r.sha1:
-            new_state[rel] = dict(old, size=item.size, mtime_ns=item.mtime_ns, rev=r.rev, **ids)
+        # An edited file isn't in sync just because Drive still has what it had: its upload may have
+        # failed, or its folder may be download-only. So only an untouched file goes unread.
+        untouched = old and old.get("size") == item.size and old.get("mtime_ns") == item.mtime_ns
+        if untouched and old.get("sha1") and old.get("sha1") == r.sha1:
+            new_state[rel] = dict(old, rev=r.rev, **ids)
         elif r.sha1 and sha1_of(lpath(rel)) == r.sha1:
             new_state[rel] = {"type": "file", "size": item.size, "mtime_ns": item.mtime_ns, "sha1": r.sha1,
                               "rev": r.rev, **ids}
     for rel in state:
-        if rel in written or rel in scan.entries or rel in remote or is_blocked(rel):
+        if rel in written or rel in scan.entries or rel in remote or rel in plan.outside or is_blocked(rel):
             continue
         if not any(is_under(rel, bad) or is_under(bad, rel) for bad in scan.unreadable):
             new_state.pop(rel, None)
-    save_state(entry, new_state)
+    if new_state != original or not os.path.exists(state_path(entry)):
+        save_state(entry, new_state)
+
+
+def leave_room(base, remote, downloads, dir_downloads, outcome):
+    """The downloads that fit on the disk, smallest first, leaving KEEP_FREE. The rest is reported."""
+    room = shutil.disk_usage(base).free - KEEP_FREE
+    sizes = {id(a): a.remote.size for a in downloads}
+    for action in dir_downloads:
+        sizes[id(action)] = sum(r.size for rel, r in remote.items() if is_under(rel, action.rel) and r.type == "file")
+    fits = set()
+    for action in sorted(downloads + dir_downloads, key=lambda a: sizes[id(a)]):
+        size = sizes[id(action)]
+        if size and size > room:
+            outcome.skipped.append(f"{show(rel_join(base, action.rel))}, {human(size)} (not downloaded: not enough disk space)")
+            continue
+        room -= size
+        fits.add(id(action))
+    return [a for a in downloads if id(a) in fits], [a for a in dir_downloads if id(a) in fits]
+
+
+def still_due(entry, actions):
+    """The planned offloads that are still wanted: the rules may have changed since the run began."""
+    if not actions:
+        return []
+    config, memory = load_config(), load_memory()
+    rules, due = PairRules(entry, config.rules), []
+    for action in actions:
+        rule = rules.find(action.rel)[1]
+        if rule and rule.mode == "offload" and not config.problems and leaves_at(
+                rel_join(entry.local, action.rel), rule, config, memory, action.local.ctime,
+                action.local.mtime_ns / 1e9) <= clock():
+            due.append(action)
+    return due
+
+
+def open_files():
+    """Paths that running programs have open (the ones this user can see)."""
+    found = set()
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            for fd in os.scandir(f"/proc/{pid}/fd"):
+                try:
+                    found.add(os.readlink(fd.path))
+                except OSError:
+                    pass
+        except OSError:
+            pass
+    return found
+
+
+def free_files(entry, actions, drive, outcome, rpath, lpath, forget, save):
+    """Remove laptop copies that Drive has. This is the one place where ezproton deletes without a
+    trash, since the trash would still take the space. So each file is read in full and compared
+    with a fresh listing of its Drive folder first. The placeholder comes before anything else and
+    the deletion last, with the record saved in between: stopped anywhere, nothing is lost, and a
+    file that's gone here is never taken for one you deleted."""
+    phase = PROGRESS.phase("Freeing space", total=len(actions), total_bytes=sum(a.local.size for a in actions))
+    folders = sorted({parent_rel(a.rel) for a in actions})
+    with concurrent.futures.ThreadPoolExecutor(LIST_WORKERS) as pool:
+        listings = dict(zip(folders, pool.map(lambda folder: drive.list(rpath(folder)), folders)))
+    on_drive = {}
+    for folder, nodes in listings.items():
+        for node in nodes:
+            name = (node.get("name") or {}).get("value")
+            digest = (((node.get("activeRevision") or {}).get("claimedDigests") or {}).get("sha1") or "").lower()
+            on_drive[rel_child(folder, name)] = None if node.get("type") != "file" or node.get("trashTime") else digest
+    busy = open_files()
+    ready = []
+    for action in actions:
+        path, item = lpath(action.rel), action.local
+        phase.advance(1, item.size)
+        try:
+            if os.path.realpath(path) in busy:
+                outcome.waiting += 1   # open in a program: next time
+                continue
+            if not action.remote.sha1 or on_drive.get(action.rel) != action.remote.sha1 \
+                    or sha1_of(path) != action.remote.sha1 or not stat_matches(path, item.size, item.mtime_ns):
+                outcome.skipped.append(f"{show(path)} (not offloaded: it doesn't match the copy on Drive)")
+                forget(action.rel)   # the record is wrong about it: the next run compares both again
+                continue
+            write_placeholder(path, action.remote)
+        except OSError as error:
+            outcome.skipped.append(f"{show(path)} (not offloaded: {local_problem(error)})")
+            continue
+        ready.append(action)
+    for action in ready:
+        forget(action.rel)
+    if ready:
+        save()
+    for action in ready:
+        path, item = lpath(action.rel), action.local
+        try:
+            if not stat_matches(path, item.size, item.mtime_ns):
+                drop_placeholder(path)   # edited this very moment: the next run uploads it
+                continue
+            os.unlink(path)
+        except OSError as error:
+            drop_placeholder(path)
+            outcome.skipped.append(f"{show(path)} (not offloaded: {local_problem(error)})")
+            continue
+        outcome.offloaded += 1
+        outcome.freed += item.size
+        outcome.add({"op": "free", "local": path, "rel": action.rel})
+    phase.finish()
 
 
 def place_download(action, fetched, path, outcome, remember, ok):
@@ -2823,6 +3793,7 @@ def place_download(action, fetched, path, outcome, remember, ok):
         except OSError:
             pass
     info = os.stat(path)
+    drop_placeholder(path)
     outcome.downloaded += 1
     if record:
         outcome.add({"op": "download_replace", "local": path, "size": info.st_size,
@@ -2882,15 +3853,35 @@ def load_journal(entry, record):
     return items
 
 
-def start_record(entry, started, outcome, prev_state):
-    """Before a run changes anything: an empty journal and a "running" record."""
+def previous_path(entry):
+    return run_path(entry)[:-5] + ".before"
+
+
+def load_previous(entry, record):
+    """What ezproton remembered before a run, for undo. None: nothing."""
+    if "prev_state" in record:   # records made by version 0.1
+        return record["prev_state"]
+    return read_json(previous_path(entry), {}).get("items", None)
+
+
+def start_record(entry, started, outcome):
+    """Before a run changes anything: an empty journal and a "running" record. The state file is
+    kept as it is with a hard link (saving replaces the file), which costs nothing."""
     os.makedirs(os.path.dirname(run_path(entry)), exist_ok=True)
+    previous = previous_path(entry)
+    if os.path.lexists(previous):
+        os.unlink(previous)
+    if os.path.exists(state_path(entry)):
+        try:
+            os.link(state_path(entry), previous)
+        except OSError:
+            shutil.copyfile(state_path(entry), previous)
     open(journal_path(entry), "w").close()
     outcome.journal_path = journal_path(entry)
-    write_record(entry, "running", started, outcome, None, prev_state)
+    write_record(entry, "running", started, outcome, None)
 
 
-def write_record(entry, result, started, outcome, drive, prev_state, message=""):
+def write_record(entry, result, started, outcome, drive, message=""):
     log_path = run_path(entry)[:-5] + ".log"
     atomic_write(log_path, "\n".join(drive.log) if drive else message)
     record = {
@@ -2907,10 +3898,12 @@ def write_record(entry, result, started, outcome, drive, prev_state, message="")
         "conflicts": outcome.conflicts,
         "moved_remote": outcome.moved_remote,
         "moved_local": outcome.moved_local,
+        "offloaded": outcome.offloaded,
+        "freed": outcome.freed,
+        "waiting": outcome.waiting,
         "skipped": outcome.skipped,
         "failed": outcome.failed,
         "actions": len(outcome.journal),
-        "prev_state": prev_state,
         "undone": False,
     }
     atomic_write(run_path(entry), json.dumps(record))
@@ -2959,7 +3952,8 @@ def select(config, kind, paths):
 
 EXAMPLES = 5
 KIND_ORDER = ("conflict", "move on Drive", "move locally", "trash on Drive", "trash locally", "upload", "upload (new version)",
-              "download", "download (replace)", "create folder on Drive", "create folder locally")
+              "download", "download (replace)", "free on this computer", "show as offloaded", "create folder on Drive",
+              "create folder locally")
 
 
 def plan_lines(plan):
@@ -2983,7 +3977,7 @@ def plan_lines(plan):
         if action.op in ("upload", "download") and not action.new:
             kind += " (new version)" if action.op == "upload" else " (replace)"
         size = None
-        if action.op in ("upload", "conflict") and action.local is not None:
+        if action.op in ("upload", "conflict", "free") and action.local is not None:
             size = action.local.size
         elif action.op == "download" and action.remote is not None:
             size = action.remote.size
@@ -3064,13 +4058,13 @@ def preflight(config, backups, pairs, drive, need_drive):
         drive.check_login()
 
 
-def cmd_run(kind, paths, yes):
+def cmd_run(kind, paths, yes, full=False):
     """backup or sync, keeping everything proton-drive said in ~/.local/state/ezproton/<kind>.log,
     including failures while planning (before a run record exists)."""
     run_log = []
     path = os.path.join(STATE_DIR, f"{kind}.log")
     try:
-        return run_command(kind, paths, yes, run_log)
+        return run_command(kind, paths, yes, run_log, full)
     except EzError as error:
         if run_log:
             raise EzError(f"{error}\n  Full proton-drive output: {show(path)}", error.code)
@@ -3083,25 +4077,62 @@ def cmd_run(kind, paths, yes):
                 pass
 
 
-def run_command(kind, paths, yes, run_log):
+def inside_pair(config, text):
+    """(pair, path inside it) for a path on the command line. A placeholder stands for its file."""
+    path = resolve_arg(text)
+    if path.endswith(SUFFIX) and read_placeholder(path):
+        path = path[:-len(SUFFIX)]
+    for pair in config.pairs:
+        if is_under(path, pair.local):
+            return pair, path[len(pair.local) + 1:]
+    raise UsageError(f"{show(path)} isn't inside a sync pair. Configured:\n"
+                     + ("\n".join(f"  {show(p.local)} : {p.remote}" for p in config.pairs) or "  (nothing)"))
+
+
+def select_sync(config, paths):
+    """What a sync covers, as (pair, kind, paths inside it): see Scope."""
+    changed = read_json(os.environ.get("EZPROTON_CHANGED", ""), None)
+    if changed is not None:   # from the service
+        return [(pair, "changed", changed[pair.local]) for pair in config.pairs if pair.local in changed]
+    if not paths:
+        return [(pair, "full", []) for pair in config.pairs]
+    parts = {}
+    for text in paths:
+        path = resolve_arg(text)
+        if any(e.local == path for e in config.backups):
+            select(config, "sync", [text])   # says it's set up for backup
+        if not any(is_under(path, pair.local) for pair in config.pairs):
+            select(config, "sync", [text])   # says what's configured
+        pair, rel = inside_pair(config, text)
+        parts.setdefault(pair.local, (pair, []))[1].append(rel)
+    return [(pair, "full", []) if "" in rels else (pair, "only", rels) for pair, rels in parts.values()]
+
+
+def run_command(kind, paths, yes, run_log, full=False):
     config = config_or_die()
-    backups, pairs = select(config, kind, paths)
-    entries = backups if kind == "backup" else pairs
+    if kind == "backup":
+        work = [(entry, "full", []) for entry in select(config, kind, paths)[0]]
+    else:
+        work = select_sync(config, paths)
+    entries = [entry for entry, _, _ in work]
     if not entries:
         print(f"Nothing is set up for {kind}. Add some with \"ezproton edit {kind}\".")
         return OK
     with Lock():
+        config = config_or_die()   # again: a run that just ended may have changed the rules
         drive = Drive(also=run_log)
-        preflight(config, backups if kind == "backup" else [], pairs if kind == "sync" else [], drive, True)
+        preflight(config, entries if kind == "backup" else [], entries if kind == "sync" else [], drive, True)
         if kind == "sync":
             for pair in entries:
                 if remove_leftover_tmp(pair):
                     warn(f"Removed a temporary folder left by an earlier sync that didn't finish: "
                          f"{show(os.path.join(pair.local, TMP_NAME))}")
         plans = []
-        for entry in entries:
+        for entry, part, rels in work:
+            PROGRESS.about = entry.local
             PROGRESS.header(f"{kind} {show(entry.local)}  →  {entry.remote}: checking")
-            plans.append(plan_backup(entry, config, drive) if kind == "backup" else plan_sync(entry, config, drive))
+            plans.append(plan_backup(entry, config, drive) if kind == "backup" else
+                         plan_sync(entry, config, drive, part, rels, look_everywhere=full, write=True))
         total = sum(p.deletions for p in plans)
         if total > config.delete_limit and not yes:
             texts, cut = [], False
@@ -3117,44 +4148,117 @@ def run_command(kind, paths, yes, run_log):
                   f"{config.delete_limit}. Nothing was changed.{RESET}")
             print("Check the list above (or run \"ezproton preview\"), then repeat with --yes to go ahead.")
             return LIMIT
+        PROGRESS.stage = "running"
         worst = OK
         for plan in plans:
-            entry = plan.entry
-            started = time.time()
-            prev = load_state(entry)
-            outcome = Outcome()
-            entry_drive = Drive(also=run_log)
-            start_record(entry, started, outcome, prev)
-            if plan.actions:
-                PROGRESS.header(f"{kind} {show(entry.local)}: running")
-            try:
-                (run_backup if kind == "backup" else run_sync)(plan, config, entry_drive, outcome)
-            except EzError as error:
-                write_record(entry, "failed", started, outcome, entry_drive, prev, str(error))
-                raise
-            except Exception as error:
-                # Something ezproton didn't plan for: record it as failed, keep the traceback in
-                # the log, and say so briefly.
-                import traceback
-                run_log.append("ezproton stopped on an unexpected error:\n" + traceback.format_exc())
-                message = f"unexpected error: {type(error).__name__}: {error}"
-                write_record(entry, "failed", started, outcome, entry_drive, prev, message)
-                raise EzError(f"{kind} {show(entry.local)} stopped on an {message}. What finished is saved; "
-                              "\"ezproton undo last\" can reverse it.")
-            except Interrupted:
-                write_record(entry, "interrupted", started, outcome, entry_drive, prev,
-                             "interrupted (Ctrl-C or shutdown); what finished is saved")
-                print(f"{RED}{kind} {show(entry.local)}: interrupted{RESET}  {describe(outcome, kind)} before it stopped")
-                raise
-            result = "partial" if outcome.partial else "success"
-            write_record(entry, result, started, outcome, entry_drive, prev)
-            summary = describe(outcome, kind)
-            colour = YELLOW if outcome.partial else GREEN
-            print(f"{colour}{kind} {show(entry.local)}: {result}{RESET}  {summary}")
-            print_skipped(outcome.skipped + outcome.failed, kind)
-            if outcome.partial:
+            if run_plan(plan, kind, config, run_log).partial:
                 worst = PARTIAL
         return worst
+
+
+def run_plan(plan, kind, config, run_log):
+    entry = plan.entry
+    started = time.time()
+    outcome = Outcome()
+    drive = Drive(also=run_log)
+    # The service looks at everything all the time: runs with nothing to do leave no record, so
+    # "last" and "undo last" are about the last run that did something.
+    recorded = bool(plan.actions) or not os.environ.get("EZPROTON_SERVICE")
+
+    def record(result, message=""):
+        if recorded:
+            write_record(entry, result, started, outcome, drive, message)
+
+    if recorded:
+        start_record(entry, started, outcome)
+    if plan.actions:
+        PROGRESS.about = entry.local
+        PROGRESS.header(f"{kind} {show(entry.local)}: running")
+    try:
+        if kind == "backup":
+            run_backup(plan, config, drive, outcome)
+        else:
+            run_sync(plan, config, drive, outcome)
+            finish_sync(plan, outcome)
+            due = due_now(entry, outcome.sent)
+            if due:   # "offload --now" of files that weren't on Drive yet
+                run_sync(plan_sync(entry, load_config(), drive, "only", due, write=True), config, drive, outcome)
+    except EzError as error:
+        record("failed", str(error))
+        raise
+    except Exception as error:
+        # Something ezproton didn't plan for: record it as failed, keep the traceback in
+        # the log, and say so briefly.
+        import traceback
+        run_log.append("ezproton stopped on an unexpected error:\n" + traceback.format_exc())
+        message = f"unexpected error: {type(error).__name__}: {error}"
+        record("failed", message)
+        raise EzError(f"{kind} {show(entry.local)} stopped on an {message}. What finished is saved; "
+                      "\"ezproton undo last\" can reverse it.")
+    except Interrupted:
+        record("interrupted", "interrupted (Ctrl-C or shutdown); what finished is saved")
+        print(f"{RED}{kind} {show(entry.local)}: interrupted{RESET}  {describe(outcome, kind)} before it stopped")
+        raise
+    result = "partial" if outcome.partial else "success"
+    record(result)
+    colour = YELLOW if outcome.partial else GREEN
+    print(f"{colour}{kind} {show(entry.local)}: {result}{RESET}  {describe(outcome, kind)}")
+    print_skipped(outcome.skipped + outcome.failed, kind)
+    return outcome
+
+
+def due_now(entry, rels):
+    """Which of these files, just uploaded, may leave this computer already."""
+    config, memory = load_config(), load_memory()
+    rules, due = PairRules(entry, config.rules), []
+    for rel in rels:
+        rule = rules.find(rel)[1]
+        if rule is None or rule.mode != "offload":
+            continue
+        try:
+            info = os.lstat(rel_join(entry.local, rel))
+        except OSError:
+            continue
+        if leaves_at(rel_join(entry.local, rel), rule, config, memory, info.st_ctime, info.st_mtime) <= clock():
+            due.append(rel)
+    return due
+
+
+def finish_sync(plan, outcome):
+    """After a run that got to its end: what the next one should know about rules and wishes."""
+    entry, problems = plan.entry, outcome.skipped + outcome.failed
+    full = plan.scope.kind == "full"
+    config = load_config()
+    rules = PairRules(entry, config.rules)
+
+    def change(memory):
+        if full:
+            memory["seen"][entry.key] = plan.modes
+            for path in plan.listed:
+                if path in memory["rules"]:
+                    memory["rules"][path]["listed"] = clock()
+        for path, wish in list(memory["wishes"].items()):
+            if not is_under(path, entry.local):
+                continue
+            rel = path[len(entry.local) + 1:]
+            if wish["kind"] == "hold" and (plan.scope.compares(rel) or rel in plan.scope.deep) \
+                    and wish["set"] <= plan.made and not any(line.startswith(show(path)) for line in problems):
+                wish["done"] = True
+            # A wish is over when nothing is offloaded there, or nothing it's about is left here.
+            offloaded = rules.mode(rel) == "offload" or any(
+                rule.mode == "offload" and is_under(rule.path, path) for rule in config.rules)
+            over = wish["kind"] == "now" or wish["until"] < clock()
+            if full and (not offloaded or (over and not holds_files(path))):
+                del memory["wishes"][path]
+
+    change_memory(change)
+
+
+def holds_files(path):
+    """Whether a file or folder still has anything but placeholders."""
+    if not os.path.isdir(path):
+        return os.path.lexists(path)
+    return any(not name.endswith(SUFFIX) for _, _, names in os.walk(path) for name in names)
 
 
 def print_skipped(lines, kind, examples=3):
@@ -3193,6 +4297,10 @@ def describe(outcome, kind):
         parts.append(f"{outcome.trashed_remote} to Drive's trash")
     if outcome.trashed_local:
         parts.append(f"{outcome.trashed_local} to the desktop trash")
+    if outcome.offloaded:
+        parts.append(f"{outcome.offloaded} offloaded ({human(outcome.freed)} freed)")
+    if outcome.waiting:
+        parts.append(f"{outcome.waiting} open in a program, to be offloaded later")
     return ", ".join(parts) or "nothing to do"
 
 
@@ -3379,12 +4487,663 @@ def cmd_last(kind, paths, show_log):
         outcome = Outcome(uploaded=record["uploaded"], downloaded=record["downloaded"],
                           trashed_remote=record["trashed_remote"], trashed_local=record["trashed_local"],
                           conflicts=record["conflicts"], moved_remote=record.get("moved_remote", 0),
-                          moved_local=record.get("moved_local", 0))
+                          moved_local=record.get("moved_local", 0), offloaded=record.get("offloaded", 0),
+                          freed=record.get("freed", 0), waiting=record.get("waiting", 0))
         print(f"  {describe(outcome, entry.kind)}")
         for line in record.get("skipped", []) + record.get("failed", []):
             print(f"  {YELLOW}skipped: {line}{RESET}")
         print()
     return OK
+
+
+# offload, restore, mode ---------------------------------------------------------------------
+
+
+def find_targets(config, paths):
+    """The (pair, path inside it, full path) a command is about, each one checked to exist."""
+    if not paths:
+        raise UsageError("give a file or folder inside a sync pair")
+    targets, records = [], {}
+    for text in paths:
+        pair, rel = inside_pair(config, text)
+        path = rel_join(pair.local, rel)
+        if not os.path.lexists(path) and not os.path.lexists(path + SUFFIX) and not any(r.path == path for r in config.rules):
+            if pair.key not in records:
+                records[pair.key] = load_state(pair) or {}
+            if rel not in records[pair.key]:
+                raise EzError(f"{show(path)} doesn't exist.")
+        if excluded_path(rel, config):
+            raise EzError(f"{show(path)} is skipped by the exclude file, so it's never synced.")
+        targets.append((pair, rel, path))
+    return targets
+
+
+def set_rule(config, pair, path, rule, memory):
+    """Give a path this rule, or none when what's around it already says the same."""
+    around = PairRules(pair, [r for r in config.rules if r.path != path]).find(path[len(pair.local) + 1:])[1]
+    if rule.mode == (around.mode if around else "two-way") and rule.after is None and \
+            (rule.mode not in ("upload", "download") or rule.delete == around.delete):
+        rule = None
+    if rule or any(r.path == path for r in config.rules):
+        write_rule(config, path, rule)
+    for wished in [p for p in memory["wishes"] if is_under(p, path)]:
+        del memory["wishes"][wished]
+    config.rules = load_config().rules
+
+
+def start_now(paths):
+    """Sync these paths: the service does it if it's running, so a file manager's menu can ask
+    and be done; otherwise it happens here."""
+    if service_is_running():
+        change_memory(lambda memory: memory["todo"].extend(p for p in paths if p not in memory["todo"]))
+        print("The service is on it: \"ezproton status\" shows how far it is.")
+        return OK
+    if lock_is_held():
+        print("Another ezproton run is busy. The next sync will do this.")
+        return OK
+    PROGRESS.mode = "tty" if sys.stderr.isatty() else "plain"
+    return cmd_run("sync", paths, False)
+
+
+def cmd_offload(paths, now, after):
+    config = config_or_die()
+    targets = find_targets(config, paths)
+
+    def change(memory):
+        for pair, rel, path in targets:
+            own = next((r for r in config.rules if r.path == path and r.mode == "offload"), None)
+            rule = Rule(path, "offload", after=after if after is not None or own is None else own.after)
+            set_rule(config, pair, path, rule, memory)
+            where = PairRules(pair, config.rules).find(rel)[1].path
+            known = memory["rules"].setdefault(where, {})
+            if known.get("mode") != "offload":
+                known.clear()
+                known.update(mode="offload", since=clock())
+            if now:
+                memory["wishes"][path] = {"kind": "now", "set": clock()}
+
+    change_memory(change)
+    for pair, rel, path in targets:
+        rule = PairRules(pair, config.rules).find(rel)[1]
+        wait = config.offload_after if rule.after is None else rule.after
+        print(f"{show(path)}: offloaded" + ("" if now else f". Files stay here for {in_time(wait)} first "
+                                            "(--now frees the space right away)"))
+        for other in config.rules:
+            if other.path != path and is_under(other.path, path) and other.mode != "offload":
+                print(f"  except {show(other.path)}, which has its own rule: {other.mode}")
+    if now or service_is_running():
+        return start_now([path for _, _, path in targets])
+    print("This happens during a sync (\"ezproton sync\", or the service).")
+    return OK
+
+
+def cmd_restore(paths, seconds):
+    config = config_or_die()
+    targets = find_targets(config, paths)
+    for pair, rel, path in targets:
+        if PairRules(pair, config.rules).mode(rel) != "offload" and not any(
+                r.mode == "offload" and is_under(r.path, path) for r in config.rules):
+            raise EzError(f"{show(path)} isn't offloaded.")
+
+    def change(memory):
+        for pair, rel, path in targets:
+            if seconds is not None:
+                for wished in [p for p in memory["wishes"] if is_under(p, path)]:
+                    del memory["wishes"][wished]
+                memory["wishes"][path] = {"kind": "hold", "set": clock(), "until": clock() + seconds}
+                continue
+            for rule in [r for r in config.rules if r.mode == "offload" and r.path != path and is_under(r.path, path)]:
+                write_rule(config, rule.path, None)
+            config.rules = load_config().rules
+            if PairRules(pair, config.rules).mode(rel) == "offload":
+                set_rule(config, pair, path, Rule(path), memory)
+
+    change_memory(change)
+    for _, _, path in targets:
+        print(f"{show(path)}: " + ("no longer offloaded" if seconds is None else
+                                   f"here for {in_time(seconds)}, then offloaded again"))
+    return start_now([path for _, _, path in targets])
+
+
+def describe_rule(rule):
+    if rule.mode == "offload" and rule.after is not None:
+        return f"offload, {in_time(rule.after)} after a file arrives"
+    return rule.mode + (", deletions too" if rule.delete else "")
+
+
+def cmd_mode(args):
+    if not args or len(args) > 3:
+        raise UsageError("use: ezproton mode PATH [two-way|upload|download|offload|ignore|default] [OPTION]")
+    config = config_or_die()
+    [(pair, rel, path)] = find_targets(config, args[:1])
+    if len(args) == 1:
+        rule = PairRules(pair, config.rules).find(rel)[1]
+        print(f"{show(path)}: {describe_rule(rule) if rule else 'two-way'}"
+              + ("" if rule is None or rule.path == path else f"  (from {show(rule.path)})"))
+        return OK
+    if args[1] == "default":
+        if len(args) == 3:
+            raise UsageError("default takes no option")
+        change_memory(lambda memory: write_rule(config, path, None))
+    else:
+        rule, problem = parse_rule([path, *args[1:]])
+        if problem:
+            raise UsageError(problem)
+        if rule.mode == "offload":
+            return cmd_offload([path], False, rule.after)
+        change_memory(lambda memory: set_rule(config, pair, path, rule, memory))
+    rule = PairRules(pair, load_config().rules).find(rel)[1]
+    print(f"{show(path)}: {describe_rule(rule) if rule else 'two-way'}, from the next sync on")
+    return OK
+
+
+# status -------------------------------------------------------------------------------------
+
+
+def service_path(name):
+    return os.path.join(STATE_DIR, name)
+
+
+def service_is_running():
+    try:
+        with open(service_path("service.lock")) as handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except OSError:
+                return True
+    except OSError:
+        pass
+    return False
+
+
+def paused_until(memory):
+    """Until when the service is paused: a time, 0 for "until resumed", or None."""
+    until = memory.get("paused")
+    return until if until == 0 or (until and until > clock()) else None
+
+
+def service_status(memory):
+    """How the service is doing, for people and for the plugins."""
+    out = {"running": service_is_running(), "state": "off", "message": "", "paused_until": paused_until(memory)}
+    if out["running"]:
+        out.update(read_json(service_path("service.json"), {}))
+    # Of any run, also one started by hand. A run that was killed leaves its last words behind.
+    out["progress"] = (read_json(service_path("progress.json"), None) or None) if lock_is_held() else None
+    return out
+
+
+def empty_totals():
+    return {"files": 0, "bytes": 0, "waiting_files": 0, "waiting_bytes": 0, "offloaded_files": 0, "offloaded_bytes": 0,
+            "leaving_files": 0, "leaving_bytes": 0, "leaves_at": None}
+
+
+def summarise(totals, mode):
+    """One word for a file or folder."""
+    if mode == "ignore":
+        return "ignored"
+    if totals["waiting_files"]:
+        return "waiting"
+    if totals["offloaded_files"]:
+        return "partly offloaded" if totals["files"] else "offloaded"
+    return "leaving" if totals["leaving_files"] else "synced"
+
+
+def look_at(pair, rel, config, memory):
+    """Everything under a path, as far as this computer knows: totals per rule, {rule rel: totals}."""
+    rules, state = PairRules(pair, config.rules), load_state(pair) or {}
+    path = rel_join(pair.local, rel)
+    if os.path.isdir(path) and not os.path.islink(path):
+        scan = scan_local(pair.local, config, rules=rules, start=rel)
+    else:
+        scan, said = Scan(), read_placeholder(path + SUFFIX)
+        if os.path.isfile(path):
+            info = os.lstat(path)
+            scan.entries[rel] = Local(rel, "file", info.st_size, info.st_mtime_ns, info.st_ino, info.st_ctime)
+        elif said:
+            scan.placeholders[rel] = said
+    groups = {}
+    for name, item in scan.entries.items():
+        if item.type != "file":
+            continue
+        where, rule = rules.find(name)
+        totals = groups.setdefault(where, empty_totals())
+        totals["files"] += 1
+        totals["bytes"] += item.size
+        known = state.get(name)
+        if known is None or known.get("size") != item.size or known.get("mtime_ns") != item.mtime_ns:
+            if rule is None or rule.mode != "download":
+                totals["waiting_files"] += 1
+                totals["waiting_bytes"] += item.size
+        elif rule is not None and rule.mode == "offload":
+            leaves = leaves_at(rel_join(pair.local, name), rule, config, memory, item.ctime, item.mtime_ns / 1e9)
+            totals["leaving_files"] += 1
+            totals["leaving_bytes"] += item.size
+            totals["leaves_at"] = leaves if totals["leaves_at"] is None else min(leaves, totals["leaves_at"])
+    for name, said in scan.placeholders.items():
+        if name in scan.entries:
+            continue
+        totals = groups.setdefault(rules.find(name)[0], empty_totals())
+        totals["offloaded_files"] += 1
+        totals["offloaded_bytes"] += said.get("size") or 0
+    return groups
+
+
+def add_totals(groups):
+    out = empty_totals()
+    for totals in groups:
+        for key, value in totals.items():
+            if key != "leaves_at":
+                out[key] += value
+            elif value is not None:
+                out[key] = value if out[key] is None else min(value, out[key])
+    return out
+
+
+def status_row(pair, rel, rule, totals):
+    mode = rule.mode if rule else "two-way"
+    return {"path": rel_join(pair.local, rel), "pair": pair.local, "drive": drive_join(pair.remote, *rel.split("/")) if rel
+            else pair.remote, "mode": mode, "copies_deletions": rule.delete if rule and mode in ("upload", "download") else None,
+            "rule": rule.path if rule else None, "status": summarise(totals, mode), **totals}
+
+
+def cmd_status(paths, as_json):
+    config = config_or_die()
+    memory = load_memory()
+    out = {"service": service_status(memory), "free": None, "paths": []}
+    if paths:
+        for pair, rel, path in find_targets(config, paths):
+            rule = PairRules(pair, config.rules).find(rel)[1]
+            groups = {} if rule and rule.mode == "ignore" else look_at(pair, rel, config, memory)
+            out["paths"].append(status_row(pair, rel, rule, add_totals(groups.values())))
+    else:
+        for pair in config.pairs:
+            rules = PairRules(pair, config.rules)
+            groups = look_at(pair, "", config, memory)
+            row = status_row(pair, "", rules.rules.get(""), add_totals(groups.values()))
+            row["rules"] = [status_row(pair, rel, rule, groups.get(rel, empty_totals()))
+                            for rel, rule in sorted(rules.rules.items()) if rel]
+            row["last"] = last_line(pair)
+            out["paths"].append(row)
+    for pair in config.pairs[:1]:
+        if os.path.isdir(pair.local):
+            out["free"] = shutil.disk_usage(pair.local).free
+    if as_json:
+        print(json.dumps(out))
+        return OK
+    service = out["service"]
+    progress = service["progress"]
+    doing = f"{progress['step']}, {progress['detail']}" if progress else ""
+    if not service["running"]:
+        print(f"{BOLD}Service:{RESET} off  {DIM}(syncs only when you run \"ezproton sync\"){RESET}")
+        if doing:
+            print(f"{BOLD}Running now:{RESET} {doing}")
+    else:
+        doing = f": {doing}" if doing else ""
+        colour = {"idle": GREEN, "syncing": GREEN}.get(service["state"], YELLOW)
+        print(f"{BOLD}Service:{RESET} {colour}{service['state']}{RESET}{doing}")
+        if service.get("message"):
+            print(f"  {service['message']}")
+    if out["free"] is not None:
+        print(f"{BOLD}Free here:{RESET} {human(out['free'])}")
+    print()
+    for row in out["paths"]:
+        print_status(row)
+        for inner in row.get("rules", []):
+            print_status(inner, "  ")
+    if not out["paths"]:
+        print("No sync pairs yet. Add some with \"ezproton edit sync\".")
+    return OK
+
+
+def print_status(row, indent=""):
+    mode = row["mode"] + (", deletions too" if row["copies_deletions"] else "")
+    parts = []
+    if row["status"] == "ignored":
+        parts.append("not synced")
+    if row["files"]:
+        parts.append(f"{plural(row['files'], 'file')} here, {human(row['bytes'])}")
+    if row["offloaded_files"]:
+        parts.append(f"{row['offloaded_files']} on Drive only, {human(row['offloaded_bytes'])}")
+    print(f"{indent}{BOLD}{show(row['path'])}{RESET}  {mode}")
+    print(f"{indent}  {' · '.join(parts) or 'no files'}")
+    if row["waiting_files"]:
+        print(f"{indent}  {YELLOW}{plural(row['waiting_files'], 'file')} waiting to be synced, "
+              f"{human(row['waiting_bytes'])}{RESET}")
+    if row["leaving_files"]:
+        left = row["leaves_at"] - clock()
+        print(f"{indent}  {row['leaving_files']} to be offloaded, {human(row['leaving_bytes'])}: "
+              + (f"the first in {in_time(left)}" if left > 0 else "at the next sync"))
+
+
+def cmd_pause(seconds):
+    change_memory(lambda memory: memory.update(paused=clock() + seconds if seconds is not None else 0))
+    print("Paused " + (f"for {in_time(seconds)}" if seconds is not None else "until \"ezproton resume\"") + "."
+          + ("" if service_is_running() else " (The service isn't running.)"))
+    return OK
+
+
+def cmd_resume():
+    change_memory(lambda memory: memory.pop("paused", None))
+    print("Resumed." + ("" if service_is_running() else " (The service isn't running.)"))
+    return OK
+
+
+# service ------------------------------------------------------------------------------------
+
+
+class Watcher:
+    """Folders that changed, from the kernel's inotify."""
+
+    MODIFY = 0x8 | 0x40 | 0x80 | 0x100 | 0x200   # closed after writing, moved from/to, created, deleted
+    OVERFLOW, GONE, FOLDER = 0x4000, 0x8000, 0x40000000
+
+    def __init__(self):
+        self.libc = ctypes.CDLL(None, use_errno=True)
+        self.fd = self.libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+        if self.fd < 0:
+            raise EzError("the kernel refused to watch for changes (inotify).")
+        self.places = {}   # watch -> path
+        self.watches = {}  # path -> watch
+        self.full = False
+
+    def close(self):
+        os.close(self.fd)
+
+    def add(self, path):
+        watch = self.libc.inotify_add_watch(self.fd, os.fsencode(path), ctypes.c_uint32(self.MODIFY | 0x1000000 | 0x2000000))
+        if watch < 0:
+            if ctypes.get_errno() == errno.ENOSPC:
+                self.full = True   # fs.inotify.max_user_watches; regular syncs still find everything
+            return False
+        self.places[watch] = path
+        self.watches[path] = watch
+        return True
+
+    def add_tree(self, path, skip):
+        """Watch a folder and those inside it, except where skip(path) says no."""
+        stack = [path]
+        while stack and not self.full:
+            folder = stack.pop()
+            if not self.add(folder):
+                continue
+            try:
+                stack.extend(e.path for e in os.scandir(folder) if e.is_dir(follow_symlinks=False) and not skip(e.path))
+            except OSError:
+                pass
+
+    def drop_tree(self, path):
+        for known in [p for p in self.watches if is_under(p, path)]:
+            self.libc.inotify_rm_watch(self.fd, self.watches.pop(known))
+
+    def read(self):
+        """[(folder, name, whether it's a folder, mask)]; folder None: events were lost."""
+        events = []
+        while True:
+            try:
+                data = os.read(self.fd, 65536)
+            except BlockingIOError:
+                return events
+            offset = 0
+            while offset < len(data):
+                watch, mask, _, length = struct.unpack_from("iIII", data, offset)
+                name = os.fsdecode(data[offset + 16:offset + 16 + length].rstrip(b"\0"))
+                offset += 16 + length
+                if mask & self.OVERFLOW:
+                    events.append((None, "", False, mask))
+                elif mask & self.GONE:
+                    path = self.places.pop(watch, None)
+                    if self.watches.get(path) == watch:
+                        del self.watches[path]
+                elif watch in self.places:
+                    events.append((self.places[watch], name, bool(mask & self.FOLDER), mask))
+
+
+class Service:
+    """Syncs by itself. It only decides what to sync and when; each sync is an ezproton of its own,
+    so whatever happens to one, the service goes on, and memory is given back.
+
+    In order: what was asked for (offload, restore), what changed here, then everything."""
+
+    SETTLE = float(os.environ.get("EZPROTON_SETTLE") or 5)   # wait until changes stop for this long,
+    LONGEST = 60                                             # but no longer than this
+
+    def __init__(self):
+        self.changed = {}        # pair -> paths of folders inside it
+        self.first = self.latest = 0
+        self.next_full = {}      # pair -> when
+        self.failures = 0
+        self.retry_at = 0
+        self.tried = set()       # what was asked for, but failed: not again before retry_at
+        self.child = None
+        self.state = None
+        self.message = ""
+        self.last_ok = read_json(service_path("service.json"), {}).get("last_ok", {})
+        self.watcher = None
+        self.load()
+
+    # Config and watching
+
+    def load(self):
+        """Read the config, and watch everything it's about. Called again when the config changes."""
+        config = load_config()
+        before = getattr(self, "config", None)
+        self.config = config
+        if self.watcher:
+            self.watcher.close()
+        self.watcher = Watcher()
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        os.makedirs(STATE_DIR, exist_ok=True)
+        self.watcher.add(CONFIG_DIR)
+        self.watcher.add(STATE_DIR)
+        if config.problems:
+            return
+        self.rules = {pair.local: PairRules(pair, config.rules) for pair in config.pairs}
+        for pair in config.pairs:
+            if os.path.isdir(pair.local):
+                self.watcher.add_tree(pair.local, lambda path, pair=pair: self.skips(pair, path))
+        # Pairs that are new, or whose names to skip changed, are synced in full; changed rules
+        # only need their own folder looked at.
+        same = before is not None and before.excludes == config.excludes
+        for pair in config.pairs:
+            if not same or not any(p.key == pair.key for p in before.pairs):
+                self.next_full[pair.local] = 0
+        if same:
+            old, new = ({r.path: (r.mode, r.delete, r.after) for r in c.rules} for c in (before, config))
+            for path in set(old) | set(new):
+                if old.get(path) != new.get(path) and (os.path.lexists(path) or path in new):
+                    self.ask_for(path)
+
+    def ask_for(self, path):
+        change_memory(lambda memory: memory["todo"].append(path) if path not in memory["todo"] else None)
+
+    def skips(self, pair, path):
+        name = os.path.basename(path)
+        return name == TMP_NAME or bool(self.config.excluded_by(name)) \
+            or self.rules[pair.local].mode(path[len(pair.local) + 1:]) == "ignore"
+
+    def pair_of(self, path):
+        return next((pair for pair in self.config.pairs if is_under(path, pair.local)), None)
+
+    def notice(self):
+        """Take in what the kernel saw."""
+        reload = False
+        for folder, name, is_folder, mask in self.watcher.read():
+            if folder is None:
+                self.next_full = dict.fromkeys(self.next_full, 0)
+                reload = True   # folders may have been created unseen
+            elif folder == CONFIG_DIR:
+                reload = reload or name in CONFIG_FILES
+            elif folder != STATE_DIR and not self.config.problems:
+                pair, path = self.pair_of(folder), os.path.join(folder, name)
+                if pair is None or name.endswith(SUFFIX) or self.skips(pair, path):
+                    continue
+                if is_folder and mask & (0x40 | 0x200):
+                    self.watcher.drop_tree(path)
+                if is_folder and mask & (0x80 | 0x100):
+                    self.watcher.add_tree(path, lambda inner: self.skips(pair, inner))
+                if mask == 0x100:
+                    continue   # a file being written: what counts is when it's closed
+                self.latest = time.time()
+                if not self.changed:
+                    self.first = self.latest
+                self.changed.setdefault(pair.local, set()).add(folder[len(pair.local) + 1:])
+        if reload:
+            self.load()
+
+    # Deciding
+
+    def next_job(self):
+        """(what, argument), or None, and when to look again."""
+        now = time.time()
+        if self.config.problems:
+            self.say("attention", "The config has problems: run \"ezproton check\".")
+            return None, now + 60
+        memory = load_memory()
+        if now < self.retry_at and not set(memory["todo"]) - self.tried:
+            return None, self.retry_at
+        if lock_is_held():
+            return None, now + 5
+        if memory["todo"]:
+            return ("todo", list(memory["todo"])), now
+        until = paused_until(memory)
+        if until is not None:
+            self.say("paused", "Until you resume it." if until == 0 else f"Until {when(until)}.")
+            return None, min(until or now + 60, now + 60)
+        if self.changed:
+            ready = min(self.latest + self.SETTLE, self.first + self.LONGEST)
+            if now >= ready:
+                return ("changed", {pair: sorted(rels) for pair, rels in self.changed.items()}), now
+            return None, ready
+        for pair in sorted(self.config.pairs, key=lambda pair: self.next_full.get(pair.local, 0)):
+            if now >= self.next_full.get(pair.local, 0):
+                return ("full", pair.local), now
+            return None, self.next_full[pair.local]
+        return None, now + 60
+
+    # Doing
+
+    def start(self, job):
+        what, argument = job
+        command = [sys.executable, os.path.abspath(__file__), "sync", "--quiet"]
+        env = dict(os.environ, EZPROTON_SERVICE="1", NO_COLOR="1")
+        if what == "changed":
+            atomic_write(service_path("changed.json"), json.dumps(argument))
+            env["EZPROTON_CHANGED"] = service_path("changed.json")
+            self.changed = {}
+        else:
+            command += ["--", *(argument if what == "todo" else [argument])]
+        self.output = open(service_path("service.log"), "w+")
+        self.child = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=self.output, stderr=self.output)
+        self.job, self.started, self.stopped = job, time.time(), False
+        self.say("syncing")
+
+    def finish(self, code):
+        what, argument = self.job
+        self.output.seek(0)
+        lines = [line.strip() for line in self.output.read().splitlines() if line.strip()]
+        self.output.close()
+        self.child = None
+        now = time.time()
+        if what == "todo" and code != INTERRUPTED:
+            change_memory(lambda memory: memory.update(todo=[p for p in memory["todo"] if p not in argument]))
+        if self.stopped or code == INTERRUPTED:
+            self.put_back(what, argument)
+            return
+        if code not in (OK, PARTIAL, LIMIT):
+            # Offline, logged out, or something unexpected: again later, less and less often.
+            self.put_back(what, argument)
+            self.failures += 1
+            self.tried = set(argument) if what == "todo" else self.tried
+            self.retry_at = now + min(1800, 30 * 2 ** min(self.failures, 6))
+            problem = next((line for line in lines if line.startswith("ezproton: ")), lines[-1] if lines else "a sync failed")
+            self.say("attention", problem.removeprefix("ezproton: "), tell=self.failures == 3)
+            return
+        self.failures = 0
+        if what == "full":
+            # Looking through a big Drive folder takes a while: leave it alone for longer, then.
+            self.next_full[argument] = now + max(self.config.drive_check, 4 * (now - self.started))
+            self.last_ok[argument] = now
+        if code == LIMIT:
+            self.say("attention", f"A sync would delete more than {self.config.delete_limit} items, so it's waiting for "
+                     "you. Look with \"ezproton preview\", then run \"ezproton sync --yes\".", tell=True)
+        elif code == PARTIAL:
+            self.say("attention", "Some files were skipped: see \"ezproton last sync\".")
+        elif what == "full" or self.message == "":
+            self.say("idle")
+        else:
+            self.say("attention", self.message)   # still true until everything was looked at again
+
+    def put_back(self, what, argument):
+        if what == "changed":
+            for pair, rels in argument.items():
+                self.changed.setdefault(pair, set()).update(rels)
+            self.first = self.first or time.time()
+        elif what == "todo":
+            change_memory(lambda memory: memory["todo"].extend(p for p in argument if p not in memory["todo"]))
+
+    def say(self, state, message="", tell=False):
+        if (state, message) == (self.state, self.message) and state != "idle":
+            return
+        if state == "syncing":
+            message = self.message   # a warning stays until a sync clears it
+        self.state, self.message = state, message
+        atomic_write(service_path("service.json"), json.dumps(
+            {"pid": os.getpid(), "state": state, "message": message, "since": time.time(), "last_ok": self.last_ok}))
+        if tell and shutil.which("notify-send"):
+            subprocess.run(["notify-send", "--app-name=ezproton", "Proton Drive sync", message], check=False,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def run(self):
+        self.say("idle")
+        while True:
+            self.notice()
+            if self.child is not None:
+                code = self.child.poll()
+                if code is not None:
+                    self.finish(code)
+                    continue
+                # Someone's waiting for a file: a check that hasn't changed anything yet can wait.
+                if self.job[0] == "full" and not self.stopped and load_memory()["todo"] and \
+                        (read_json(service_path("progress.json"), None) or {}).get("stage") == "checking":
+                    self.child.terminate()
+                    self.stopped = True
+                wake = time.time() + 0.5
+            else:
+                job, wake = self.next_job()
+                if job:
+                    self.start(job)
+                    continue
+            # At least once a minute: the clock jumps when a laptop wakes up.
+            select_module.select([self.watcher.fd], [], [], max(0.05, min(60, wake - time.time())))
+
+    def stop(self):
+        if self.child is not None:
+            self.child.terminate()
+            try:
+                self.child.wait(20)
+            except subprocess.TimeoutExpired:
+                self.child.kill()
+        self.say("off")
+
+
+def cmd_service():
+    config = config_or_die()
+    if not config.pairs:
+        raise EzError("there's nothing to sync yet. Add folders with \"ezproton edit sync\".")
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(service_path("service.lock"), "w") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise EzError("the service is already running.")
+        service = Service()
+        print(f"Watching {', '.join(show(p.local) for p in config.pairs)}.", flush=True)
+        try:
+            service.run()
+        except (Interrupted, KeyboardInterrupt):
+            return OK
+        finally:
+            service.stop()
 
 
 # undo ---------------------------------------------------------------------------------------
@@ -3420,13 +5179,17 @@ def cmd_undo(kind, paths, yes):
             leftovers = undo_record(entry, record, journal, drive)
             record["undone"] = True
             atomic_write(run_path(entry), json.dumps(record))
-            if record.get("prev_state") is None:
+            previous = load_previous(entry, record)
+            if previous is None:
                 try:
                     os.unlink(state_path(entry))
                 except OSError:
                     pass
             else:
-                save_state(entry, record["prev_state"])
+                for item in journal:
+                    if item["op"] == "free":
+                        previous.pop(item["rel"], None)   # still only on Drive
+                save_state(entry, previous)
             if leftovers:
                 worst = PARTIAL
                 print(f"{YELLOW}{entry.kind} {show(entry.local)}: undone, except:{RESET}")
@@ -3501,6 +5264,9 @@ def undo_record(entry, record, journal, drive):
                     leftovers.append(f"{show(path)} is no longer in the desktop trash")
                 elif not untrash_local(item["trashed"], path):
                     leftovers.append(f"{show(path)} exists again, so the trashed copy was left in the desktop trash")
+            elif op == "free":
+                if not os.path.lexists(item["local"]):
+                    leftovers.append(f"{show(item['local'])} is on Drive only. To bring it back: ezproton restore")
             elif op == "mkdir_local":
                 try:
                     os.rmdir(item["local"])
@@ -3633,13 +5399,14 @@ def find_editor(flag):
 def cmd_edit(name, editor_flag):
     if name is None:
         if not sys.stdin.isatty():
-            raise UsageError("choose a file: ezproton edit backup|sync|exclude|settings")
+            raise UsageError("choose a file: ezproton edit backup|sync|rules|exclude|settings")
         for index, option in enumerate(CONFIG_FILES, 1):
             print(f"  {index}. {option}")
-        answer = ask("Which file? [1-4]: ", ["1", "2", "3", "4"])
+        numbers = [str(i + 1) for i in range(len(CONFIG_FILES))]
+        answer = ask(f"Which file? [1-{numbers[-1]}]: ", numbers)
         name = CONFIG_FILES[int(answer) - 1]
     if name not in CONFIG_FILES:
-        raise UsageError(f"unknown config file \"{name}\". Choose backup, sync, exclude or settings.")
+        raise UsageError(f"unknown config file \"{name}\". Choose backup, sync, rules, exclude or settings.")
     editor = find_editor(editor_flag)
     path = os.path.join(CONFIG_DIR, name)
     try:
@@ -3659,7 +5426,7 @@ def cmd_edit(name, editor_flag):
             with open(tmp) as handle:
                 text = handle.read()
             config = load_config({name: text})
-            issues = config.problems + (config.warnings if name == "exclude" else [])
+            issues = config.problems + (config.warnings if name in ("exclude", "rules") else [])
             if not issues:
                 break
             print(f"{RED}{name} has problems:{RESET}")
@@ -3697,10 +5464,13 @@ def main(argv):
         print(f"ezproton {VERSION}")
         return OK
     command, rest = argv[0], argv[1:]
-    if command not in ("backup", "sync", "check", "preview", "last", "undo", "edit"):
+    if command not in ("backup", "sync", "offload", "restore", "mode", "status", "service", "pause", "resume", "check",
+                       "preview", "last", "undo", "edit"):
         raise UsageError(f"unknown command \"{command}\"")
 
-    flags = {"--yes": False, "--excluded": False, "--log": False, "--quiet": False, "--list": False}
+    flags = {"--yes": False, "--excluded": False, "--log": False, "--quiet": False, "--list": False,
+             "--full": False, "--now": False, "--json": False}
+    times = {"--after": None, "--for": None}
     editor = None
     positional = []
     i = 0
@@ -3718,6 +5488,12 @@ def main(argv):
             editor = rest[i + 1]
             i += 2
             continue
+        if arg in times:
+            times[arg] = parse_duration(rest[i + 1]) if i + 1 < len(rest) else None
+            if times[arg] is None:
+                raise UsageError(f"{arg} needs a time, such as 24h, 7d or 30d")
+            i += 2
+            continue
         if arg in flags:
             flags[arg] = True
         elif arg.startswith("-"):
@@ -3726,11 +5502,16 @@ def main(argv):
             positional.append(arg)
         i += 1
 
-    allowed = {"backup": {"--yes", "--quiet"}, "sync": {"--yes", "--quiet"}, "check": set(),
+    allowed = {"backup": {"--yes", "--quiet"}, "sync": {"--yes", "--quiet", "--full"}, "check": set(),
+               "offload": {"--now", "--after"}, "restore": {"--for"}, "mode": set(), "status": {"--json"},
+               "service": set(), "pause": {"--for"}, "resume": set(),
                "preview": {"--excluded", "--list"}, "last": {"--log"}, "undo": {"--yes", "--quiet"}, "edit": set()}[command]
     for flag, value in flags.items():
         if value and flag not in allowed:
             raise UsageError(f"{flag} doesn't apply to {command}")
+    for option, value in times.items():
+        if value is not None and option not in allowed:
+            raise UsageError(f"{option} doesn't apply to {command}")
     if editor is not None and command != "edit":
         raise UsageError("--editor only applies to edit")
     if flags["--quiet"]:
@@ -3741,6 +5522,25 @@ def main(argv):
         PROGRESS.mode = "plain"
     else:
         PROGRESS.mode = "quiet"
+
+    if command in ("service", "pause", "resume") and positional:
+        raise UsageError(f"{command} takes no path")
+    if command == "offload":
+        if flags["--now"] and times["--after"] is not None:
+            raise UsageError("choose --now or --after")
+        return cmd_offload(positional, flags["--now"], times["--after"])
+    if command == "restore":
+        return cmd_restore(positional, times["--for"])
+    if command == "mode":
+        return cmd_mode(positional)
+    if command == "status":
+        return cmd_status(positional, flags["--json"])
+    if command == "service":
+        return cmd_service()
+    if command == "pause":
+        return cmd_pause(times["--for"])
+    if command == "resume":
+        return cmd_resume()
 
     if command == "edit":
         if len(positional) > 1:
@@ -3759,7 +5559,7 @@ def main(argv):
         kind = positional.pop(0)
 
     if command in ("backup", "sync"):
-        return cmd_run(kind, positional, flags["--yes"])
+        return cmd_run(kind, positional, flags["--yes"], flags["--full"])
     if command == "check":
         return cmd_check(kind, positional)
     if command == "preview":

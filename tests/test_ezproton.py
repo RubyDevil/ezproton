@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import pty
+import random
 import re
 import select
 import shutil
@@ -64,6 +65,7 @@ class EzTestCase(unittest.TestCase):
             "FAKE_PD_ROOT": str(self.drive_root),
             "NO_COLOR": "1",
             "LANG": "C.UTF-8",
+            "EZPROTON_KEEP_FREE": "0",
         }
         self.settings(f"backup-root = {BACKUP_ROOT}\n")
 
@@ -1669,6 +1671,96 @@ class DownloadTests(EzTestCase):
         self.assertRegex(out, r"Downloading.*\b(0\.[5-9]|1\.[0-9]) MiB / 2\.0 MiB")
 
 
+class BadListingTests(EzTestCase):
+    """A listing that's wrong must not stop a run for nothing, and never delete anything."""
+
+    def setUp(self):
+        super().setUp()
+        self.sync("~/Music : /my-files/Music")
+        self.mkfile("Music/a/one", "1")
+        self.mkfile("Music/b", "2")
+        self.ok("sync")
+
+    def test_an_unreadable_listing_is_tried_again_and_kept_in_the_log(self):
+        (self.home / "break-listings").write_text("1")
+        self.ok("sync")
+        self.assertIn("since it couldn't be read", (self.state / "sync.log").read_text())
+        (self.home / "break-listings").write_text("99")
+        result = self.run_ez("sync")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("unreadable answer", result.stderr)
+        self.assertEqual((self.read("Music/a/one"), self.read("Music/b")), ("1", "2"))
+
+    def test_something_left_out_of_a_listing_is_not_trashed_here(self):
+        for name in ("a", "b"):
+            result = self.run_ez("sync", env={"FAKE_PD_LIST_OMITS": name})
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn("still on Drive", result.stdout)
+            self.assertEqual((self.read("Music/a/one"), self.read("Music/b")), ("1", "2"))
+        self.ok("sync")
+        self.assertEqual((self.read("Music/a/one"), self.read("Music/b")), ("1", "2"))
+
+
+class FollowTests(EzTestCase):
+    """Any run can be followed from outside, also while one big upload is under way."""
+
+    SS = """#!/bin/sh
+# "ss", as far as ezproton reads it: a connection that has sent more each time, and someone else's.
+n=$(( $(cat "$HOME/ss-calls" 2>/dev/null || echo 0) + 1 )); echo $n >"$HOME/ss-calls"
+echo "ESTAB 0 0 10.0.0.1:5$((n / 3)) 1.2.3.4:443 users:((\\"proton-drive\\",pid=$(cat "$HOME/upload-pid"),fd=9)) bbr bytes_acked:$((n * 1000)) x"
+echo "ESTAB 0 0 10.0.0.1:99 1.2.3.4:443 users:((\\"other\\",pid=1,fd=9)) bbr bytes_acked:99999999 x"
+"""
+
+    def progress(self):
+        try:
+            return json.loads((self.state / "progress.json").read_text())
+        except FileNotFoundError:
+            return {}
+
+    def follow(self, what):
+        fake = self.tmp / "bin" / "ss"
+        fake.write_text(self.SS)
+        fake.chmod(0o755)
+        env = dict(self.env, FAKE_PD_UPLOAD_WAIT="4", EZPROTON_SENT_EVERY="0.3")
+        process = subprocess.Popen([str(EZPROTON), what], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        seen, status = [], None
+        while process.poll() is None:
+            now = self.progress()
+            if now.get("step") == "Uploading" and now not in seen:
+                seen.append(now)
+                if now["fraction"] and status is None:
+                    status = json.loads(self.ok("status", "--json").stdout)["service"]
+            time.sleep(0.05)
+        self.assertEqual(process.returncode, 0, process.communicate()[0])
+        process.stdout.close()
+        shares = [p["fraction"] for p in seen]
+        self.assertGreater(len(set(shares)), 2, seen)
+        self.assertEqual(shares, sorted(shares))
+        self.assertTrue(all(s <= 1 for s in shares))
+        self.assertEqual(seen[0]["path"], str(self.home / "Music"))
+        self.assertEqual((status["running"], status["progress"]["step"]), (False, "Uploading"))
+        self.assertEqual(self.progress(), {})
+        self.assertIsNone(json.loads(self.ok("status", "--json").stdout)["service"]["progress"])
+
+    def test_a_sync_can_be_followed(self):
+        self.sync("~/Music : /my-files/Music")
+        self.mkfile("Music/film", "x" * 20000)
+        self.follow("sync")
+        self.assertEqual(self.drive_read("/my-files/Music/film"), "x" * 20000)
+
+    def test_a_backup_can_be_followed(self):
+        self.backup("~/Music")
+        self.mkfile("Music/film", "x" * 20000)
+        self.follow("backup")
+
+    def test_a_killed_run_is_not_shown_as_running(self):
+        self.sync("~/Music : /my-files/Music")
+        self.mkfile("Music/a", "A")
+        self.state.mkdir(parents=True, exist_ok=True)
+        (self.state / "progress.json").write_text('{"step": "Uploading", "detail": "x", "fraction": 0.5}')
+        self.assertIsNone(json.loads(self.ok("status", "--json").stdout)["service"]["progress"])
+
+
 class TimeLeftTests(unittest.TestCase):
     """Time left weighs files and bytes together."""
 
@@ -1696,7 +1788,73 @@ class TimeLeftTests(unittest.TestCase):
 # --------------------------------------------------------------------------------------------
 
 
+class OddNameTests(EzTestCase):
+    """proton-drive reads the local paths it uploads as patterns."""
+
+    NAMES = ("a[1].txt", "a1.txt", "b{c,d}.txt", "bc.txt", "s*r.txt", "star.txt", "q?.txt", "qq.txt", "back\\s.txt",
+             "!bang", "(p|q)", "@(a)", "-dash", "[", "]", "**", "é[ö]", "a^b[^c]")
+
+    def check(self, folder):
+        for name in self.NAMES:
+            self.mkfile(f"{folder}/{name}", f"1 {name}")
+        self.ok("sync")
+        for name in self.NAMES:
+            self.mkfile(f"{folder}/{name}", f"second {name}")
+        self.mkfile(f"{folder}/new [x]/in [y]", "I")
+        self.ok("sync")
+        base = folder.replace("Music", "/my-files/Music", 1)
+        for name in self.NAMES:
+            self.assertEqual(self.drive_read(f"{base}/" + name.replace("\\", "\\\\")), f"second {name}", name)
+        self.assertEqual(self.drive_read(f"{base}/new [x]/in [y]"), "I")
+
+    def test_names_and_folders_with_special_characters_are_uploaded(self):
+        self.sync("~/Music : /my-files/Music")
+        self.mkfile("Music/[ABC-123] it's {a,b}/first", "F")
+        self.ok("sync")
+        self.check("Music/[ABC-123] it's {a,b}")
+
+    def test_editing_one_file_never_uploads_another(self):
+        self.sync("~/Music : /my-files/Music")
+        self.mkfile("Music/q?", "1")
+        self.mkfile("Music/qq", "1")
+        self.ok("sync")
+        self.mkfile("Music/q?", "22")
+        self.ok("sync")
+        self.assertEqual(self.drive_revisions("/my-files/Music/qq"), 1)
+        self.assertEqual(self.drive_read("/my-files/Music/q?"), "22")
+
+    def test_a_name_that_cannot_be_told_apart_is_reported_and_the_rest_goes_on(self):
+        self.sync("~/Music : /my-files/Music")
+        self.mkfile("Music/keep", "K")
+        self.ok("sync")
+        for name in ("x{1", "x-1", "other"):
+            self.mkfile(f"Music/{name}", name)
+        result = self.run_ez("sync")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("x{1", result.stdout)
+        self.assertEqual(self.drive_read("/my-files/Music/other"), "other")
+        self.assertEqual(self.drive_read("/my-files/Music/x-1"), "x-1")
+        self.assertFalse(self.drive_exists("/my-files/Music/x{1"))
+
+    def test_backup_of_a_folder_with_brackets(self):
+        self.backup("~/Docs [2026]")
+        self.mkfile("Docs [2026]/a[1]", "A")
+        self.ok("backup")
+        self.mkfile("Docs [2026]/a[1]", "BB")
+        self.ok("backup")
+        self.assertEqual(self.drive_read(f"{BACKUP_ROOT}/Docs [2026]/a[1]"), "BB")
+
+
 class UploadCheckTests(EzTestCase):
+    def test_an_edit_whose_upload_failed_is_uploaded_next_time(self):
+        self.sync("~/Music : /my-files/Music")
+        self.mkfile("Music/a.txt", "v1")
+        self.ok("sync")
+        self.mkfile("Music/a.txt", "version two")
+        self.assertEqual(self.run_ez("sync", env={"FAKE_PD_FAIL": "a.txt"}).returncode, 2)
+        self.ok("sync")
+        self.assertEqual(self.drive_read("/my-files/Music/a.txt"), "version two")
+
     def test_uploaded_folders_are_checked_under_one_line(self):
         self.sync("~/Music : /my-files/Music")
         for n in range(6):
@@ -2220,6 +2378,941 @@ class BackupMoveTests(MoveTestCase):
 # --------------------------------------------------------------------------------------------
 
 
+# --------------------------------------------------------------------------------------------
+# Rules, offloading and the service
+# --------------------------------------------------------------------------------------------
+
+
+DAY = 86400
+
+
+class RuleTestCase(MoveTestCase):
+    def setUp(self):
+        super().setUp()
+        self.sync("~/School : /my-files/School")
+        (self.home / "School").mkdir()
+        self.remote = "/my-files/School"
+
+    def rules(self, *lines):
+        self.write_config("rules", "\n".join(lines) + "\n")
+
+    def rule_lines(self):
+        path = self.config / "rules"
+        text = path.read_text() if path.exists() else ""
+        return [line for line in text.splitlines() if line and not line.startswith("#")]
+
+    def later(self, *args, days=0, **kwargs):
+        """Run ezproton as if this many days had passed."""
+        return self.ok(*args, env={"EZPROTON_CLOCK": str(days * DAY)}, **kwargs)
+
+    def placeholder(self, relative):
+        path = self.home / (relative + ".offloaded")
+        return json.loads(path.read_text()) if path.exists() else None
+
+    def record(self):
+        [path] = (self.state / "sync").glob("*.json")
+        return json.loads(path.read_text())["items"]
+
+    def status(self, *paths, env=None):
+        return json.loads(self.ok("status", "--json", *paths, env=env).stdout)
+
+    def assertQuiet(self, *args, **kwargs):
+        """A sync that has nothing to transfer, move or delete."""
+        self.clear_calls()
+        self.ok("sync", *args, **kwargs)
+        self.assertEqual(self.transfers() + self.move_calls() + self.calls_of("trash"), [])
+
+
+class RuleConfigTests(RuleTestCase):
+    def test_bad_rules_stop_a_run(self):
+        for line, words in (("~/School/a : sideways", "unknown mode"), ("School/a : upload", "absolute"),
+                            ("~/School/a : offload : soon", "isn't a time"), ("~/School/a : ignore : delete", "apply"),
+                            ("~/School/a", "expected")):
+            self.rules(line)
+            result = self.run_ez("sync")
+            self.assertEqual(result.returncode, 1, line)
+            self.assertIn(words, result.stdout + result.stderr)
+
+    def test_two_rules_for_one_path_and_rules_inside_an_ignored_folder_are_refused(self):
+        self.rules("~/School/a : upload", "~/School/a : download")
+        self.assertIn("two rules", self.run_ez("sync").stderr)
+        self.rules("~/School/a : ignore", "~/School/a/b : upload")
+        self.assertIn("which is ignored", self.run_ez("sync").stderr)
+
+    def test_mode_shows_sets_and_removes_rules_and_keeps_comments(self):
+        self.mkfile("School/a: b/f", "F")
+        self.rules("# mine", "~/School/other : upload")
+        self.assertIn("two-way", self.ok("mode", "School/a: b").stdout)
+        self.ok("mode", "School/a: b", "upload", "delete")
+        self.assertEqual(self.rule_lines(), ["~/School/other : upload", "~/School/a\\: b : upload : delete"])
+        self.assertIn("# mine", (self.config / "rules").read_text())
+        shown = self.ok("mode", "School/a: b/f").stdout
+        self.assertIn("upload, deletions too", shown)
+        self.assertIn("from ~/School/a: b", shown)
+        self.ok("mode", "School/a: b", "default")
+        self.assertEqual(self.rule_lines(), ["~/School/other : upload"])
+
+    def test_paths_that_do_not_exist_or_are_not_synced_are_refused(self):
+        self.mkfile("Other/f")
+        self.assertIn("doesn't exist", self.run_ez("offload", "School/nope").stderr)
+        self.assertIn("isn't inside a sync pair", self.run_ez("offload", "Other/f").stderr)
+        self.mkfile("School/f")
+        self.assertIn("isn't offloaded", self.run_ez("restore", "School/f").stderr)
+        self.assertEqual(self.rule_lines(), [])
+
+
+class ModeTests(RuleTestCase):
+    def test_upload_never_brings_anything_back(self):
+        self.rules("~/School/up : upload")
+        self.mkfile("School/up/mine", "1")
+        self.drive_put(f"{self.remote}/up/theirs", "T")
+        self.ok("sync")
+        self.assertEqual(self.drive_read(f"{self.remote}/up/mine"), "1")
+        self.assertIsNone(self.read("School/up/theirs"))
+        self.drive_put(f"{self.remote}/up/mine", "changed on Drive")
+        self.ok("sync")
+        self.assertEqual(self.read("School/up/mine"), "1")
+        self.mkfile("School/up/mine", "22")
+        self.ok("sync")
+        self.assertEqual(self.drive_read(f"{self.remote}/up/mine"), "22")
+        os.unlink(self.home / "School/up/mine")
+        self.assertQuiet()
+        self.assertEqual(self.drive_read(f"{self.remote}/up/mine"), "22")
+        self.assertIsNone(self.read("School/up/mine"))
+
+    def test_upload_with_delete_copies_deletions_but_only_of_what_was_here(self):
+        self.rules("~/School/up : upload : delete")
+        self.mkfile("School/up/mine", "1")
+        self.mkfile("School/up/stays", "1")
+        self.drive_put(f"{self.remote}/up/theirs", "T")
+        self.ok("sync")
+        os.unlink(self.home / "School/up/mine")
+        self.ok("sync")
+        self.assertEqual(self.drive_names(f"{self.remote}/up"), ["stays", "theirs"])
+
+    def test_download_never_sends_anything(self):
+        self.rules("~/School/down : download")
+        self.drive_put(f"{self.remote}/down/theirs", "T1")
+        self.mkfile("School/down/mine", "M")
+        self.ok("sync")
+        self.assertEqual(self.read("School/down/theirs"), "T1")
+        self.assertEqual(self.drive_names(f"{self.remote}/down"), ["theirs"])
+        os.unlink(self.home / "School/down/theirs")
+        self.ok("sync")
+        self.assertEqual(self.read("School/down/theirs"), "T1")
+        self.drive_trash(f"{self.remote}/down/theirs")
+        self.assertQuiet()
+        self.assertEqual(self.read("School/down/theirs"), "T1")
+
+    def test_download_keeps_a_copy_edited_here_when_drive_has_a_newer_one(self):
+        self.rules("~/School/down : download")
+        self.drive_put(f"{self.remote}/down/f", "v1")
+        self.ok("sync")
+        self.mkfile("School/down/f", "edited here")
+        self.assertQuiet()
+        self.drive_put(f"{self.remote}/down/f", "v2")
+        self.ok("sync")
+        self.assertEqual(self.read("School/down/f"), "v2")
+        [copy] = [n for n in self.local_names("School/down") if "conflict" in n]
+        self.assertEqual(self.read(f"School/down/{copy}"), "edited here")
+        self.assertEqual(self.drive_names(f"{self.remote}/down"), ["f"])
+
+    def test_download_with_delete_trashes_here_what_is_gone_from_drive(self):
+        self.rules("~/School/down : download : delete")
+        self.drive_put(f"{self.remote}/down/f", "1")
+        self.drive_put(f"{self.remote}/down/edited", "1")
+        self.mkfile("School/down/mine", "M")
+        self.ok("sync")
+        self.mkfile("School/down/edited", "new words")
+        self.drive_trash(f"{self.remote}/down/f")
+        self.drive_trash(f"{self.remote}/down/edited")
+        self.ok("sync")
+        self.assertEqual(self.local_names("School/down"), ["edited", "mine"])
+        self.assertIn("f", self.desktop_trash())
+
+    def test_one_way_folders_do_not_pass_on_moves_in_the_wrong_direction(self):
+        self.rules("~/School/up : upload", "~/School/down : download")
+        self.mkfile("School/up/a", "A")
+        self.drive_put(f"{self.remote}/down/b", "B")
+        self.ok("sync")
+        self.drive_move(f"{self.remote}/up/a", f"{self.remote}/up", "a2")
+        os.rename(self.home / "School/down/b", self.home / "School/down/b2")
+        self.ok("sync")
+        self.assertIn("a", self.local_names("School/up"))
+        self.assertEqual(self.drive_names(f"{self.remote}/down"), ["b"])
+        self.assertIn("b2", self.local_names("School/down"))
+
+    def test_ignored_folders_are_left_alone_on_both_sides(self):
+        self.mkfile("School/keep/vm/disk", "D")
+        self.mkfile("School/keep/f", "F")
+        self.ok("sync")
+        self.ok("mode", "School/keep/vm", "ignore")
+        self.mkfile("School/keep/vm/disk", "changed")
+        self.drive_put(f"{self.remote}/keep/vm/extra", "E")
+        self.clear_calls()
+        self.assertQuiet()
+        self.assertNotIn("vm", self.listed_folders())
+        # Deleting the folder around it on Drive doesn't take it along, nor the other way around.
+        self.drive_trash(f"{self.remote}/keep/f")
+        self.ok("sync")
+        self.assertEqual(self.read("School/keep/vm/disk"), "changed")
+        shutil.rmtree(self.home / "School/keep")
+        self.ok("sync")
+        self.assertEqual(self.drive_read(f"{self.remote}/keep/vm/disk"), "D")
+
+    def test_no_longer_ignoring_merges_without_deleting(self):
+        self.mkfile("School/vm/disk", "D")
+        self.ok("sync")
+        self.ok("mode", "School/vm", "ignore")
+        self.ok("sync")
+        os.unlink(self.home / "School/vm/disk")
+        self.mkfile("School/vm/new", "N")
+        self.ok("mode", "School/vm", "default")
+        self.ok("sync")
+        self.assertEqual(self.local_names("School/vm"), ["disk", "new"])
+        self.assertEqual(self.drive_names(f"{self.remote}/vm"), ["disk", "new"])
+
+    def test_changing_a_mode_never_turns_a_missing_file_into_a_deletion(self):
+        self.rules("~/School/up : upload")
+        self.mkfile("School/up/f", "F")
+        self.ok("sync")
+        os.unlink(self.home / "School/up/f")
+        self.ok("mode", "School/up", "default")
+        self.ok("sync")
+        self.assertEqual(self.read("School/up/f"), "F")
+        self.assertEqual(self.drive_trash_names(), [])
+
+
+class NestedModeTests(RuleTestCase):
+    def test_a_file_here_and_a_folder_on_drive_do_not_stop_the_rest(self):
+        self.mkfile("School/x/inside", "I")
+        self.mkfile("School/other", "O")
+        self.drive_put(f"{self.remote}/x", "a file")
+        result = self.run_ez("sync")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("rename one of them", result.stdout)
+        self.assertEqual(self.drive_read(f"{self.remote}/other"), "O")
+        self.assertEqual(self.read("School/x/inside"), "I")
+        self.assertEqual(self.drive_read(f"{self.remote}/x"), "a file")
+
+    def test_an_upload_folder_inside_a_download_one_that_is_not_on_drive(self):
+        self.mkfile("School/down/mine", "M")
+        self.mkfile("School/down/up/f", "F")
+        self.rules("~/School/down : download", "~/School/down/up : upload")
+        self.ok("sync")
+        self.assertEqual(self.drive_read(f"{self.remote}/down/up/f"), "F")
+        self.assertEqual(self.drive_names(f"{self.remote}/down"), ["up"])
+        self.assertQuiet()
+
+
+class OffloadTests(RuleTestCase):
+    def setUp(self):
+        super().setUp()
+        self.mkfile("School/Old/a.txt", "AAA", mtime=1_600_000_000)
+        self.mkfile("School/Old/deep/b.txt", "BBBB")
+        self.mkfile("School/Now/c.txt", "C")
+        self.ok("sync")
+
+    def test_files_stay_for_a_while_then_leave_a_placeholder(self):
+        self.ok("offload", "School/Old")
+        self.assertEqual(self.rule_lines(), ["~/School/Old : offload"])
+        self.later("sync", days=1)
+        self.assertEqual(self.read("School/Old/a.txt"), "AAA")
+        result = self.later("sync", days=4)
+        self.assertIn("2 offloaded", result.stdout)
+        self.assertEqual(self.local_names("School/Old"), ["a.txt.offloaded", "deep"])
+        self.assertEqual(self.local_names("School/Old/deep"), ["b.txt.offloaded"])
+        self.assertEqual(self.placeholder("School/Old/a.txt")["size"], 3)
+        self.assertEqual(int((self.home / "School/Old/a.txt.offloaded").stat().st_mtime), 1_600_000_000)
+        self.assertEqual(self.drive_read(f"{self.remote}/Old/a.txt"), "AAA")
+        self.assertEqual(self.drive_names(f"{self.remote}/Old"), ["a.txt", "deep"])
+        self.assertEqual(self.desktop_trash(), {})
+        self.assertQuiet(env={"EZPROTON_CLOCK": str(5 * DAY)})
+        self.assertQuiet("--full", env={"EZPROTON_CLOCK": str(5 * DAY)})
+        self.assertEqual(self.drive_trash_names(), [])
+
+    def test_now_frees_the_space_right_away(self):
+        self.ok("offload", "School/Old", "--now")
+        self.assertIsNone(self.read("School/Old/a.txt"))
+        self.assertIsNotNone(self.placeholder("School/Old/deep/b.txt"))
+        self.assertEqual(self.read("School/Now/c.txt"), "C")
+
+    def test_now_uploads_what_drive_does_not_have_yet_first(self):
+        self.mkfile("School/Old/new.txt", "NEW")
+        self.mkfile("School/Old/a.txt", "edited")
+        self.ok("offload", "School/Old", "--now")
+        self.assertEqual(self.drive_read(f"{self.remote}/Old/new.txt"), "NEW")
+        self.assertEqual(self.drive_read(f"{self.remote}/Old/a.txt"), "edited")
+        self.assertEqual(self.local_names("School/Old"), ["a.txt.offloaded", "deep", "new.txt.offloaded"])
+
+    def test_a_file_whose_upload_fails_stays(self):
+        self.mkfile("School/Old/new.txt", "NEW")
+        result = self.run_ez("offload", "School/Old", "--now", env={"FAKE_PD_FAIL": "new.txt"})
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(self.read("School/Old/new.txt"), "NEW")
+
+    def test_after_sets_how_long_files_stay(self):
+        self.ok("offload", "School/Old", "--after", "10d")
+        self.assertEqual(self.rule_lines(), ["~/School/Old : offload : 10d"])
+        self.later("sync", days=9)
+        self.assertEqual(self.read("School/Old/a.txt"), "AAA")
+        self.later("sync", days=11)
+        self.assertIsNone(self.read("School/Old/a.txt"))
+
+    def test_offload_after_setting(self):
+        self.settings("offload-after = 1d\n")
+        self.ok("offload", "School/Old")
+        self.later("sync", days=1.5)
+        self.assertIsNone(self.read("School/Old/a.txt"))
+
+    def test_a_single_file_can_be_offloaded(self):
+        self.ok("offload", "School/Now/c.txt", "--now")
+        self.assertEqual(self.local_names("School/Now"), ["c.txt.offloaded"])
+        self.assertQuiet()
+        self.ok("restore", "School/Now/c.txt.offloaded")
+        self.assertEqual(self.local_names("School/Now"), ["c.txt"])
+        self.assertEqual(self.rule_lines(), [])
+
+    def test_a_file_added_to_an_offloaded_folder_is_uploaded_and_leaves_later(self):
+        self.ok("offload", "School/Old", "--now")
+        self.ok("sync")
+        self.mkfile("School/Old/notes.txt", "N")
+        self.mkfile("School/Old/more/x.txt", "X")
+        self.ok("sync")
+        self.assertEqual(self.drive_read(f"{self.remote}/Old/notes.txt"), "N")
+        self.assertEqual(self.drive_read(f"{self.remote}/Old/more/x.txt"), "X")
+        self.assertEqual(self.read("School/Old/notes.txt"), "N")
+        self.later("sync", days=4)
+        self.assertIsNone(self.read("School/Old/notes.txt"))
+        self.assertIsNotNone(self.placeholder("School/Old/more/x.txt"))
+
+    def test_a_different_file_with_the_name_of_an_offloaded_one_keeps_both(self):
+        self.ok("offload", "School/Old", "--now")
+        self.mkfile("School/Old/a.txt", "something else")
+        self.clear_calls()
+        self.ok("sync")
+        self.assertEqual(self.calls_of("download"), [])
+        self.assertEqual(self.drive_read(f"{self.remote}/Old/a.txt"), "AAA")
+        [copy] = [n for n in self.drive_names(f"{self.remote}/Old") if "conflict" in n]
+        self.assertEqual(self.drive_read(f"{self.remote}/Old/{copy}"), "something else")
+        self.assertIsNotNone(self.placeholder("School/Old/a.txt"))
+
+    def test_deleting_here_never_deletes_an_offloaded_file_from_drive(self):
+        self.ok("offload", "School/Old")
+        self.ok("sync")
+        os.unlink(self.home / "School/Old/a.txt")            # not offloaded yet
+        self.ok("sync")
+        self.assertIsNotNone(self.placeholder("School/Old/a.txt"))
+        shutil.rmtree(self.home / "School/Old")
+        self.ok("sync")
+        self.ok("sync", "--full")
+        self.assertEqual(self.drive_read(f"{self.remote}/Old/a.txt"), "AAA")
+        self.assertEqual(self.drive_read(f"{self.remote}/Old/deep/b.txt"), "BBBB")
+        self.assertEqual(self.drive_trash_names(), [])
+        self.assertIsNotNone(self.placeholder("School/Old/deep/b.txt"))
+
+    def test_deleting_the_folder_around_an_offloaded_one_keeps_it(self):
+        self.ok("offload", "School/Old/deep", "--now")
+        shutil.rmtree(self.home / "School/Old")
+        self.ok("sync")
+        self.assertEqual(self.drive_names(f"{self.remote}/Old"), ["deep"])
+        self.assertEqual(self.drive_read(f"{self.remote}/Old/deep/b.txt"), "BBBB")
+
+    def test_offloaded_folders_are_not_listed_every_time(self):
+        self.ok("offload", "School/Old", "--now")
+        self.ok("sync")
+        self.clear_calls()
+        self.ok("sync")
+        self.assertNotIn("Old", self.listed_folders())
+        self.assertNotIn("deep", self.listed_folders())
+        self.drive_put(f"{self.remote}/Old/fresh.txt", "from my phone")
+        self.ok("sync", "--full")
+        self.assertIsNotNone(self.placeholder("School/Old/fresh.txt"))
+        self.assertIsNone(self.read("School/Old/fresh.txt"))
+        self.drive_trash(f"{self.remote}/Old/fresh.txt")
+        self.later("sync", days=8)
+        self.assertIsNone(self.placeholder("School/Old/fresh.txt"))
+
+    def test_an_offloaded_folder_deleted_on_drive_goes_to_the_desktop_trash(self):
+        self.ok("offload", "School/Old", "--now")
+        self.ok("sync")
+        self.drive_trash(f"{self.remote}/Old")
+        self.ok("sync")
+        self.assertEqual(self.local_names("School"), ["Now"])
+        self.assertFalse(self.drive_exists(f"{self.remote}/Old"))
+
+    def test_renaming_an_offloaded_folder_renames_it_on_drive_and_its_rule(self):
+        self.ok("offload", "School/Old", "--now")
+        self.ok("sync")
+        os.rename(self.home / "School/Old", self.home / "School/Ancient")
+        self.clear_calls()
+        self.ok("sync")
+        self.assertEqual(self.transfers(), [])
+        self.assertEqual(self.rule_lines(), ["~/School/Ancient : offload"])
+        self.assertEqual(self.drive_read(f"{self.remote}/Ancient/deep/b.txt"), "BBBB")
+        self.assertEqual(self.local_names("School/Ancient"), ["a.txt.offloaded", "deep"])
+        self.assertQuiet("--full")
+
+    def test_an_offloaded_folder_renamed_on_drive_is_renamed_here(self):
+        self.ok("offload", "School/Old", "--now")
+        self.ok("sync")
+        self.drive_move(f"{self.remote}/Old", self.remote, "Ancient")
+        self.clear_calls()
+        self.ok("sync")
+        self.assertEqual(self.transfers(), [])
+        self.assertEqual(self.local_names("School/Ancient"), ["a.txt.offloaded", "deep"])
+        self.assertQuiet("--full")
+        self.assertEqual(self.rule_lines(), ["~/School/Ancient : offload"])
+
+    def test_a_moved_or_deleted_placeholder_does_no_harm(self):
+        self.ok("offload", "School/Old", "--now")
+        os.rename(self.home / "School/Old/a.txt.offloaded", self.home / "School/Now/a.txt.offloaded")
+        os.unlink(self.home / "School/Old/deep/b.txt.offloaded")
+        self.ok("sync", "--full")
+        self.assertEqual(self.local_names("School/Now"), ["c.txt"])
+        self.assertIsNotNone(self.placeholder("School/Old/a.txt"))
+        self.assertIsNotNone(self.placeholder("School/Old/deep/b.txt"))
+        self.assertEqual(self.drive_names(f"{self.remote}/Now"), ["c.txt"])
+
+    def test_a_real_file_called_offloaded_is_synced_like_any_other(self):
+        self.mkfile("School/Now/list.offloaded", "my own file")
+        self.ok("sync")
+        self.assertEqual(self.drive_read(f"{self.remote}/Now/list.offloaded"), "my own file")
+
+    def test_a_placeholder_never_replaces_a_file_in_its_way(self):
+        self.mkfile("School/Old/a.txt.offloaded", "my own file")
+        result = self.run_ez("offload", "School/Old/a.txt", "--now")
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(self.read("School/Old/a.txt.offloaded"), "my own file")
+        self.assertEqual(self.read("School/Old/a.txt"), "AAA")
+
+    def test_a_file_open_in_a_program_stays(self):
+        with open(self.home / "School/Old/a.txt"):
+            result = self.ok("offload", "School/Old", "--now")
+        self.assertIn("1 open in a program", result.stdout)
+        self.assertEqual(self.read("School/Old/a.txt"), "AAA")
+        self.assertIsNone(self.read("School/Old/deep/b.txt"))
+        self.ok("sync")
+        self.assertIsNone(self.read("School/Old/a.txt"))
+
+    def test_a_file_that_differs_from_drive_stays_even_with_the_same_size_and_date(self):
+        info = (self.home / "School/Old/a.txt").stat()
+        (self.home / "School/Old/a.txt").write_text("XXX")
+        os.utime(self.home / "School/Old/a.txt", ns=(info.st_atime_ns, info.st_mtime_ns))
+        result = self.run_ez("offload", "School/Old", "--now")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("doesn't match the copy on Drive", result.stdout)
+        self.assertEqual(self.read("School/Old/a.txt"), "XXX")
+
+    def test_a_file_deleted_on_drive_just_before_stays(self):
+        # The Drive copy goes away after planning: the hook trashes it on the second listing of Old.
+        hook = (f'[ "$2" = list ] || exit 0; n=$(cat "{self.tmp}/n" 2>/dev/null || echo 0); n=$((n+1)); echo $n >"{self.tmp}/n"; '
+                f'[ $n = 4 ] && {sys.executable} - <<"END"\nimport sys; sys.path.insert(0, "{HERE}")\n'
+                f'from test_ezproton import FakeDrive\nwith FakeDrive("{self.drive_root}") as d:\n'
+                f'    d.trash(d.resolve_live("{self.remote}/Old/a.txt"))\nEND\ntrue')
+        result = self.run_ez("offload", "School/Old/a.txt", "--now", env={"FAKE_PD_HOOK": hook.replace("= 4", "= 3")})
+        self.assertEqual(self.read("School/Old/a.txt"), "AAA", result.stdout + result.stderr)
+        self.assertEqual(result.returncode, 2)
+
+    def test_losing_every_record_never_deletes(self):
+        self.ok("offload", "School/Old", "--now")
+        shutil.rmtree(self.state)
+        self.ok("sync")
+        self.assertEqual(self.drive_trash_names(), [])
+        self.assertIsNone(self.read("School/Old/a.txt"))
+        (self.config / "rules").unlink()
+        self.ok("sync")
+        self.assertEqual(self.drive_trash_names(), [])
+        self.assertEqual(self.read("School/Old/a.txt"), "AAA")
+        self.assertEqual(self.local_names("School/Old"), ["a.txt", "deep"])
+
+    def test_removing_the_rule_by_hand_brings_files_back(self):
+        self.ok("offload", "School/Old", "--now")
+        self.ok("sync")
+        self.rules("")
+        self.ok("sync")
+        self.assertEqual(self.read("School/Old/a.txt"), "AAA")
+        self.assertEqual(self.local_names("School/Old/deep"), ["b.txt"])
+        self.assertQuiet()
+
+    def test_undo_after_offloading_says_how_to_get_files_back_and_stays_safe(self):
+        self.ok("offload", "School/Old", "--now")
+        result = self.run_ez("undo", "last", "--yes")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("ezproton restore", result.stdout)
+        self.assertNotIn("Old/a.txt", self.record())
+        self.rules("")
+        self.ok("sync")
+        self.assertEqual(self.drive_trash_names(), [])
+        self.assertEqual(self.read("School/Old/a.txt"), "AAA")
+
+    def test_preview_changes_nothing(self):
+        self.ok("offload", "School/Old")
+        result = self.later("preview", "--list", days=4)
+        self.assertIn("free on this computer", result.stdout)
+        self.assertEqual(self.read("School/Old/a.txt"), "AAA")
+
+
+class RestoreTests(RuleTestCase):
+    def setUp(self):
+        super().setUp()
+        self.mkfile("School/Old/a.txt", "AAA")
+        self.mkfile("School/Old/deep/b.txt", "BBBB")
+        self.ok("sync")
+        self.ok("offload", "School/Old", "--now")
+        self.ok("sync")
+
+    def test_restore_for_good(self):
+        self.ok("restore", "School/Old")
+        self.assertEqual(self.rule_lines(), [])
+        self.assertEqual(self.local_names("School/Old"), ["a.txt", "deep"])
+        self.assertEqual(self.read("School/Old/deep/b.txt"), "BBBB")
+        self.assertQuiet(env={"EZPROTON_CLOCK": str(60 * DAY)})
+        self.assertEqual(self.read("School/Old/a.txt"), "AAA")
+
+    def test_restoring_one_file_leaves_the_rest_offloaded(self):
+        self.ok("restore", "School/Old/a.txt")
+        self.assertEqual(sorted(self.rule_lines()), ["~/School/Old : offload", "~/School/Old/a.txt : two-way"])
+        self.assertEqual(self.local_names("School/Old"), ["a.txt", "deep"])
+        self.assertIsNotNone(self.placeholder("School/Old/deep/b.txt"))
+        self.later("sync", days=30)
+        self.assertEqual(self.read("School/Old/a.txt"), "AAA")
+        self.ok("offload", "School/Old/a.txt", "--now")
+        self.assertEqual(self.rule_lines(), ["~/School/Old : offload"])
+        self.assertIsNone(self.read("School/Old/a.txt"))
+
+    def test_restoring_a_folder_includes_offloaded_folders_inside(self):
+        self.ok("restore", "School/Old")
+        self.ok("offload", "School/Old/deep", "--now")
+        self.ok("restore", "School")
+        self.assertEqual(self.rule_lines(), [])
+        self.assertEqual(self.read("School/Old/deep/b.txt"), "BBBB")
+
+    def test_restore_for_a_while(self):
+        self.ok("restore", "School/Old/a.txt.offloaded", "--for", "7d")
+        self.assertEqual(self.rule_lines(), ["~/School/Old : offload"])
+        self.assertEqual(self.local_names("School/Old"), ["a.txt", "deep"])
+        self.later("sync", days=6)
+        self.assertEqual(self.read("School/Old/a.txt"), "AAA")
+        self.later("sync", days=8)
+        self.assertEqual(self.local_names("School/Old"), ["a.txt.offloaded", "deep"])
+
+    def test_edits_made_meanwhile_are_uploaded_before_it_leaves_again(self):
+        self.ok("restore", "School/Old", "--for", "24h")
+        self.mkfile("School/Old/a.txt", "edited while here")
+        self.later("sync", days=5)
+        self.assertEqual(self.drive_read(f"{self.remote}/Old/a.txt"), "edited while here")
+        self.later("sync", days=5)
+        self.assertIsNone(self.read("School/Old/a.txt"))
+        self.assertEqual(self.drive_read(f"{self.remote}/Old/a.txt"), "edited while here")
+
+    def test_a_file_deleted_while_it_was_here_is_not_fetched_again(self):
+        self.ok("restore", "School/Old/a.txt", "--for", "7d")
+        os.unlink(self.home / "School/Old/a.txt")
+        self.ok("sync")
+        self.assertIsNone(self.read("School/Old/a.txt"))
+        self.assertIsNotNone(self.placeholder("School/Old/a.txt"))
+        self.assertEqual(self.drive_read(f"{self.remote}/Old/a.txt"), "AAA")
+
+    def test_offload_now_ends_a_temporary_download(self):
+        self.ok("restore", "School/Old/a.txt", "--for", "30d")
+        self.ok("offload", "School/Old", "--now")
+        self.assertIsNone(self.read("School/Old/a.txt"))
+
+    def test_a_download_that_does_not_fit_is_not_started(self):
+        result = self.run_ez("restore", "School/Old", "--for", "7d", env={"EZPROTON_KEEP_FREE": str(10 ** 18)})
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("not enough disk space", result.stdout)
+        self.assertEqual(self.local_names("School/Old"), ["a.txt.offloaded", "deep"])
+        self.ok("sync")   # there's room now
+        self.assertEqual(self.read("School/Old/a.txt"), "AAA")
+
+    def test_bad_times_are_refused(self):
+        for args in (("restore", "School/Old", "--for", "soon"), ("offload", "School/Old", "--after"),
+                     ("offload", "School/Old", "--now", "--after", "3d"), ("sync", "--for", "3d")):
+            self.assertEqual(self.run_ez(*args).returncode, 1, args)
+
+
+class PartialSyncTests(RuleTestCase):
+    def setUp(self):
+        super().setUp()
+        for name in ("a", "b"):
+            self.mkfile(f"School/{name}/f", name)
+        self.ok("sync")
+        self.clear_calls()
+
+    def test_a_path_inside_a_pair_syncs_only_that_part(self):
+        self.mkfile("School/a/new", "N")
+        self.mkfile("School/b/new", "N")
+        self.ok("sync", "School/a")
+        self.assertEqual(self.drive_names(f"{self.remote}/a"), ["f", "new"])
+        self.assertEqual(self.drive_names(f"{self.remote}/b"), ["f"])
+        self.assertNotIn("b", self.listed_folders())
+        self.ok("sync")
+        self.assertEqual(self.drive_names(f"{self.remote}/b"), ["f", "new"])
+
+    def test_it_deletes_and_moves_nothing(self):
+        os.unlink(self.home / "School/a/f")
+        self.drive_trash(f"{self.remote}/b/f")
+        self.ok("sync", "School/a", "School/b")
+        self.assertEqual(self.drive_read(f"{self.remote}/a/f"), "a")
+        self.assertEqual(self.read("School/b/f"), "b")
+        self.ok("sync")
+        self.assertFalse(self.drive_exists(f"{self.remote}/a/f"))
+        self.assertIsNone(self.read("School/b/f"))
+
+    def test_a_file_moved_into_that_part_waits_for_the_full_sync(self):
+        os.rename(self.home / "School/b/f", self.home / "School/a/moved")
+        self.ok("sync", "School/a")
+        self.assertEqual(self.transfers(), [])
+        self.ok("sync")
+        self.assertEqual(self.transfers(), [])
+        self.assertEqual(self.drive_names(f"{self.remote}/a"), ["f", "moved"])
+        self.assertEqual(self.drive_names(f"{self.remote}/b"), [])
+
+    def changed(self, *rels, code=0):
+        path = self.tmp / "changed.json"
+        path.write_text(json.dumps({str(self.home / "School"): list(rels)}))
+        result = self.run_ez("sync", env={"EZPROTON_CHANGED": str(path), "EZPROTON_SERVICE": "1"})
+        self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+        return result
+
+    def test_changed_folders_copy_edits_moves_and_deletions_made_here(self):
+        self.mkfile("School/a/new/x/y", "Y")
+        os.unlink(self.home / "School/b/f")
+        self.changed("a", "a/new", "b")
+        self.assertEqual(self.drive_read(f"{self.remote}/a/new/x/y"), "Y")
+        self.assertEqual(self.drive_names(f"{self.remote}/b"), [])
+        os.rename(self.home / "School/a", self.home / "School/z")
+        self.clear_calls()
+        self.changed("")
+        self.assertEqual(self.transfers(), [])
+        self.assertEqual(self.drive_names(self.remote), ["b", "z"])
+        self.assertQuiet()
+
+    def test_changed_folders_never_delete_here(self):
+        self.drive_move(f"{self.remote}/a/f", f"{self.remote}/b", "from-a")
+        self.drive_put(f"{self.remote}/a/big/one", "1")
+        self.changed("a")
+        self.assertEqual(self.local_names("School/a"), ["f"])
+        self.ok("sync")
+        self.assertEqual(self.local_names("School/a"), ["big"])
+        self.assertEqual(self.local_names("School/b"), ["f", "from-a"])
+
+    def test_an_edit_in_a_folder_that_is_gone_from_drive_is_kept(self):
+        self.drive_trash(f"{self.remote}/a")
+        self.mkfile("School/a/f", "edited")
+        self.changed("a")
+        self.assertEqual(self.drive_read(f"{self.remote}/a/f"), "edited")
+
+    def test_runs_with_nothing_to_do_leave_the_last_record_alone(self):
+        self.mkfile("School/a/new", "N")
+        self.changed("a")
+        self.changed("a")
+        self.assertIn("1 file uploaded", self.ok("last").stdout)
+        self.ok("undo", "last", "--yes")
+        self.assertEqual(self.drive_names(f"{self.remote}/a"), ["f"])
+
+
+class RandomTests(RuleTestCase):
+    """Random changes on both sides, random rules, random kinds of sync: whatever happens, no
+    content may disappear. EZPROTON_RANDOM=50 tries more seeds."""
+
+    FOLDERS = ("", "a", "a/in", "b", "b/in", "c")
+
+    def contents(self):
+        """(contents here, in the desktop trash, live on Drive, anywhere on Drive)"""
+        here = {p.read_text() for p in (self.home / "School").rglob("*")
+                if p.is_file() and not (p.name.endswith(".offloaded") and "ezproton" in p.read_text())}
+        trash = {p.read_text() for p in (self.trash / "files").rglob("*") if p.is_file()}
+        with self.drive() as d:
+            files = [n for n in d.nodes() if n["type"] == "file"]
+            live = {d.content(n).decode() for n in files if d.is_live(n)}
+            ever = {(d.root / "blobs" / r["sha1"]).read_text() for n in files for r in n["revisions"]}
+        return here, trash, live, ever
+
+    def offloaded(self):
+        """Contents on Drive in places that are offloaded."""
+        modes = {}
+        for line in self.rule_lines():
+            path, mode = line.split(" : ")[:2]
+            modes[path.replace("~/School", self.remote)] = mode
+        found = set()
+        with self.drive() as d:
+            for node in d.nodes():
+                if node["type"] == "file" and d.is_live(node):
+                    path = d.path_of(node)
+                    while path not in modes and path != "/":
+                        path = os.path.dirname(path)
+                    if modes.get(path) == "offload":
+                        found.add(d.content(node).decode())
+        return found
+
+    def play(self, seed):
+        pick = random.Random(seed)
+        school, day, log = self.home / "School", 0, []
+        serial = iter(range(10 ** 6))
+
+        def content():
+            return f"{seed}-{next(serial)}" + "." * pick.randint(0, 9)
+
+        def local(kind):
+            found = [p for p in school.rglob("*") if p.is_dir() == (kind == "dir")]
+            return pick.choice(sorted(found)) if found else None
+
+        def on_drive(kind):
+            with self.drive() as d:
+                root = d.resolve_live(self.remote)
+                found = [d.path_of(n) for n in (d.descendants(root) if root else []) if n["type"] == kind and d.is_live(n)]
+            return pick.choice(sorted(found)) if found else None
+
+        def change():
+            what = pick.choice(("write", "write", "edit", "delete", "rename", "rmdir", "mvdir", "put", "put", "revise",
+                                "trash", "trashdir", "dmove", "dmovedir", "rule", "rule", "offload", "restore"))
+            name = f"{pick.choice('mnopq')}{pick.randint(1, 3)}"
+            folder = pick.choice(self.FOLDERS)
+            path = None
+            if what == "write":
+                path = school / folder / name
+                if not path.exists() and not any(p.is_file() for p in path.parents if p != school and school in p.parents):
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(content())
+            elif what in ("edit", "delete", "rename"):
+                path = local("file")
+                if path and what == "edit" and not path.name.endswith(".offloaded"):
+                    path.write_text(content())
+                elif path and what == "delete":
+                    path.unlink()
+                elif path and what == "rename" and (school / folder).is_dir() and not (school / folder / path.name).exists():
+                    os.rename(path, school / folder / path.name)
+            elif what in ("rmdir", "mvdir"):
+                path = local("dir")
+                if path and what == "rmdir":
+                    shutil.rmtree(path)
+                elif path and not (school / name).exists():
+                    os.rename(path, school / name)
+            elif what == "put":
+                path = f"{self.remote}/{folder}/{name}".replace("//", "/")
+                with self.drive() as d:
+                    node = d.resolve_live(path)
+                if node is None:
+                    self.drive_put(path, content())
+            elif what in ("revise", "trash", "dmove"):
+                path = on_drive("file")
+                if path and what == "revise":
+                    self.drive_put(path, content())
+                elif path and what == "trash":
+                    self.drive_trash(path)
+                elif path and not self.drive_exists(f"{self.remote}/{name}"):
+                    self.drive_move(path, self.remote, name)
+            elif what in ("trashdir", "dmovedir"):
+                path = on_drive("folder")
+                if path and what == "trashdir":
+                    self.drive_trash(path)
+                elif path and not self.drive_exists(f"{self.remote}/{name}"):
+                    self.drive_move(path, self.remote, name)
+            else:
+                path = local(pick.choice(("dir", "dir", "file")))
+                if path and what == "rule":
+                    what = pick.choice((("upload",), ("upload", "delete"), ("download",), ("download", "delete"),
+                                        ("ignore",), ("two-way",), ("default",)))
+                    self.run_ez("mode", str(path), *what)
+                elif path and what == "offload":
+                    self.run_ez("offload", str(path))
+                elif path:
+                    run("restore", str(path), *pick.choice(((), ("--for", "2d"))))
+            log.append(f"{what} {path} {folder}/{name}")
+
+        def run(*args, **env):
+            before_here, before_trash, before_live, _ = self.contents()
+            offloaded = self.offloaded() - before_here
+            result = self.run_ez(*args, env=dict(env, EZPROTON_CLOCK=str(day * DAY)))
+            log.append(f"{args} -> {result.returncode} {result.stdout.strip()} {result.stderr.strip()[-300:]}")
+            story = f"seed {seed}:\n" + "\n".join(log[-25:])
+            self.assertIn(result.returncode, (0, 1, 2), story)
+            self.assertNotIn("unexpected", result.stderr, story)
+            here, trash, live, ever = self.contents()
+            self.assertEqual((before_here | before_trash) - here - trash - live, set(), "lost from here; " + story)
+            self.assertEqual(before_live - ever, set(), "lost from Drive; " + story)
+            with self.drive() as d:   # in a live file, if only as an older version
+                kept = {(d.root / "blobs" / r["sha1"]).read_text() for n in d.nodes() if d.is_live(n) for r in n["revisions"]}
+            self.assertEqual(offloaded - kept, set(), "offloaded, but trashed on Drive; " + story)
+            with self.drive() as d:
+                self.assertFalse([n for n in d.nodes() if n["name"].endswith(".offloaded")], "a placeholder on Drive; " + story)
+            return result
+
+        for _ in range(14):
+            for _ in range(pick.randint(1, 4)):
+                change()
+            day += pick.choice((0, 0, 1, 4, 9))
+            how = pick.choice(("sync", "sync", "full", "part", "changed", "now"))
+            part = local("dir")
+            if how == "part" and part:
+                run("sync", str(part))
+            elif how == "now" and part:
+                run("offload", str(part), "--now")
+            elif how == "changed":
+                folders = [str(p.relative_to(school)) for p in school.rglob("*") if p.is_dir()] + [""]
+                (self.tmp / "changed.json").write_text(json.dumps({str(school): pick.sample(folders, len(folders) // 2 + 1)}))
+                run("sync", "--yes", EZPROTON_CHANGED=str(self.tmp / "changed.json"), EZPROTON_SERVICE="1")
+            else:
+                run("sync", "--yes", *(["--full"] if how == "full" else []))
+        # Left alone, it comes to rest.
+        for _ in range(3):
+            run("sync", "--yes", "--full")
+        self.clear_calls()
+        run("sync", "--yes", "--full")
+        self.assertEqual(self.transfers() + self.move_calls() + self.calls_of("trash"), [], f"seed {seed}:\n" + "\n".join(log))
+
+    def test_nothing_is_ever_lost(self):
+        seeds = os.environ.get("EZPROTON_RANDOM") or "2"
+        for seed in range(int(seeds)) if ":" not in seeds else range(*map(int, seeds.split(":"))):
+            with self.subTest(seed=seed):
+                self.play(seed)
+            self.tearDown()
+            self.setUp()
+
+
+class StatusTests(RuleTestCase):
+    def test_status_of_everything_and_of_one_path(self):
+        self.mkfile("School/Old/a.txt", "AAA")
+        self.mkfile("School/Soon/b.txt", "BB")
+        self.mkfile("School/vm/disk", "D")
+        self.ok("sync")
+        self.ok("offload", "School/Old", "--now")
+        self.ok("offload", "School/Soon")
+        self.ok("mode", "School/vm", "ignore")
+        self.mkfile("School/new.txt", "N")
+        self.clear_calls()
+        status = self.status()
+        self.assertEqual(self.calls(), [])
+        [pair] = status["paths"]
+        self.assertEqual((pair["status"], pair["waiting_files"], pair["offloaded_files"], pair["files"]),
+                         ("waiting", 1, 1, 2))
+        self.assertEqual({os.path.basename(r["path"]): r["status"] for r in pair["rules"]},
+                         {"Old": "offloaded", "Soon": "leaving", "vm": "ignored"})
+        self.assertFalse(status["service"]["running"])
+        [one] = self.status("School/Old/a.txt.offloaded")["paths"]
+        self.assertEqual((one["path"], one["status"], one["offloaded_bytes"], one["mode"]),
+                         (str(self.home / "School/Old/a.txt"), "offloaded", 3, "offload"))
+        text = self.ok("status").stdout
+        self.assertIn("1 on Drive only, 3 B", text)
+        self.assertIn("the first in 3 days", text)
+
+
+class ServiceTests(RuleTestCase):
+    def setUp(self):
+        super().setUp()
+        self.env["EZPROTON_SETTLE"] = "0.3"
+        self.mkfile("School/a/f", "F")
+        self.mkfile("School/Old/o", "O")
+        self.ok("sync")
+        self.service = None
+
+    def tearDown(self):
+        self.stop()
+        super().tearDown()
+
+    def start(self, **env):
+        self.service = subprocess.Popen([sys.executable, str(EZPROTON), "service"], env=dict(self.env, **env),
+                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.wait(lambda: (self.service_state() or {}).get("last_ok"), "the first full sync")
+        self.wait(lambda: self.service_state()["state"] != "syncing", "the service to be idle")
+
+    def stop(self):
+        if self.service:
+            self.service.terminate()
+            out, _ = self.service.communicate(timeout=30)
+            code, self.service = self.service.returncode, None
+            return code, out
+
+    def service_state(self):
+        try:
+            return json.loads((self.state / "service.json").read_text())
+        except (OSError, ValueError):
+            return None
+
+    def wait(self, check, what, timeout=30):
+        end = time.time() + timeout
+        while time.time() < end:
+            if check():
+                return
+            time.sleep(0.1)
+        log = self.state / "service.log"
+        self.fail(f"waited too long for {what}: {self.service_state()}\n{log.read_text() if log.exists() else ''}")
+
+    def test_changes_here_are_synced_by_themselves(self):
+        self.start()
+        self.mkfile("School/a/new", "N")
+        self.mkfile("School/b/c/d", "D")
+        self.wait(lambda: self.drive_read(f"{self.remote}/a/new") == "N", "a new file")
+        self.wait(lambda: self.drive_read(f"{self.remote}/b/c/d") == "D", "a new folder")
+        self.mkfile("School/b/c/e", "E")
+        self.wait(lambda: self.drive_read(f"{self.remote}/b/c/e") == "E", "a file in the new folder")
+        os.rename(self.home / "School/b", self.home / "School/z")
+        self.wait(lambda: self.drive_exists(f"{self.remote}/z/c/e"), "a rename")
+        self.mkfile("School/z/c/g", "G")
+        self.wait(lambda: self.drive_read(f"{self.remote}/z/c/g") == "G", "a file in the renamed folder")
+        os.unlink(self.home / "School/a/new")
+        self.wait(lambda: not self.drive_exists(f"{self.remote}/a/new"), "a deletion")
+        self.assertEqual(self.stop()[0], 0)
+        self.assertEqual(self.service_state()["state"], "off")
+
+    def test_offload_and_restore_are_handed_over(self):
+        self.start()
+        result = self.ok("offload", "School/Old", "--now")
+        self.assertIn("The service is on it", result.stdout)
+        self.wait(lambda: self.local_names("School/Old") == ["o.offloaded"], "offloading")
+        self.ok("restore", "School/Old/o.offloaded", "--for", "24h")
+        self.wait(lambda: self.local_names("School/Old") == ["o"], "restoring")
+        self.assertTrue(self.status()["service"]["running"])
+
+    def test_paused_it_only_does_what_is_asked(self):
+        self.start()
+        self.ok("pause")
+        self.wait(lambda: self.service_state()["state"] == "paused", "the pause")
+        self.mkfile("School/a/new", "N")
+        self.ok("offload", "School/Old", "--now")
+        self.wait(lambda: self.local_names("School/Old") == ["o.offloaded"], "offloading")
+        time.sleep(1)
+        self.assertFalse(self.drive_exists(f"{self.remote}/a/new"))
+        self.ok("resume")
+        self.wait(lambda: self.drive_exists(f"{self.remote}/a/new"), "the waiting file")
+
+    def test_too_many_deletions_wait_for_you(self):
+        self.settings("delete-limit = 1\n")
+        for name in "xyz":
+            self.mkfile(f"School/many/{name}", name)
+        self.ok("sync")
+        self.start()
+        for name in "xyz":
+            os.unlink(self.home / f"School/many/{name}")
+        self.wait(lambda: "would delete" in self.service_state()["message"], "the warning")
+        self.assertEqual(self.drive_names(f"{self.remote}/many"), ["x", "y", "z"])
+
+    def test_a_request_goes_before_a_long_check(self):
+        self.ok("offload", "School/Old", "--now")
+        self.ok("sync")
+        self.service = subprocess.Popen([sys.executable, str(EZPROTON), "service"],
+                                        env=dict(self.env, FAKE_PD_LIST_DELAY="2", EZPROTON_LIST_WORKERS="1"),
+                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.wait(lambda: json.loads((self.state / "progress.json").read_text()).get("step"), "the check to start")
+        self.ok("restore", "School/Old")
+        self.wait(lambda: self.read("School/Old/o") == "O", "restoring")
+        self.wait(lambda: self.service_state()["last_ok"], "the check, started again")
+
+    def test_one_service_at_a_time_and_errors_are_shown(self):
+        self.start()
+        self.assertIn("already running", self.run_ez("service").stderr)
+        self.stop()
+        self.service = subprocess.Popen([sys.executable, str(EZPROTON), "service"], env=dict(self.env, FAKE_PD_OFFLINE="1"),
+                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.wait(lambda: self.service_state()["state"] == "attention", "the problem to show")
+        self.clear_calls()
+        time.sleep(1.5)
+        self.assertEqual(self.calls(), [])   # it waits before trying again
+
+
 class ReadmeTests(EzTestCase):
     def readme(self):
         return (HERE.parent / "README.md").read_text()
@@ -2634,6 +3727,13 @@ def fake_list(d, args, options, as_json):
             print(f"Node not found: {path}", file=sys.stderr)
             return 1
         items = d.children(node)
+    # A listing that's cut off, or silently leaves something out.
+    broken = Path.home() / "break-listings"
+    if broken.exists() and int(broken.read_text()) > 0:
+        broken.write_text(str(int(broken.read_text()) - 1))
+        print(json.dumps([d.to_json(n) for n in items])[:-5])
+        return 0
+    items = [n for n in items if n["name"] != os.environ.get("FAKE_PD_LIST_OMITS")]
     if as_json:
         print(json.dumps([d.to_json(n) for n in items]))
     else:
@@ -2654,8 +3754,34 @@ def fake_create_folder(d, args, options, as_json):
     return 0
 
 
+def fake_glob(pattern):
+    """What a local path given to upload matches, as in proton-drive 0.9.0 (Bun's fs.glob)."""
+    braces = re.search(r"\{([^{}]*,[^{}]*)\}", pattern)
+    if braces:
+        return [p for part in braces[1].split(",") for p in fake_glob(pattern[:braces.start()] + part + pattern[braces.end():])]
+    if "\\" in pattern:
+        return []
+    found = ["/"] if pattern.startswith("/") else ["."]
+    for part in pattern.strip("/").split("/"):
+        if part != ".":
+            found = [os.path.join(f, n) for f in found if os.path.isdir(f) for n in sorted(os.listdir(f))
+                     if fnmatch.fnmatchcase(n, part)]
+    return found
+
+
 def fake_upload(d, args, options, as_json):
-    *sources, target = args
+    if os.environ.get("FAKE_PD_UPLOAD_WAIT"):
+        (Path.home() / "upload-pid").write_text(str(os.getpid()))
+        time.sleep(float(os.environ["FAKE_PD_UPLOAD_WAIT"]))
+    *patterns, target = args
+    sources = []
+    for pattern in patterns:
+        matches = fake_glob(pattern)
+        if not matches:
+            print(f"Transfer summary:\n  Uploaded: 0 items (0 B)")
+            print(f"No paths matched: {pattern}", file=sys.stderr)
+            return 1
+        sources += matches
     parent = d.resolve_live(target)
     if parent is None:
         print(f"Node not found: {target}", file=sys.stderr)
