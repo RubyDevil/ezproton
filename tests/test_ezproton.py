@@ -13,6 +13,7 @@ import fcntl
 import fnmatch
 import hashlib
 import importlib.machinery
+import io
 import json
 import os
 import pty
@@ -4030,6 +4031,31 @@ class LookAnywayTests(unittest.TestCase):
         service.config = types.SimpleNamespace(drive_check=1800, pairs=[])
         service.child, service.changed, service.looked = None, {}, {"pair": self.now}
         service.event, service.event_since, service.next_full = "1", self.now - 1, {"pair": self.now + 1800}
+
+    def test_a_run_that_left_something_undone_brings_the_next_look_closer(self):
+        self.service.say = lambda *args, **more: None
+        self.service.warning = ""
+        for code, looked in ((self.ez.OK, {"pair": self.now}), (self.ez.PARTIAL, {}), (self.ez.LIMIT, {})):
+            self.service.job, self.service.stopped = ("changed", {}), False
+            self.service.looked, self.service.output = {"pair": self.now}, io.StringIO()
+            self.service.config.delete_limit = 1
+            self.service.finish(code)
+            self.assertEqual(self.service.looked, looked)
+
+    def test_what_drive_reported_stays_so_when_it_changes_here_too(self):
+        self.service.add_changed("pair", {"a": True, "b": False})
+        self.service.add_changed("pair", {"a": False, "b": False, "c": True})
+        self.assertEqual(self.service.changed, {"pair": {"a": True, "b": False, "c": True}})
+
+    def test_the_first_look_waits_until_the_newest_event_is_known(self):
+        self.ez.load_memory = lambda: {"todo": [], "pause": None}
+        self.ez.paused_until = lambda memory: None
+        self.service.config.problems, self.service.config.pairs = [], [types.SimpleNamespace(local="pair")]
+        self.service.state, self.service.retry_at, self.service.tried = "idle", 0, set()
+        self.service.next_full, self.service.event, self.service.reports = {"pair": 0}, None, object()
+        self.assertIsNone(self.service.next_job()[0])
+        self.service.reports = None
+        self.assertEqual(self.service.next_job()[0], ("full", "pair"))
 
     def test_an_answer_that_comes_during_a_run_is_asked_for_again(self):
         self.ez.lock_is_held = lambda: True
