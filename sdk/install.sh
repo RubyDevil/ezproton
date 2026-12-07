@@ -63,13 +63,16 @@ mkdir "$work/cli/src/ezproton"
 cp -- "$here"/*.ts "$work/cli/src/ezproton/"
 
 echo "Building ezproton-drive $version..."
-(
-    cd "$work/cli"
-    bun install --frozen-lockfile
-    # Proton asks every program to say honestly what it is.
-    CLI_APP_VERSION_NAME=external-drive-ezproton CLI_VERSION="$version-beta" JS_VERSION="$sdk_version" SENTRY_DSN='' \
-        CLI_OUTPUT_DIR=release bun scripts/build-cli.mjs src/ezproton/ezproton-drive.ts
-) >"$work/build.log" 2>&1 || { cat "$work/build.log" >&2; echo "The build failed; nothing was installed." >&2; exit 1; }
+build() {
+    cd "$work/cli" &&
+        bun install --frozen-lockfile &&
+        # The source of the SDK itself, next to cli/, uses the same packages.
+        ln -s cli/node_modules ../node_modules &&
+        # Proton asks every program to say honestly what it is.
+        CLI_APP_VERSION_NAME=external-drive-ezproton CLI_VERSION="$version-beta" JS_VERSION="$sdk_version" \
+            SENTRY_DSN='' CLI_OUTPUT_DIR=release bun scripts/build-cli.mjs src/ezproton/ezproton-drive.ts
+}
+(build) >"$work/build.log" 2>&1 || { cat "$work/build.log" >&2; echo "The build failed; nothing was installed." >&2; exit 1; }
 built=$work/cli/release/ezproton-drive
 "$built" version
 
