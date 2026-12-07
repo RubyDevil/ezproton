@@ -1,0 +1,56 @@
+--- a/cli/src/config.ts
++++ b/cli/src/config.ts
+@@ -4,7 +4,7 @@
+ import { type SearchServiceProvider, ValidationError } from '@protontech/drive-sdk';
+ import { LogLevel } from '@protontech/drive-sdk/telemetry';
+ 
+-const APP_DIR_NAME = 'proton-drive-cli';
++const APP_DIR_NAME = 'ezproton-drive';
+ 
+ export enum CredentialsStoreType {
+     Keychain = 'keychain',
+@@ -101,7 +101,7 @@
+ 
+ function defaultDataDirs(): Pick<Config, 'cacheDir' | 'appDir' | 'logDir'> {
+     const home = homedir();
+-    const override = process.env.PROTON_DRIVE_CACHE_DIR;
++    const override = process.env.EZPROTON_DRIVE_DIR;
+     if (override) {
+         return { cacheDir: override, appDir: override, logDir: override };
+     }
+--- a/cli/src/credentials/constants.ts
++++ b/cli/src/credentials/constants.ts
+@@ -1,3 +1,3 @@
+-export const CREDENTIALS_SERVICE = 'ch.proton.drive/drive-sdk-cli';
++export const CREDENTIALS_SERVICE = 'ezproton-drive';
+ export const CREDENTIALS_NAME = 'auth-session';
+ export const PASS_CREDENTIALS_PATH = `${CREDENTIALS_SERVICE}/${CREDENTIALS_NAME}`;
+--- a/incubating/account/js/src/apiClient.ts
++++ b/incubating/account/js/src/apiClient.ts
+@@ -1,5 +1,6 @@
+ import ky, { type AfterResponseHook, type KyInstance } from 'ky';
+ 
++import { renewedElsewhere } from '../../../../cli/src/ezproton/renewal.ts';
+ import type { paths as AuthPaths } from './api-auth-types';
+ import type { Logger } from './logger';
+ import type { SessionCredentials } from './sessionCredentials';
+@@ -126,6 +127,9 @@
+     }
+ 
+     private async performTokenRefresh(): Promise<boolean> {
++        if (await renewedElsewhere(this.options.credentials)) {
++            return true;
++        }
+         const refreshToken = this.options.credentials.refreshToken;
+         if (!refreshToken) {
+             this.options.logger.warn('Failed to refresh session: missing RefreshToken');
+@@ -144,6 +148,9 @@
+         if (!response.ok) {
+             this.options.logger.error('Failed to refresh session', response);
+             if (response.status >= 400 && response.status < 500 && response.status !== 429) {
++                if (await renewedElsewhere(this.options.credentials, 2000)) {
++                    return true;
++                }
+                 await this.options.credentials.signOut();
+             }
+             return false;
