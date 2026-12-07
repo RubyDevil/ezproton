@@ -3320,21 +3320,27 @@ def run_sync(plan, drive, outcome):
         for action in (a for a in actions if a.op == "upload_dir"):
             groups.setdefault(parent_rel(action.rel), []).append(("dir", action.rel, None, True))
 
-        def digest_of(path):
-            if drive.stop.is_set():
-                raise DriveError("stopped")
-            return sha1_of(path)
+        def digests(files):
+            """{rel: (Local, SHA-1)} of the files that are still as they were."""
+            found = {}
+            for rel, item in files.items():
+                if drive.stop.is_set():
+                    raise DriveError("stopped")
+                with contextlib.suppress(OSError):
+                    if stat_matches(lpath(rel), item.size, item.mtime_ns):
+                        found[rel] = item, sha1_of(lpath(rel))
+                if rel not in found:
+                    outcome.skipped.append(f"{show(lpath(rel))} (changed during the run; left for next time)")
+            return found
 
         def do_upload(parent, on_sent):
             sources = []
             for kind, rel, item, is_new in groups[parent]:
                 if kind == "dir":
                     files = {r: e for r, e in scan.entries.items() if is_under(r, rel) and e.type == "file"}
-                    sources.append((kind, rel, {r: (e, digest_of(lpath(r))) for r, e in files.items()}, is_new))
-                elif stat_matches(lpath(rel), item.size, item.mtime_ns):
-                    sources.append((kind, rel, (item, digest_of(lpath(rel))), is_new))
+                    sources.append((kind, rel, digests(files), is_new))
                 else:
-                    outcome.skipped.append(f"{show(lpath(rel))} (changed during the run; left for next time)")
+                    sources.extend((kind, rel, data, is_new) for data in digests({rel: item}).values())
             if not sources:
                 return []
             ok, failed = drive.upload([lpath(rel) for _, rel, _, _ in sources], rpath(parent), on_sent)
@@ -3473,7 +3479,7 @@ def run_sync(plan, drive, outcome):
                     if kind == "files":
                         for action in what:
                             place_download(action, os.path.join(staging, drive.saved_as(rel_name(action.rel))),
-                                           lpath(action.rel), outcome, remember, ok)
+                                           lpath(action.rel), outcome, remember)
                         continue
                     action = what
                     target = lpath(action.rel)
@@ -3734,11 +3740,8 @@ def free_files(actions, drive, outcome, rpath, lpath, forget, save):
     phase.finish()
 
 
-def place_download(action, fetched, path, outcome, remember, ok):
+def place_download(action, fetched, path, outcome, remember):
     r = action.remote
-    if not ok and not os.path.isfile(fetched):
-        outcome.failed.append(f"{show(path)} (download failed)")
-        return
     if not os.path.isfile(fetched):
         outcome.failed.append(f"{show(path)} (download failed)")
         return

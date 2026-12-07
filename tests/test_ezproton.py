@@ -975,6 +975,15 @@ class UndoTests(EzTestCase):
         self.assertIn("--yes", result.stderr)
         self.assertTrue(self.drive_exists("/my-files/Documents/a.txt"))
 
+    def test_undo_asks_first(self):
+        self.sync("~/Documents : /my-files/Documents")
+        self.mkfile("Documents/a.txt")
+        self.ok("sync")
+        code, out = self.run_tty("undo", answers=["n"])
+        self.assertEqual(code, 0)
+        self.assertIn("Nothing was changed.", out)
+        self.assertTrue(self.drive_exists("/my-files/Documents/a.txt"))
+
     def test_next_sync_after_undo_redoes_the_same_work(self):
         self.sync("~/Documents : /my-files/Documents")
         self.mkfile("Documents/a.txt")
@@ -2728,6 +2737,450 @@ class SyncMoveTests(MoveTestCase):
 DAY = 86400
 
 
+class UndoLaterTests(MoveTestCase):
+    """Undo when things changed since the sync: those are left alone and reported."""
+
+    def setUp(self):
+        super().setUp()
+        self.sync("~/Music : /my-files/Music")
+        self.remote = "/my-files/Music"
+        self.mkfile("Music/keep", "K")
+        self.ok("sync")
+
+    def undo(self, left="", **env):
+        """Undo. `left`: what it must say it left to you ("": nothing)."""
+        result = self.run_ez("undo", "--yes", env=env)
+        self.assertEqual(result.returncode, 2 if left else 0, result.stdout + result.stderr)
+        self.assertIn(left, result.stdout)
+        self.assertEqual(self.read("Music/keep"), "K")
+        return result.stdout
+
+    def test_an_upload_that_changed_on_drive(self):
+        self.mkfile("Music/a", "A")
+        self.ok("sync")
+        self.drive_put(f"{self.remote}/a", "newer")
+        self.undo("/my-files/Music/a on Drive changed since the run")
+        self.assertEqual(self.drive_read(f"{self.remote}/a"), "newer")
+
+    def test_an_upload_that_is_gone_from_drive(self):
+        self.mkfile("Music/a", "A")
+        self.ok("sync")
+        self.drive_trash(f"{self.remote}/a")
+        self.undo()
+
+    def test_an_upload_that_drive_wont_trash(self):
+        self.mkfile("Music/a", "A")
+        self.ok("sync")
+        self.undo("/my-files/Music/a on Drive couldn't be moved to the trash", FAKE_PD_REFUSES="a")
+
+    def test_folders_made_by_the_sync(self):
+        """They go again if they're empty by then."""
+        for name in ("here", "used"):
+            (self.home / "Music" / name).mkdir()
+            os.symlink("nowhere", self.home / "Music" / name / "link")   # so it's made on its own, not uploaded whole
+        self.ok("sync")
+        self.drive_put(f"{self.remote}/used/new", "N")
+        self.undo()
+        self.assertEqual(self.drive_names(self.remote), ["keep", "used"])
+
+    def test_something_trashed_that_is_no_longer_in_drives_trash(self):
+        for restored in (True, False):
+            with self.subTest(restored=restored):
+                self.mkfile("Music/a", "A")
+                self.ok("sync")
+                (self.home / "Music/a").unlink()
+                self.ok("sync")
+                with self.drive() as d:
+                    node = d.resolve_trash("/trash/a")
+                    if restored:
+                        node.update(trashed=None, trash_seq=None)
+                    else:
+                        del d.db["nodes"][node["uid"]]
+                self.undo("" if restored else "/my-files/Music/a: no longer in Drive's trash")
+
+    def test_a_downloaded_folder(self):
+        for change, left in ((lambda: None, ""), (lambda: shutil.rmtree(self.home / "Music/new"), ""),
+                             (lambda: self.mkfile("Music/new/b", "edited", time.time() + 5), "~/Music/new has files changed")):
+            with self.subTest(left=left):
+                self.drive_put(f"{self.remote}/new/b", "B")
+                self.ok("sync")
+                change()
+                self.undo(left)
+                self.assertEqual(self.read("Music/new/b"), "edited" if left else None)
+
+    def test_a_downloaded_file_that_is_gone(self):
+        self.drive_put(f"{self.remote}/new", "N")
+        self.ok("sync")
+        (self.home / "Music/new").unlink()
+        self.undo()
+
+    def replaced(self):
+        self.mkfile("Music/a", "old")
+        self.ok("sync")
+        self.drive_put(f"{self.remote}/a", "new")
+        self.ok("sync")
+
+    def test_a_replaced_file_that_changed(self):
+        self.replaced()
+        self.mkfile("Music/a", "edited", time.time() + 5)
+        self.undo("~/Music/a changed since the run")
+        self.assertEqual(self.read("Music/a"), "edited")
+
+    def test_a_replaced_file_whose_old_copy_is_gone(self):
+        self.replaced()
+        shutil.rmtree(self.trash)
+        self.undo("~/Music/a: the old copy is no longer in the desktop trash")
+        self.assertEqual(self.read("Music/a"), "new")
+
+    def test_a_replaced_file_that_was_deleted(self):
+        self.replaced()
+        (self.home / "Music/a").unlink()
+        self.undo()
+        self.assertEqual(self.read("Music/a"), "old")
+
+    def trashed_here(self):
+        self.mkfile("Music/a", "A")
+        self.ok("sync")
+        self.drive_trash(f"{self.remote}/a")
+        self.ok("sync")
+        self.assertIsNone(self.read("Music/a"))
+
+    def test_a_trashed_file_that_is_gone_from_the_trash(self):
+        self.trashed_here()
+        shutil.rmtree(self.trash)
+        self.undo("~/Music/a is no longer in the desktop trash")
+
+    def test_a_trashed_file_that_exists_again(self):
+        self.trashed_here()
+        self.mkfile("Music/a", "again")
+        self.undo("~/Music/a exists again")
+        self.assertEqual((self.read("Music/a"), list(self.desktop_trash())), ("again", ["a"]))
+
+    def moved_here(self):
+        """Moved on Drive, so the sync moved it here, into a new folder."""
+        self.mkfile("Music/a/song", "S")
+        self.ok("sync")
+        self.drive_move(f"{self.remote}/a/song", f"{self.remote}/b")
+        self.ok("sync")
+        self.assertEqual(self.read("Music/b/song"), "S")
+
+    def test_a_move_here(self):
+        self.moved_here()
+        (self.home / "Music/a").rmdir()
+        self.undo()
+        self.assertEqual((self.read("Music/a/song"), self.local_names("Music")), ("S", ["a", "keep"]))
+
+    def test_a_move_here_to_a_place_that_is_taken_again(self):
+        self.moved_here()
+        self.mkfile("Music/a/song", "another")
+        self.undo("~/Music/a/song exists again, so ~/Music/b/song stays where it is")
+        self.assertEqual((self.read("Music/a/song"), self.read("Music/b/song")), ("another", "S"))
+
+    def test_a_move_here_of_something_that_is_gone(self):
+        self.moved_here()
+        (self.home / "Music/b/song").unlink()
+        self.undo("~/Music/b/song is no longer there, so it wasn't moved back")
+
+    def moved_on_drive(self):
+        self.mkfile("Music/a/song", "S")
+        self.mkfile("Music/b/other", "O")
+        self.ok("sync")
+        os.rename(self.home / "Music/a/song", self.home / "Music/b/tune")
+        self.ok("sync")
+        self.assertEqual(self.drive_names(f"{self.remote}/b"), ["other", "tune"])
+
+    def test_a_move_on_drive_that_cant_be_reversed(self):
+        for fails, left in (("move", "on Drive couldn't be moved back: "), ("rename", "couldn't get its old name song back: ")):
+            with self.subTest(fails=fails):
+                self.moved_on_drive()
+                self.undo(left, FAKE_PD_MOVE_FAIL=fails)
+                self.assertEqual(self.read("Music/b/tune"), "S")
+            self.tearDown()
+            self.setUp()
+
+    def test_a_move_on_drive_of_something_that_is_gone(self):
+        self.moved_on_drive()
+        self.drive_trash(f"{self.remote}/b/tune")
+        self.undo("on Drive is gone, so it wasn't moved back")
+
+    def test_a_conflict_whose_name_is_taken(self):
+        self.mkfile("Music/a", "v1")
+        self.ok("sync")
+        self.mkfile("Music/a", "mine", time.time() + 5)
+        self.drive_put(f"{self.remote}/a", "theirs")
+        self.ok("sync")
+        self.mkfile("Music/a", "edited", time.time() + 10)
+        self.assertIn("keeps its conflict name", self.undo("~/Music/a exists, so "))
+        copy = next(p for p in (self.home / "Music").iterdir() if "conflict" in p.name)
+        self.assertEqual((self.read("Music/a"), copy.read_text()), ("edited", "mine"))
+
+    def test_an_error_doesnt_keep_the_rest_from_being_undone(self):
+        self.mkfile("Music/b", "B")
+        self.drive_put(f"{self.remote}/a", "A")
+        self.ok("sync")
+        self.trash.parent.mkdir(parents=True, exist_ok=True)
+        self.trash.write_text("not a folder")
+        self.undo("Music/a: ")
+        self.assertEqual(self.read("Music/a"), "A")
+        self.assertFalse(self.drive_exists(f"{self.remote}/b"))
+
+
+class MeanwhileTestCase(MoveTestCase):
+    def setUp(self):
+        super().setUp()
+        self.sync("~/Music : /my-files/Music")
+        self.remote = "/my-files/Music"
+        for name in ("a", "b/c"):
+            self.mkfile(f"Music/{name}", name)
+        self.ok("sync")
+
+    def here(self):
+        root = self.home / "Music"
+        return {str(p.relative_to(root)): p.read_text() for p in root.rglob("*") if p.is_file()}
+
+    def there(self):
+        with self.drive() as d:
+            return {d.path_of(n)[len(self.remote) + 1:]: d.content(n).decode()
+                    for n in d.descendants(d.resolve_live(self.remote)) if d.is_live(n) and n["type"] == "file"}
+
+
+class MeanwhileTests(MeanwhileTestCase):
+    """Things that change here after a sync looked at them, and before it gets to them."""
+
+    CHANGED = "changed during the run; left for next time"
+
+    def sync_while(self, change, *said, when="create-folder"):
+        """Sync, with a shell command run as soon as Drive is asked for `when`. Returns the files here
+        afterwards. Then it syncs again, which has to settle everything."""
+        if when == "create-folder":   # this folder is made first
+            (self.home / "Music/first").mkdir()
+            os.symlink("nowhere", self.home / "Music/first/link")
+        result = self.run_ez("sync", env={
+            "FAKE_PD_HOOK": f'cd "{self.home}/Music"; case " $* " in *" {when} "*) {change};; esac'})
+        self.assertEqual(result.returncode, 2 if said else 0, result.stdout + result.stderr)
+        for text in said:
+            self.assertIn(text, result.stdout)
+        between = self.here()
+        self.ok("sync")
+        self.assertIn("nothing to do", self.ok("preview").stdout)
+        self.assertEqual(self.here(), self.there())
+        return between
+
+    def test_an_edited_file(self):
+        self.mkfile("Music/a", "edited", time.time() + 5)
+        self.sync_while("echo again > a", self.CHANGED)
+        self.assertEqual(self.there()["a"], "again\n")
+
+    def test_a_new_file_that_goes_again(self):
+        self.mkfile("Music/new", "N")
+        self.sync_while("rm new", self.CHANGED)
+        self.assertNotIn("new", self.there())
+
+    def test_a_file_in_a_new_folder_that_goes_again(self):
+        self.mkfile("Music/new/stays", "S")
+        self.mkfile("Music/new/goes", "G")
+        self.mkfile("Music/other", "O")
+        self.sync_while("rm new/goes", self.CHANGED)
+        self.assertEqual(self.there(), {"a": "a", "b/c": "b/c", "new/stays": "S", "other": "O"})
+
+    def test_a_conflict(self):
+        self.mkfile("Music/a", "mine", time.time() + 5)
+        self.drive_put(f"{self.remote}/a", "theirs")
+        self.assertEqual(self.sync_while("echo again > a", self.CHANGED)["a"], "again\n")
+        self.assertEqual(sorted(self.here().values()), ["again\n", "b/c", "theirs"])
+
+    def test_a_file_that_would_be_replaced(self):
+        self.drive_put(f"{self.remote}/a", "theirs")
+        self.assertEqual(self.sync_while("echo mine > a", self.CHANGED)["a"], "mine\n")
+        self.assertEqual(sorted(self.here().values()), ["b/c", "mine\n", "theirs"])
+
+    def test_a_file_that_would_be_trashed(self):
+        self.drive_trash(f"{self.remote}/a")
+        self.assertEqual(self.sync_while("echo mine > a", self.CHANGED)["a"], "mine\n")
+        self.assertEqual(self.there()["a"], "mine\n")
+
+    def test_a_folder_that_would_be_downloaded(self):
+        self.drive_put(f"{self.remote}/new/x", "X")
+        self.sync_while("mkdir new; echo mine > new/y", "~/Music/new", "appeared during the run")
+        self.assertEqual(self.here(), {"a": "a", "b/c": "b/c", "new/x": "X", "new/y": "mine\n"})
+
+    def test_a_desktop_trash_that_cant_be_used(self):
+        self.trash.parent.mkdir(parents=True, exist_ok=True)
+        self.trash.write_text("not a folder")
+        self.drive_trash(f"{self.remote}/a")
+        result = self.run_ez("sync")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("couldn't be moved to the trash", result.stdout)
+        self.assertEqual(self.read("Music/a"), "a")
+
+    def move_while(self, change, why):
+        """`a` was moved on Drive, and something happens just before it's moved here: while Drive
+        makes another move, which comes first."""
+        self.drive_move(f"{self.remote}/a", f"{self.remote}/b/d")
+        os.rename(self.home / "Music/b/c", self.home / "Music/b/renamed")
+        self.sync_while(change, f"not moved on this computer: {why}", when="rename")
+        self.assertEqual(self.there()["b/renamed"], "b/c")
+
+    def test_a_move_of_something_that_is_gone(self):
+        self.move_while("rm a", "~/Music/a is no longer there")
+
+    def test_a_move_to_a_place_that_is_taken(self):
+        self.move_while("mkdir -p b/d; echo mine > b/d/a", "something is already there")
+        self.assertEqual(sorted(self.here().values()), ["a", "b/c", "mine\n"])
+
+    def test_a_move_that_gets_halfway_on_drive(self):
+        for taken in (False, True):   # the old name, in the new folder: see drive_one
+            with self.subTest(taken=taken):
+                self.mkfile(f"Music/b/{'a' if taken else 'x'}", "another")
+                self.ok("sync")
+                os.rename(self.home / "Music/a", self.home / "Music/b/new name")
+                for fails in ("move", "rename"):
+                    result = self.run_ez("sync", env={"FAKE_PD_MOVE_FAIL": fails})
+                    self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                    self.assertIn("not moved on Drive: Error: simulated", result.stdout)
+                    self.assertEqual(self.there()["a"], "a")
+                self.ok("sync")
+                self.assertEqual(self.there(), self.here())
+                self.assertEqual(self.there()["b/new name"], "a")
+            self.tearDown()
+            self.setUp()
+
+    def test_a_move_inside_one_that_failed(self):
+        self.mkfile("Music/b/sub/x", "X")
+        self.ok("sync")
+        os.rename(self.home / "Music/b", self.home / "Music/B")
+        os.rename(self.home / "Music/B/sub/x", self.home / "Music/B/sub/y")
+        self.assertIn("a move it depends on failed", self.run_ez("sync", env={"FAKE_PD_MOVE_FAIL": "1"}).stdout)
+        self.ok("sync")
+        self.assertEqual(self.there(), {"a": "a", "B/c": "b/c", "B/sub/y": "X"})
+
+
+class ConfusingTests(MeanwhileTestCase):
+    """Moves that look like something else, files that can't be read, and Drive names Linux can't have."""
+
+    def settled(self, *contents):
+        self.ok("sync")
+        self.assertIn("nothing to do", self.ok("preview").stdout)
+        self.assertEqual(self.here(), self.there())
+        self.assertEqual(sorted(self.here().values()), sorted(contents))
+
+    def test_a_file_moved_over_another(self):
+        os.replace(self.home / "Music/a", self.home / "Music/b/c")
+        self.settled("a")
+
+    def test_a_file_moved_and_touched(self):
+        os.rename(self.home / "Music/a", self.home / "Music/b/a")
+        os.utime(self.home / "Music/b/a", (1, 1))
+        self.clear_calls()
+        self.settled("a", "b/c")
+        self.assertEqual(self.transfers(), [])
+
+    def test_folders_moved_into_each_other(self):
+        """`x` into `y` here, and `y` into `x` on Drive: both can't be done."""
+        for name in ("x", "y"):
+            self.mkfile(f"Music/{name}/f", name)
+        self.ok("sync")
+        os.rename(self.home / "Music/x", self.home / "Music/y/x")
+        self.drive_move(f"{self.remote}/y", f"{self.remote}/x")
+        self.run_ez("sync")
+        self.ok("sync")
+        self.assertEqual(self.here(), self.there())
+        self.assertLessEqual({"x", "y"}, set(self.here().values()))
+
+    def test_touched_here_and_changed_on_drive(self):
+        self.drive_put(f"{self.remote}/a", "theirs")
+        os.utime(self.home / "Music/a", (1, 1))
+        self.settled("theirs", "b/c")
+
+    def test_edited_here_and_uploaded_again_unchanged_on_drive(self):
+        self.drive_put(f"{self.remote}/a", "other")
+        self.drive_put(f"{self.remote}/a", "a")
+        self.mkfile("Music/a", "mine", time.time() + 5)
+        self.settled("mine", "b/c")
+
+    def test_names_that_linux_cant_have(self):
+        self.drive_put(f"{self.remote}/slash", "S")
+        self.drive_put(f"{self.remote}/b/fine", "F")
+        with self.drive() as d:
+            d.resolve_live(f"{self.remote}/slash")["name"] = "one/two"
+        result = self.run_ez("sync")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("its name contains a / or NUL character", result.stdout)
+        self.assertEqual(self.here(), {"a": "a", "b/c": "b/c", "b/fine": "F"})
+        self.assertEqual(self.there()["one\\/two"], "S")
+
+    def test_folders_that_cant_be_read_are_never_taken_for_empty(self):
+        (self.home / "Music/b").chmod(0)
+        result = self.run_ez("sync")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("~/Music/b", result.stdout)
+        self.assertIn("Permission denied", self.run_ez("preview", "--excluded").stdout)
+        self.assertEqual(self.there(), {"a": "a", "b/c": "b/c"})
+        (self.home / "Music/b").chmod(0o755)
+        self.settled("a", "b/c")
+
+    def test_special_files_are_skipped(self):
+        os.mkfifo(self.home / "Music/pipe")
+        self.ok("sync")
+        self.assertIn("(special file)", self.ok("preview", "--excluded").stdout)
+        self.assertEqual(self.there(), {"a": "a", "b/c": "b/c"})
+
+    def test_a_name_thats_used_in_the_desktop_trash_without_an_info_file(self):
+        (self.trash / "files").mkdir(parents=True)
+        (self.trash / "files/a").write_text("older")
+        self.drive_trash(f"{self.remote}/a")
+        self.ok("sync")
+        self.assertEqual(((self.trash / "files/a").read_text(), (self.trash / "files/a.2").read_text()), ("older", "a"))
+        self.assertEqual(list(self.desktop_trash()), ["a.2"])
+
+    def test_a_file_that_cant_be_put_in_the_desktop_trash_stays(self):
+        self.drive_trash(f"{self.remote}/b/c")
+        (self.home / "Music/b").chmod(0o555)
+        result = self.run_ez("sync")
+        self.assertIn("couldn't be moved to the trash: the folder is read-only", result.stdout)
+        self.assertEqual((self.read("Music/b/c"), self.desktop_trash()), ("b/c", {}))
+
+
+class CrashTests(EzTestCase):
+    """What ezproton says about its own mistakes."""
+
+    def crash(self, name, error):
+        """Run a sync with one of ezproton's functions broken."""
+        script = self.tmp / "broken.py"
+        script.write_text(f"import sys\nsource = open({str(EZPROTON)!r}).read()\n"
+                          f"sys.argv = ['ezproton', 'sync']\n"
+                          f"head, main = source.rsplit('if __name__', 1)\n"
+                          f"def broken(*args): raise {error}\n"
+                          f"names = {{'__name__': '__main__', '__file__': {str(EZPROTON)!r}}}\n"
+                          f"sys.modules['__main__'].__dict__.update(names)\n"
+                          f"exec(head + '{name} = broken\\nif __name__' + main, sys.modules['__main__'].__dict__)\n")
+        return subprocess.run([sys.executable, str(script)], env=self.env, capture_output=True, text=True, timeout=60)
+
+    def setUp(self):
+        super().setUp()
+        self.sync("~/Music : /my-files/Music")
+        self.mkfile("Music/a", "A")
+
+    def test_during_a_sync(self):
+        result = self.crash("run_moves", "RuntimeError('oops')")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("~/Music: stopped on an unexpected error: RuntimeError: oops", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertIn("in broken", (self.state / "sync.log").read_text())
+        self.ok("sync")
+        self.assertEqual(self.drive_read("/my-files/Music/a"), "A")
+
+    def test_anywhere_else(self):
+        result = self.crash("preflight", "RuntimeError('oops')")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("ezproton: unexpected error: RuntimeError: oops\n  Details: ~/.local/state/ezproton/crash.log", result.stderr)
+        self.assertIn("in broken", (self.state / "crash.log").read_text())
+
+    def test_ctrl_c_before_the_sync_begins(self):
+        result = self.crash("preflight", "KeyboardInterrupt")
+        self.assertEqual((result.returncode, result.stderr.strip()), (130, "ezproton: interrupted."))
+
+
 class RuleTestCase(MoveTestCase):
     def setUp(self):
         super().setUp()
@@ -3787,6 +4240,24 @@ fi
         self.mkfile("School/bad", "B")
         self.start()
         self.wait(lambda: self.service_state()["state"] == "attention", "the warning")
+
+    def test_status_shows_what_the_service_is_doing(self):
+        self.start()
+        self.assertRegex(self.ok("status").stdout, r"Service:\S* idle")
+        self.ok("pause")
+        self.wait(lambda: self.service_state()["state"] == "paused", "the pause")
+        self.assertRegex(self.ok("status").stdout, r"Service:\S* paused\n  Until you resume it\.")
+
+    def test_a_broken_config_is_reported_until_its_fixed(self):
+        self.start()
+        good = (self.config / "sync").read_text()
+        self.sync("School : nowhere")
+        self.wait(lambda: self.service_state()["state"] == "attention", "the warning")
+        self.assertIn("The config has problems", self.service_state()["message"])
+        self.write_config("sync", good)
+        self.mkfile("School/a/new", "N")
+        self.wait(lambda: self.drive_read(f"{self.remote}/a/new") == "N", "a new file")
+        self.wait(lambda: self.service_state()["state"] == "idle", "the service to be idle")
 
     def test_changes_here_are_synced_by_themselves(self):
         self.start()
@@ -4903,7 +5374,7 @@ def fake_move(d, args, options, as_json):
         print(f"Node not found: {d.split(target)[-1]}", file=sys.stderr)
         return 1
     for node in nodes:
-        if os.environ.get("FAKE_PD_MOVE_FAIL"):
+        if os.environ.get("FAKE_PD_MOVE_FAIL") in ("1", "move"):
             print(f"❌ {node['name']}: Error: simulated move failure")
         elif any(k["name"] == node["name"] and k["uid"] != node["uid"] for k in d.children(parent)):
             print(f"❌ {node['name']}: An item with that name already exists in destination folder")
@@ -4919,7 +5390,7 @@ def fake_rename(d, args, options, as_json):
     if node is None:
         print(f"Node not found: {d.split(path)[-1]}", file=sys.stderr)
         return 1
-    if os.environ.get("FAKE_PD_MOVE_FAIL"):
+    if os.environ.get("FAKE_PD_MOVE_FAIL") in ("1", "rename"):
         print("Error: simulated rename failure", file=sys.stderr)
         return 1
     parent = d.db["nodes"][node["parent"]]

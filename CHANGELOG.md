@@ -26,6 +26,7 @@ ezproton stops with a message if the settings file still has `backup-root` or `s
 - Trash and restore actions that Drive refused counted as done.
 - Names with characters such as `:` were changed when downloading.
 - A file that was moved and renamed at once could fail to move on Drive, again in every sync.
+- A file that disappeared from a new folder just before its upload stopped the whole sync.
 - Ctrl-C could hang while Drive was being listed.
 
 ## 0.2.0
