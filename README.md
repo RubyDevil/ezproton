@@ -85,6 +85,27 @@ ezproton sync               # sync
 
 The Proton login is stored in your desktop keyring.
 
+### Optional: `ezproton-drive`
+
+Experimental. A second way to reach Drive, built on
+[Proton's SDK](https://github.com/ProtonDriveApps/sdk). One program does everything at once, reports
+progress during uploads and [restores trashed items by ID](#restoring-from-drives-trash).
+
+```sh
+sdk/install.sh --user       # or without --user, for everyone (uses sudo)
+ezproton-drive login        # once: it has its own login, next to that of proton-drive
+ezproton check              # says which program is used
+```
+
+It's compiled on your computer, from the files in `sdk/` and the source of Proton's own
+command-line tool at a fixed version. That needs `git` and [Bun](https://bun.sh) 1.4.2. Signing in, keys and the
+local cache are Proton's code; it identifies itself to Proton as ezproton and sends no telemetry.
+Proton doesn't support it, and says that the SDK isn't ready for use by others yet.
+
+ezproton uses it when it's installed and signed in, and `proton-drive` otherwise. To choose, set the
+environment variable `EZPROTON_DRIVE` to `proton-drive` or `ezproton-drive`. A run never switches
+halfway. `sdk/install.sh --uninstall --user` signs out and removes it.
+
 ---
 
 ## Commands
@@ -438,8 +459,9 @@ sync pair it covers, using the record that run left in `~/.local/state/ezproton/
 
 ### Restoring from Drive's trash
 
-`proton-drive` restores trashed items by name only, so ezproton records each trashed item's ID
-and checks it before restoring:
+[`ezproton-drive`](#optional-ezproton-drive) restores exactly the right item. `proton-drive`
+restores trashed items by name only, so ezproton records each trashed item's ID and checks it
+before restoring:
 
 - **Our item is first in line for its name:** restored. That's always the case when no other
   trashed item has the same name.
@@ -636,9 +658,11 @@ has everything they show.
 ## Development
 
 ```sh
-python3 -m unittest discover tests
+python3 -m unittest discover tests                        # through proton-drive
+EZPROTON_TEST_SDK=1 python3 -m unittest discover tests    # the same, through ezproton-drive
+node --test tests/sdk.test.ts                             # ezproton-drive itself
 ```
 
-The tests use a fake `proton-drive` that keeps its "Drive" in a temporary folder. They never touch
-a real Proton account. One of them makes random changes on both sides and checks that no content
+The tests use a fake `proton-drive`, `ezproton-drive` and SDK, which keep their "Drive" in a
+temporary folder or in memory. They never touch a real Proton account. One of them makes random changes on both sides and checks that no content
 is ever lost; `EZPROTON_RANDOM=50` makes it try 50 scenarios instead of 2.
