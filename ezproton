@@ -71,7 +71,8 @@ Commands:
   service     Sync by itself: on = in the background, now and at every login;
               off = no longer (refused while something is still to be synced);
               without either, here, until stopped
-  pause       Make the service wait (offload and restore still work)
+  pause       Stop what the service is doing and make it wait (offload and restore
+              still work)
   resume      End a pause
   check       Show what's set up, without changing anything
   preview     Dry run: list what backup or sync would do
@@ -1085,23 +1086,32 @@ GATE = Gate(LIST_WORKERS)
 THROTTLE_WORDS = ("too many requests", "429", "rate limit", "slow down")
 
 
-def run_and_watch(command, on_sent, **options):
-    """subprocess.run, telling on_sent every two seconds how many bytes the program has sent.
-    proton-drive says nothing until an upload is over, but the system counts what each of its
-    connections got across ("ss", from iproute2; without it, on_sent just isn't called)."""
-    if on_sent is None or not shutil.which("ss"):
+def run_and_watch(command, on_sent, stop, **options):
+    """subprocess.run for uploads: ends the program when stop is set, and tells on_sent every two
+    seconds how many bytes it has sent. proton-drive says nothing until an upload is over, but the
+    system counts what each of its connections got across ("ss", from iproute2; without it,
+    on_sent just isn't called). Other calls have no on_sent, and simply run."""
+    if on_sent is None:
         return subprocess.run(command, **options)
+    can_count = shutil.which("ss")
     options.pop("timeout")
     options.pop("capture_output")
     with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options) as process:
-        connections, total = {}, 0
+        connections, total, asked = {}, 0, None
         try:
             while True:
+                if stop.is_set() and asked is None:
+                    process.terminate()
+                    asked = time.time()
+                elif asked is not None and time.time() - asked > 3:
+                    process.kill()
                 try:
-                    stdout, stderr = process.communicate(timeout=SENT_EVERY)
+                    stdout, stderr = process.communicate(timeout=min(SENT_EVERY, 0.5) if asked else SENT_EVERY)
                     return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
                 except subprocess.TimeoutExpired:
                     pass
+                if not can_count or asked:
+                    continue
                 for connection, nbytes in bytes_sent(process.pid).items():
                     before = connections.get(connection, 0)
                     total += nbytes - before if nbytes >= before else nbytes   # less: a new one, same port
@@ -1156,12 +1166,14 @@ class Pool(concurrent.futures.ThreadPoolExecutor):
     """Threads that hand back results as they come. For use by the main thread.
 
     An error that a signal raises just anywhere can leave one of the locks that threads share taken,
-    so that they never end. While a pool is open, signals therefore wait for results() or shutdown()."""
+    so that they never end. While a pool is open, signals therefore wait for results() or shutdown().
+    After one, `stop` is set, if there is one: work that's running can then end early."""
 
     open = []
 
-    def __init__(self, workers):
+    def __init__(self, workers, stop=None):
         super().__init__(workers)
+        self.stop = stop
         self.running = 0
         self.done = queue.SimpleQueue()   # the one kind that a signal may put something into
         self.interrupted = None
@@ -1187,6 +1199,8 @@ class Pool(concurrent.futures.ThreadPoolExecutor):
             self.done.put((key, None, error))
 
     def __exit__(self, kind, *rest):
+        if self.stop and kind is Interrupted:
+            self.stop.set()
         self.shutdown(cancel_futures=kind is not None)   # what hasn't started never will
 
     def shutdown(self, wait=True, *, cancel_futures=False):
@@ -1349,7 +1363,7 @@ class Drive:
     def __init__(self, also=None):
         self.log = []
         self.also = also   # a shared list that also receives every call, for the command's log file
-        self.stop = threading.Event()   # set to make retrying listings give up at once
+        self.stop = threading.Event()   # set to make retrying listings and transfers give up at once
         self.unusable = []              # (rel, reason): Drive names with / or NUL in them
 
     def note(self, entry):
@@ -1486,7 +1500,7 @@ class CliDrive(Drive):
         """Run proton-drive once. For everything that changes Drive or moves files: only its exit
         code says for sure whether that worked."""
         return self._call(args, timeout, cwd, lambda: run_and_watch(
-            ["proton-drive", *args], on_sent, capture_output=True, text=True, stdin=subprocess.DEVNULL,
+            ["proton-drive", *args], on_sent, self.stop, capture_output=True, text=True, stdin=subprocess.DEVNULL,
             timeout=timeout, cwd=cwd))
 
     def look_up(self, command, path):
@@ -1561,7 +1575,8 @@ class CliDrive(Drive):
         result = self.run(*base, *sources, parent, timeout=None, cwd=folder, on_sent=on_sent)
         failed = self.upload_failures(result)
         if failed and any("failed to generate thumbnails" in why.lower() for why in failed.values()):
-            result = self.run(*base, "--skip-thumbnails", *sources, parent, timeout=None, cwd=folder)
+            result = self.run(*base, "--skip-thumbnails", *sources, parent, timeout=None, cwd=folder,
+                              on_sent=lambda nbytes: None)
             failed = self.upload_failures(result)
         names = set(failed)
         if result.returncode != 0 and not names:
@@ -1738,7 +1753,7 @@ class Helper:
 
     def ask(self, what, args, timeout, stop, on_progress):
         """The result. Raises Refused, or TimeoutExpired if there was no answer and no progress for
-        `timeout` seconds, or `stop` was set. It has stopped working on the request then."""
+        `timeout` seconds (None: forever), or `stop` was set. It has stopped working on the request then."""
         answers = queue.SimpleQueue()
         with self.lock:
             if self.ended:
@@ -1750,17 +1765,15 @@ class Helper:
             self._send({"id": number, "do": what, **args})
             heard = time.monotonic()
             while True:
-                try:
-                    answer = answers.get(timeout=timeout and min(0.25, timeout))
-                except queue.Empty:
-                    if time.monotonic() - heard < timeout and not (stop and stop.is_set()):
-                        continue
+                with contextlib.suppress(queue.Empty):
+                    answer = answers.get(timeout=0.25)
+                    heard = time.monotonic()
+                    if "progress" not in answer:
+                        break
+                    on_progress(answer["progress"])
+                if (timeout is not None and time.monotonic() - heard >= timeout) or (stop and stop.is_set()):
                     self._cancel(number, answers)
                     raise subprocess.TimeoutExpired("ezproton-drive", timeout)
-                heard = time.monotonic()
-                if "progress" not in answer:
-                    break
-                on_progress(answer["progress"])
         finally:
             with self.lock:
                 del self.waiting[number]
@@ -1834,8 +1847,8 @@ class SdkDrive(Drive):
                 on_sent(sent)
 
         try:
-            failed = self.ask("upload", timeout=None, on_progress=progress, files=sources, parent=parent)
-        except Refused:
+            failed = self.ask("upload", None, self.stop, progress, files=sources, parent=parent)
+        except (Refused, subprocess.TimeoutExpired):
             return False, {"*"}
         return not failed, {os.path.basename(path) for path in failed}
 
@@ -3627,7 +3640,7 @@ def run_backup(plan, config, drive, outcome):
             results = []
             with PROGRESS.phase("Uploading", total=sum(f for f, _ in sizes.values()),
                                 total_bytes=sum(b for _, b in sizes.values())) as phase, \
-                    Pool(UPLOAD_WORKERS) as pool:
+                    Pool(UPLOAD_WORKERS, drive.stop) as pool:
                 for key in batches:
                     pool.start(key, do_batch, key, functools.partial(phase.sending, key, sizes[key]))
                 for key, result in pool.results():
@@ -3829,14 +3842,19 @@ def run_sync(plan, config, drive, outcome):
         for action in (a for a in actions if a.op == "upload_dir"):
             groups.setdefault(parent_rel(action.rel), []).append(("dir", action.rel, None, True))
 
+        def digest_of(path):
+            if drive.stop.is_set():
+                raise DriveError("stopped")
+            return sha1_of(path)
+
         def do_upload(parent, on_sent):
             sources = []
             for kind, rel, item, is_new in groups[parent]:
                 if kind == "dir":
                     files = {r: e for r, e in scan.entries.items() if is_under(r, rel) and e.type == "file"}
-                    sources.append((kind, rel, {r: (e, sha1_of(lpath(r))) for r, e in files.items()}, is_new))
+                    sources.append((kind, rel, {r: (e, digest_of(lpath(r))) for r, e in files.items()}, is_new))
                 elif stat_matches(lpath(rel), item.size, item.mtime_ns):
-                    sources.append((kind, rel, (item, sha1_of(lpath(rel))), is_new))
+                    sources.append((kind, rel, (item, digest_of(lpath(rel))), is_new))
                 else:
                     outcome.skipped.append(f"{show(lpath(rel))} (changed during the run; left for next time)")
             if not sources:
@@ -3869,7 +3887,7 @@ def run_sync(plan, config, drive, outcome):
             sizes = {parent: group_size(parent) for parent in groups}
             with PROGRESS.phase("Uploading", total=sum(f for f, _ in sizes.values()),
                                 total_bytes=sum(b for _, b in sizes.values())) as phase, \
-                    Pool(UPLOAD_WORKERS) as pool:
+                    Pool(UPLOAD_WORKERS, drive.stop) as pool:
                 for parent in groups:
                     pool.start(parent, do_upload, parent, functools.partial(phase.sending, parent, sizes[parent]))
                 for parent, done in pool.results():
@@ -5699,6 +5717,10 @@ class Service:
                         (read_json(service_path("progress.json"), None) or {}).get("stage") == "checking":
                     self.child.terminate()
                     self.stopped = True
+                # A pause stops what the service does by itself, but not what was asked for.
+                if self.job[0] != "todo" and not self.stopped and paused_until(load_memory()) is not None:
+                    self.child.terminate()
+                    self.stopped = True
                 wake = time.time() + 0.5
             else:
                 job, wake = self.next_job()
@@ -5714,7 +5736,8 @@ class Service:
 
     def stop(self):
         if self.child is not None:
-            self.child.terminate()
+            if not self.stopped:   # being told twice makes it quit without saving
+                self.child.terminate()
             try:
                 self.child.wait(20)
             except subprocess.TimeoutExpired:

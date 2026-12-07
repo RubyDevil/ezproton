@@ -30,8 +30,8 @@ BarWidget {
   readonly property bool busy: !!root.progress.step && !root.over
   readonly property real fraction: root.busy && typeof root.progress.fraction === "number" ? Math.max(0, Math.min(1, root.progress.fraction)) : -1
   readonly property string look: root.busy && (root.sync === "off" || root.sync === "idle" || root.sync === "paused") ? "syncing" : root.sync
-  // A pause starts once the sync that's running is done, so what was asked for is known before the
-  // service's state shows it. 0 is until resumed, otherwise it's a time.
+  // Stopping a sync takes a few seconds, so what was asked for is known before the service's state
+  // shows it. 0 is until resumed, otherwise it's a time.
   readonly property var pausedUntil: root.parse(memoryFile.text).paused
   readonly property bool pauseAsked: root.service && root.sync !== "off" && (root.sync === "paused" || root.pausedUntil === 0 || root.pausedUntil * 1000 > Date.now())
   readonly property string headline: {

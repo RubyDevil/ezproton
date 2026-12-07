@@ -4,7 +4,7 @@
   "state.idle": "Up to date",
   "state.syncing": "Syncing",
   "state.byhand": "Busy: started by hand",
-  "state.pausing": "Pausing after this sync",
+  "state.pausing": "Pausing…",
   "state.paused": "Paused",
   "state.attention": "Needs a look",
   "pause": "Pause",
