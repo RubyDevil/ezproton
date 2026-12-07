@@ -2399,7 +2399,8 @@ class Scope:
     passed through on the way to one that is, or not looked at.
 
     full     everything, except offloaded folders with nothing new in them (`resting`)
-    changed  the folders the service saw changing, here or on Drive
+    changed  the folders the service saw changing, here or on Drive. ANYWHERE among them stands for
+             all that differ here from the record: what changed while the service was off
     only     the paths a command was given; never deletes or moves anything"""
 
     def __init__(self, kind, flat=(), deep=(), resting=None, through=()):
@@ -2431,6 +2432,16 @@ class Scope:
         if rel in self.flat or rel in self.deep or rel in self.passage:
             return True
         return self.compares(parent_rel(rel))
+
+
+ANYWHERE = "/"   # no path inside a pair looks like this
+
+
+def differs(item, record):
+    """Whether something on this computer isn't what it was at the last sync. None: not there."""
+    if item is None or record is None or item.type != record.get("type"):
+        return item is not record
+    return item.type == "file" and (item.size, item.mtime_ns) != (record.get("size"), record.get("mtime_ns"))
 
 
 def follow_rules(entry, config, scan, memory, write):
@@ -2509,6 +2520,9 @@ def make_scope(entry, config, rules, scan, state, memory, seen, kind, rels, look
         return Scope("only", deep=rels)
     if kind == "changed":
         flat = set()
+        if ANYWHERE in rels:
+            rels = set(rels) - {ANYWHERE} | {
+                parent_rel(rel) for rel in {**local, **state} if differs(local.get(rel), state.get(rel))}
         for rel in rels:
             while rel and not (rel in local and local[rel].type == "dir"):
                 rel = parent_rel(rel)
@@ -4849,9 +4863,11 @@ class Service:
         self.next_full = {}      # pair -> when
         self.reports = None      # the question that's being asked
         self.ask_at = 0
+        self.asked = False       # whether Drive answered since the service started
         self.event = None        # everything on Drive up to this event was taken in,
         self.event_since = 0     # beginning at this time
-        self.looked = {}         # pair -> start of its last full sync, if that left nothing undone
+        self.looked = {}         # pair -> start of its last full sync, if nothing was left undone since
+        self.place = None        # what was saved last of these three
         self.failures = 0
         self.retry_at = 0
         self.tried = set()       # what was asked for, but failed: not again before retry_at
@@ -4862,6 +4878,11 @@ class Service:
         self.last_ok = read_json(service_path("service.json"), {}).get("last_ok", {})
         self.watcher = None
         self.load()
+        place = read_json(service_path("place.json"), {})
+        if place.get("config") == self.about():
+            self.event, self.event_since = place["event"], place["event_since"]
+            self.looked = {pair.local: place["looked"][pair.local] for pair in self.config.pairs
+                           if 0 < place["looked"].get(pair.local, 0) <= time.time() and os.path.exists(state_path(pair))}
 
     # Config and watching
 
@@ -4888,12 +4909,32 @@ class Service:
         same = before is not None and before.excludes == config.excludes
         for pair in config.pairs:
             if not same or not any(p.key == pair.key for p in before.pairs):
-                self.next_full[pair.local] = 0
+                self.look_through(pair.local)
         if same:
             old, new = ({r.path: (r.mode, r.delete, r.after) for r in c.rules} for c in (before, config))
             for path in set(old) | set(new):
                 if old.get(path) != new.get(path) and (os.path.lexists(path) or path in new):
                     self.ask_for(path)
+
+    def about(self):
+        """The part of the config that decides what a full sync looks at."""
+        return [[[pair.local, pair.remote] for pair in self.config.pairs], self.config.excludes,
+                [[rule.path, rule.mode, rule.delete, rule.after] for rule in self.config.rules]]
+
+    def save_place(self):
+        """Where to go on after a restart. Only once everything up to there is synced: going on from
+        an earlier place just means being told again."""
+        if self.event and not self.changed and self.child is None and not self.config.problems:
+            place = {"config": self.about(), "event": self.event, "event_since": self.event_since,
+                     "looked": dict(self.looked)}
+            if place != self.place:
+                atomic_write(service_path("place.json"), json.dumps(place))
+                self.place = place
+
+    def look_through(self, *pairs):
+        for pair in pairs:
+            self.next_full[pair] = 0
+            self.looked.pop(pair, None)
 
     def ask_for(self, path):
         change_memory(lambda memory: memory["todo"].append(path) if path not in memory["todo"] else None)
@@ -4911,7 +4952,7 @@ class Service:
         reload = False
         for folder, name, is_folder, mask in self.watcher.read():
             if folder is None:
-                self.next_full = dict.fromkeys(self.next_full, 0)
+                self.look_through(*self.next_full)
                 reload = True   # folders may have been created unseen
             elif folder == CONFIG_DIR:
                 reload = reload or name in CONFIG_FILES
@@ -4957,7 +4998,7 @@ class Service:
         if not self.event or answer["all"]:
             self.event_since = now
         if answer["all"]:
-            self.next_full = dict.fromkeys(self.next_full, 0)
+            self.look_through(*self.next_full)
         self.event = answer["last"]
         for pair, folders in answer["folders"].items():
             self.add_changed(pair, dict.fromkeys(folders, True))
@@ -4967,8 +5008,12 @@ class Service:
         self.ask_at = now + self.ASK_EVERY
         # As long as Drive reports every change, there's no need to look through it.
         for pair, started in self.looked.items():
-            if started >= self.event_since and self.next_full.get(pair):
+            if started >= self.event_since:
                 self.next_full[pair] = max(self.next_full[pair], min(now + self.config.drive_check, started + self.LOOK_ANYWAY))
+                if not self.asked:
+                    self.add_changed(pair, {ANYWHERE: False})
+        self.asked = True
+        self.save_place()
 
     def busy(self):
         return self.child is not None or lock_is_held()
@@ -4999,8 +5044,8 @@ class Service:
             if now >= ready:
                 return ("changed", self.changed), now
             return None, ready
-        if self.reports and not self.event:
-            return None, now + 0.5   # a full sync only counts if it starts after the first event is known
+        if self.reports and not self.asked:
+            return None, now + 0.5   # a full sync may not be needed, and only counts if it starts after the first event
         for pair in sorted(self.config.pairs, key=lambda pair: self.next_full.get(pair.local, 0)):
             if now >= self.next_full.get(pair.local, 0):
                 return ("full", pair.local), now
@@ -5042,6 +5087,7 @@ class Service:
             self.failures += 1
             self.tried = set(argument) if what == "todo" else self.tried
             self.retry_at = now + min(1800, 30 * 2 ** min(self.failures, 6))
+            self.ask_at = min(self.ask_at, self.retry_at)
             problem = next((line for line in lines if line.startswith("ezproton: ")), lines[-1] if lines else "a sync failed")
             self.say("attention", problem.removeprefix("ezproton: "), tell=self.failures == 3)
             return
@@ -5054,6 +5100,7 @@ class Service:
             # Looking through a big Drive folder takes a while: leave it alone for longer, then.
             self.next_full[argument] = now + max(self.config.drive_check, 4 * (now - self.started))
             self.last_ok[argument] = now
+        self.save_place()
         if code == LIMIT:
             self.say("attention", f"A sync would delete more than {self.config.delete_limit} items, so it's waiting for "
                      "you. Look with \"ezproton preview\", then run \"ezproton sync --yes\".", tell=True)

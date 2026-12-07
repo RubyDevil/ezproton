@@ -3549,17 +3549,39 @@ class RandomTests(RuleTestCase):
             self.tearDown()
             self.setUp()
 
-    def test_a_full_sync_finds_nothing_that_drive_didnt_report(self):
+    def change_here(self, pick, text):
+        """One random change on this computer. Returns what it was."""
+        school = self.home / "School"
+        items = sorted(school.rglob("*"))
+        path, folder = pick.choice(items or [school]), pick.choice([school] + [p for p in items if p.is_dir()])
+        target = folder / f"{'folder' if path.is_dir() else 'file'}{pick.randint(1, 3)}"
+        what = pick.choice(("write", "write", "delete", "move", "move"))
+        if what == "write":
+            target = folder / pick.choice(("", "folder1", "folder2")) / f"file{pick.randint(1, 3)}"
+            target.parent.mkdir(exist_ok=True)
+            target.write_text(text)
+        elif what == "delete" and len(items) > 4:
+            shutil.rmtree(path) if path.is_dir() else path.unlink()
+        elif what == "move" and not target.exists() and path != folder and path not in folder.parents:
+            os.rename(path, target)
+        return f"{what} {path} {target}"
+
+    def test_a_full_sync_finds_nothing_that_catching_up_didnt(self):
+        """What changed on Drive is reported, and what changed here is found in the records."""
         for seed in range(int(os.environ.get("EZPROTON_RANDOM_REPORTS") or 1)):
             pick, log, event = random.Random(seed), [f"seed {seed}"], 0
             for folder in self.FOLDERS:
                 self.drive_put(f"{self.remote}/{folder}/file1", folder)
             self.ok("sync")
             for step in range(12):
+                here = pick.random() < 0.5
                 for change in range(pick.randint(1, 4)):
+                    if here:
+                        log.append(self.change_here(pick, f"{seed} {step} {change}"))
+                        continue
                     with self.drive() as d:
                         nodes = [(d.path_of(n), n["type"]) for n in d.descendants(d.resolve_live(self.remote)) if d.is_live(n)]
-                    path, kind = pick.choice(nodes)
+                    path, kind = pick.choice(nodes or [(self.remote, "folder")])
                     folder = pick.choice([self.remote] + [path for path, kind in nodes if kind == "folder"])
                     target = f"{folder}/{kind}{pick.randint(1, 3)}"
                     what = pick.choice(("put", "put", "trash", "move", "move"))
@@ -3574,7 +3596,8 @@ class RandomTests(RuleTestCase):
                 folders, event = self.reported(event)
                 log.append(str(folders))
                 (self.tmp / "changed.json").write_text(
-                    json.dumps({pair: dict.fromkeys(rels, True) for pair, rels in folders.items()}))
+                    json.dumps({str(self.home / "School"): {
+                        "/": False, **dict.fromkeys(folders.get(str(self.home / "School"), ()), True)}}))
                 log.append(self.ok("sync", env={"EZPROTON_CHANGED": str(self.tmp / "changed.json")}).stdout)
                 left = self.ok("preview").stdout
                 self.assertIn("nothing to do", left, "\n".join(log) + left)
@@ -3973,6 +3996,58 @@ class DriveReportsTests(ServiceTestCase):
         self.ok("resume")
         self.wait(lambda: (self.home / "School/a/new").exists(), "the change", 90)
 
+    def restart(self, meanwhile=lambda: None, **env):
+        """Stop the service, do something, and start it again. Returns the folders it listed."""
+        self.settle()
+        before = len(self.asked())
+        self.stop()
+        meanwhile()
+        self.clear_calls()
+        self.start(**env)
+        self.wait(lambda: len(self.asked()) > before, "the first question")
+        self.settle()
+        return set(self.listed_folders())
+
+    def test_after_a_restart_it_goes_on_where_it_was(self):
+        self.start()
+        self.assertEqual(self.restart(), {"School"})
+
+        def meanwhile():
+            self.drive_put(f"{self.remote}/a/there", "T")
+            self.change(lambda d, at: at("b/sub/deep").update(name="deeper"))
+            self.mkfile("School/a/f", "edited")
+            self.mkfile("School/new/here", "H")
+            (self.home / "School/a/g").unlink()
+        self.assertNotIn("c", self.restart(meanwhile))
+        self.assertEqual(self.files(), {"a/f": "edited", "a/there": "T", "new/here": "H", "b/sub/deeper": "b/sub/deep",
+                                        "c/other": "c/other"})
+        self.assertEqual(self.drive_read(f"{self.remote}/a/f"), "edited")
+        self.assertEqual(self.drive_read(f"{self.remote}/new/here"), "H")
+        self.assertFalse(self.drive_exists(f"{self.remote}/a/g"))
+        self.stop()
+        self.assertIn("nothing to do", self.ok("preview").stdout)
+
+    def test_after_a_restart_it_looks_through_everything_if_it_has_to(self):
+        self.start()
+        everything = {"School", "a", "b", "sub", "c"}
+        with self.subTest("the config changed"):
+            self.assertEqual(self.restart(lambda: self.write_config("exclude", "*.iso\n")), everything)
+        with self.subTest("the record is gone"):
+            self.assertEqual(self.restart(lambda: next((self.state / "sync").glob("*.json")).unlink()), everything)
+        with self.subTest("the events don't go back far enough"):
+            self.assertEqual(self.restart((self.tmp / "forget").touch), everything)
+
+    def test_what_was_waiting_when_it_was_stopped_is_still_done(self):
+        """Drive already told the service, but it was stopped before it got to it."""
+        self.start(EZPROTON_SETTLE="1000")
+        self.settle()
+        self.drive_put(f"{self.remote}/a/there", "T")
+        self.wait(lambda: self.service_state()["pending"], "the report")
+        self.service.kill()
+        self.service.communicate()
+        self.start()
+        self.wait(lambda: (self.home / "School/a/there").exists(), "the change")
+
     def test_signing_in_later_is_noticed(self):
         self.env["FAKE_EZ_LOGGED_OUT"] = str(self.tmp / "signed-out")
         (self.tmp / "signed-out").touch()
@@ -3993,6 +4068,7 @@ class LookAnywayTests(unittest.TestCase):
         self.ez.time = types.SimpleNamespace(time=lambda: self.now)
         self.service = service = object.__new__(self.ez.Service)
         service.config = types.SimpleNamespace(drive_check=1800, pairs=[])
+        service.asked, service.save_place = True, lambda: None
         service.child, service.changed, service.looked = None, {}, {"pair": self.now}
         service.event, service.event_since, service.next_full = "1", self.now - 1, {"pair": self.now + 1800}
 
@@ -4006,6 +4082,15 @@ class LookAnywayTests(unittest.TestCase):
             self.service.finish(code)
             self.assertEqual(self.service.looked, looked)
 
+    def test_drive_is_asked_again_before_the_next_try(self):
+        """Without a connection at first, as when the Wi-Fi isn't there yet after signing in. Otherwise
+        the next try would look through everything."""
+        self.service.say = lambda *args, **more: None
+        self.service.job, self.service.stopped, self.service.output = ("full", "pair"), False, io.StringIO()
+        self.service.failures, self.service.tried, self.service.ask_at = 0, set(), self.now + 10_000
+        self.service.finish(self.ez.ERROR)
+        self.assertEqual(self.service.ask_at, self.service.retry_at)
+
     def test_what_drive_reported_stays_so_when_it_changes_here_too(self):
         self.service.add_changed("pair", {"a": True, "b": False})
         self.service.add_changed("pair", {"a": False, "b": False, "c": True})
@@ -4016,7 +4101,7 @@ class LookAnywayTests(unittest.TestCase):
         self.ez.paused_until = lambda memory: None
         self.service.config.problems, self.service.config.pairs = [], [types.SimpleNamespace(local="pair")]
         self.service.state, self.service.retry_at, self.service.tried = "idle", 0, set()
-        self.service.next_full, self.service.event, self.service.reports = {"pair": 0}, None, object()
+        self.service.next_full, self.service.asked, self.service.reports = {"pair": 0}, False, object()
         self.assertIsNone(self.service.next_job()[0])
         self.service.reports = None
         self.assertEqual(self.service.next_job()[0], ("full", "pair"))
