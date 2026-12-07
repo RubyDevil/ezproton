@@ -88,8 +88,9 @@ The Proton login is stored in your desktop keyring.
 ### Optional: `ezproton-drive`
 
 Experimental. A second way to reach Drive, built on
-[Proton's SDK](https://github.com/ProtonDriveApps/sdk). One program does everything at once, reports
-progress during uploads and [restores trashed items by ID](#restoring-from-drives-trash).
+[Proton's SDK](https://github.com/ProtonDriveApps/sdk). One program does everything at once, tells the
+[background service](#running-it-automatically) what changed on Drive, reports progress during
+uploads and [restores trashed items by ID](#restoring-from-drives-trash).
 
 ```sh
 sdk/install.sh --user       # or without --user, for everyone (uses sudo)
@@ -544,7 +545,9 @@ wasn't finished is picked up by the next sync.
 - **Changes here** are synced a few seconds after they stop.
 - **Changes on Drive** are found by looking through it, since `proton-drive` can't announce them:
   every `drive-check` (30 minutes), or less often when looking takes long (it rests four times as
-  long as the last look took).
+  long as the last look took). [`ezproton-drive`](#optional-ezproton-drive) can: with that, the
+  service asks every 30 seconds what changed, and syncs only those folders. It still looks through
+  everything when it starts, once a day, and whenever something was skipped.
 - **`offload` and `restore`** are handed to the service while it runs, so they return at once.
   They go before everything else, even during a pause.
 - **The deletion limit** still holds: it stops, says so in a notification and in `status`, and

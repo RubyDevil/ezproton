@@ -37,7 +37,7 @@ class FakeSdk {
     during = async (_name: string, _signal: AbortSignal) => {};
 
     constructor() {
-        this.add(null, 'my-files', 'folder');
+        this.add(null, 'my-files', 'folder', '', { treeEventScopeId: 'volume' });
     }
 
     add(parent: any, name: string, type = 'file', content = '', more = {}) {
@@ -57,6 +57,23 @@ class FakeSdk {
 
     get root() {
         return this.nodes.get('uid-0');
+    }
+
+    events: any[] = [{ eventId: 'e0', type: 'node_created', nodeUid: 'uid-0' }];
+
+    async *iterateEvents(scope: string, since?: string) {
+        assert.equal(scope, 'volume');
+        if (!since) {
+            yield { eventId: this.events.at(-1).eventId, type: 'fast_forward' };
+            return;
+        }
+        yield* this.events.slice(this.events.findIndex((event) => event.eventId === since) + 1);
+    }
+
+    async *iterateNodes(uids: string[]) {
+        for (const uid of uids) {
+            yield this.nodes.get(uid) ?? { missingUid: uid };
+        }
     }
 
     inside(folder: any) {
@@ -284,6 +301,43 @@ test('an item the SDK says nothing about counts as failed, and nothing is asked 
     assert.deepEqual(await drive.trash({ paths: ['/my-files/a'] }), { '/my-files/a': 'Proton gave no answer' });
     assert.deepEqual(await drive.trash({ paths: ['/my-files/b'] }), { '/my-files/b': 'Node not found: b' });
     assert.equal(asked, 1);
+});
+
+// --- what changed on Drive ------------------------------------------------------------------
+
+test('changes are the items as they are now, each of them once', async () => {
+    const { last, ...nothing } = await drive.changes({}, request);
+    assert.deepEqual(nothing, { all: false, more: false, nodes: [] });
+    assert.deepEqual(await drive.changes({ since: last }, request), { last, ...nothing });
+
+    const song = sdk.add(sdk.root, 'song');
+    sdk.events.push(
+        { eventId: 'e1', type: 'node_created', nodeUid: song.uid },
+        { eventId: 'e2', type: 'node_deleted', nodeUid: 'gone' },
+        { eventId: 'e3', type: 'node_updated', nodeUid: song.uid },
+        { eventId: 'e4', type: 'fast_forward' },
+    );
+    const nodes = [song, { missingUid: 'gone' }];
+    assert.deepEqual(await drive.changes({ since: last }, request), { last: 'e4', all: false, more: false, nodes });
+});
+
+test('many changes come in parts', async () => {
+    for (let n = 1; n <= 1200; n++) {
+        sdk.events.push({ eventId: `e${n}`, type: 'node_deleted', nodeUid: `n${n}` });
+    }
+    const parts = [];
+    let part: { last?: string; more: boolean; nodes: any[] } = { last: 'e0', more: true, nodes: [] };
+    while (part.more) {
+        part = await drive.changes({ since: part.last }, request);
+        parts.push(part.nodes.map((node) => node.missingUid));
+    }
+    assert.deepEqual(parts.map((part) => part.length), [500, 500, 200]);
+    assert.equal(new Set(parts.flat()).size, 1200);
+});
+
+test('it says so when the events do not go back far enough', async () => {
+    sdk.events.push({ eventId: 'e9', type: 'tree_refresh' });
+    assert.deepEqual(await drive.changes({ since: 'e0' }, request), { last: 'e9', all: true, more: false, nodes: [] });
 });
 
 // --- uploads --------------------------------------------------------------------------------

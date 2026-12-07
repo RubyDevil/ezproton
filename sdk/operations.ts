@@ -15,7 +15,9 @@ export interface Proton {
         | 'getFileRevisionUploader'
         | 'getFileUploader'
         | 'getNode'
+        | 'iterateEvents'
         | 'iterateFolderChildren'
+        | 'iterateNodes'
         | 'moveNodes'
         | 'renameNode'
         | 'restoreNodes'
@@ -44,6 +46,9 @@ type Reasons = Record<string, string | null>;
 
 /** How many files a request transfers at the same time, like Proton's own CLI. */
 const TRANSFERS = 5;
+
+/** How many changed items are reported at once. After a big upload there can be very many. */
+const CHANGES = 500;
 
 // They have no content to download. Proton's CLI skips them too.
 const PROTON_DOCUMENT = /^application\/vnd\.proton\.(doc|sheet)$/;
@@ -182,6 +187,30 @@ export function operations({ sdk, find, read }: Proton) {
         return failed;
     }
 
+    /**
+     * The items that changed on Drive after the event `since`, as they are now, up to the event `last`.
+     * Without `since`: nothing but the newest event.
+     */
+    async function changes({ since }: { since?: string }, { signal }: Request) {
+        const { treeEventScopeId } = await find('/my-files');
+        const uids = new Set<string>();
+        let last = since;
+        let all = false; // the events don't go back that far: anything can have changed
+        for await (const event of sdk.iterateEvents(treeEventScopeId, since, signal)) {
+            const type: string = event.type;
+            last = event.eventId;
+            all ||= type === 'tree_refresh';
+            if ('nodeUid' in event) {
+                uids.add(event.nodeUid);
+            }
+            if (uids.size === CHANGES) {
+                break;
+            }
+        }
+        const nodes = await Array.fromAsync(sdk.iterateNodes([...uids], signal));
+        return { last, all, more: uids.size === CHANGES, nodes };
+    }
+
     return {
         info: ({ path: drivePath }: { path: string }) => find(drivePath),
         list: async ({ path: drivePath }: { path: string }, { signal }: Request) =>
@@ -199,6 +228,7 @@ export function operations({ sdk, find, read }: Proton) {
         restore: ({ paths }: { paths: string[] }) => each(paths, (nodes) => sdk.restoreNodes(nodes)),
         upload,
         download,
+        changes,
     };
 }
 

@@ -28,6 +28,7 @@ import time
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 EZPROTON = HERE.parent / "ezproton"
@@ -1674,7 +1675,7 @@ class SdkTests(EzTestCase):
         self.assertNotIn("ezproton-drive", result.stdout + result.stderr)
 
     def test_proton_drive_is_used_when_it_isnt_signed_in(self):
-        result = self.ok("sync", env={"FAKE_EZ_LOGGED_OUT": "1"})
+        result = self.ok("sync", env={"FAKE_EZ_LOGGED_OUT": "/"})
         self.assertIn("You need to login first", result.stderr)
         self.assert_synced()
 
@@ -1689,7 +1690,7 @@ class SdkTests(EzTestCase):
         self.assertEqual(self.helpers(), 0)
         chosen = {"EZPROTON_DRIVE": "ezproton-drive"}
         self.assertIn("through ezproton-drive", self.ok("check", env=chosen).stdout)
-        result = self.run_ez("sync", env=dict(chosen, FAKE_EZ_LOGGED_OUT="1"))
+        result = self.run_ez("sync", env=dict(chosen, FAKE_EZ_LOGGED_OUT="/"))
         self.assertEqual(result.returncode, 1)
         self.assertIn('Log in with "ezproton-drive login"', result.stderr)
         result = self.run_ez("sync", env={"EZPROTON_DRIVE": "rclone"})
@@ -3421,7 +3422,7 @@ class PartialSyncTests(RuleTestCase):
 
     def changed(self, *rels, code=0):
         path = self.tmp / "changed.json"
-        path.write_text(json.dumps({str(self.home / "School"): list(rels)}))
+        path.write_text(json.dumps({str(self.home / "School"): dict.fromkeys(rels, False)}))
         result = self.run_ez("sync", env={"EZPROTON_CHANGED": str(path), "EZPROTON_SERVICE": "1"})
         self.assertEqual(result.returncode, code, result.stdout + result.stderr)
         return result
@@ -3497,8 +3498,18 @@ class RandomTests(RuleTestCase):
                         found.add(d.content(node).decode())
         return found
 
+    def reported(self, since):
+        """(the folders the service would sync because of Drive's events, the last event)"""
+        with self.drive() as d, mock.patch.dict(os.environ, self.env):
+            ez, events = load_ezproton(), d.db["events"]
+            nodes = [d.to_json(d.db["nodes"][uid]) for uid in dict.fromkeys(events[since:])]
+            root = d.resolve_live(self.remote)
+            drive = types.SimpleNamespace(info=lambda path: root and d.to_json(root))
+            return ez.changed_folders(drive, ez.load_config().pairs, nodes), len(events)
+
     def play(self, seed):
         pick = random.Random(seed)
+        event = 0
         school, day, log = self.home / "School", 0, []
         serial = iter(range(10 ** 6))
 
@@ -3594,15 +3605,20 @@ class RandomTests(RuleTestCase):
             for _ in range(pick.randint(1, 4)):
                 change()
             day += pick.choice((0, 0, 1, 4, 9))
-            how = pick.choice(("sync", "sync", "full", "part", "changed", "now"))
+            how = pick.choice(("sync", "sync", "full", "part", "changed", "reported", "reported", "now"))
             part = local("dir")
             if how == "part" and part:
                 run("sync", str(part))
             elif how == "now" and part:
                 run("offload", str(part), "--now")
-            elif how == "changed":
+            elif how in ("changed", "reported"):
                 folders = [str(p.relative_to(school)) for p in school.rglob("*") if p.is_dir()] + [""]
-                (self.tmp / "changed.json").write_text(json.dumps({str(school): pick.sample(folders, len(folders) // 2 + 1)}))
+                changed = dict.fromkeys(pick.sample(folders, len(folders) // 2 + 1), False)
+                if how == "reported":
+                    folders, event = self.reported(event)
+                    changed.update(dict.fromkeys(folders.get(str(school), ()), True))
+                log.append(f"{how} {changed}")
+                (self.tmp / "changed.json").write_text(json.dumps({str(school): changed}))
                 run("sync", "--yes", EZPROTON_CHANGED=str(self.tmp / "changed.json"), EZPROTON_SERVICE="1")
             else:
                 run("sync", "--yes", *(["--full"] if how == "full" else []))
@@ -3618,6 +3634,38 @@ class RandomTests(RuleTestCase):
         for seed in range(int(seeds)) if ":" not in seeds else range(*map(int, seeds.split(":"))):
             with self.subTest(seed=seed):
                 self.play(seed)
+            self.tearDown()
+            self.setUp()
+
+    def test_a_full_sync_finds_nothing_that_drive_didnt_report(self):
+        for seed in range(int(os.environ.get("EZPROTON_RANDOM_REPORTS") or 1)):
+            pick, log, event = random.Random(seed), [f"seed {seed}"], 0
+            for folder in self.FOLDERS:
+                self.drive_put(f"{self.remote}/{folder}/file1", folder)
+            self.ok("sync")
+            for step in range(12):
+                for change in range(pick.randint(1, 4)):
+                    with self.drive() as d:
+                        nodes = [(d.path_of(n), n["type"]) for n in d.descendants(d.resolve_live(self.remote)) if d.is_live(n)]
+                    path, kind = pick.choice(nodes)
+                    folder = pick.choice([self.remote] + [path for path, kind in nodes if kind == "folder"])
+                    target = f"{folder}/{kind}{pick.randint(1, 3)}"
+                    what = pick.choice(("put", "put", "trash", "move", "move"))
+                    if what == "put":
+                        target = f"{folder}/{pick.choice(('', 'folder1/', 'folder2/'))}file{pick.randint(1, 3)}"
+                        self.drive_put(target, f"{seed} {step} {change}")
+                    elif what == "trash" and len(nodes) > 4:
+                        self.drive_trash(path)
+                    elif what == "move" and not self.drive_exists(target) and not f"{folder}/".startswith(f"{path}/"):
+                        self.drive_move(path, folder, os.path.basename(target))
+                    log.append(f"{what} {path} {target}")
+                folders, event = self.reported(event)
+                log.append(str(folders))
+                (self.tmp / "changed.json").write_text(
+                    json.dumps({pair: dict.fromkeys(rels, True) for pair, rels in folders.items()}))
+                log.append(self.ok("sync", env={"EZPROTON_CHANGED": str(self.tmp / "changed.json")}).stdout)
+                left = self.ok("preview", "sync").stdout
+                self.assertIn("nothing to do", left, "\n".join(log) + left)
             self.tearDown()
             self.setUp()
 
@@ -3649,14 +3697,8 @@ class StatusTests(RuleTestCase):
         self.assertIn("the first in 3 days", text)
 
 
-class ServiceTests(RuleTestCase):
-    def setUp(self):
-        super().setUp()
-        self.env["EZPROTON_SETTLE"] = "0.3"
-        self.mkfile("School/a/f", "F")
-        self.mkfile("School/Old/o", "O")
-        self.ok("sync")
-        self.service = None
+class ServiceTestCase(RuleTestCase):
+    service = None
 
     def tearDown(self):
         self.stop()
@@ -3693,6 +3735,15 @@ class ServiceTests(RuleTestCase):
             time.sleep(0.1)
         log = self.state / "service.log"
         self.fail(f"waited too long for {what}: {self.service_state()}\n{log.read_text() if log.exists() else ''}")
+
+
+class ServiceTests(ServiceTestCase):
+    def setUp(self):
+        super().setUp()
+        self.env["EZPROTON_SETTLE"] = "0.3"
+        self.mkfile("School/a/f", "F")
+        self.mkfile("School/Old/o", "O")
+        self.ok("sync")
 
     def fake_systemd(self):
         """systemctl that starts and stops the service the way systemd would."""
@@ -3830,6 +3881,191 @@ fi
         self.assertEqual(self.calls(), [])   # it waits before trying again
 
 
+class DriveReportsTests(ServiceTestCase):
+    """The service with ezproton-drive, which tells it what changed on Drive (issue #24)."""
+
+    def setUp(self):
+        super().setUp()
+        self.install_fake("ezproton-drive")
+        self.env.update(EZPROTON_SETTLE="0.2", EZPROTON_ASK_EVERY="0.3", FAKE_EZ_FORGETS=str(self.tmp / "forget"))
+        for name in ("a/f", "a/g", "b/sub/deep", "c/other"):
+            self.mkfile(f"School/{name}", name)
+        self.ok("sync")
+
+    def asked(self):
+        log = self.drive_root / "asked.log"
+        return log.read_text().split() if log.exists() else []
+
+    def settle(self):
+        """Wait until the service knows everything and has nothing left to do."""
+        quiet = time.time()
+        end = quiet + 30
+        while time.time() - quiet < 1.5:
+            self.assertLess(time.time(), end, "never quiet")
+            with self.drive() as d:
+                known = self.asked()[-1:] == [str(len(d.db["events"]))]
+            if not known or self.service_state()["state"] == "syncing" or self.service_state()["pending"]:
+                quiet = time.time()
+            time.sleep(0.05)
+
+    def change(self, work):
+        with self.drive() as d:
+            work(d, lambda rel: d.resolve_live(f"{self.remote}/{rel}" if rel else self.remote))
+
+    def files(self):
+        return {str(p.relative_to(self.home / "School")): p.read_text()
+                for p in (self.home / "School").rglob("*") if p.is_file()}
+
+    def test_only_the_folders_that_changed_are_looked_at(self):
+        self.start()
+        self.settle()
+        self.clear_calls()
+        self.drive_put(f"{self.remote}/a/new", "N")
+        self.drive_put(f"{self.remote}/a/f", "changed")
+        self.settle()
+        self.assertEqual((self.read("School/a/new"), self.read("School/a/f")), ("N", "changed"))
+        self.assertEqual(set(self.listed_folders()), {"School", "a"})
+
+    def test_what_ezproton_did_itself_causes_nothing(self):
+        self.start()
+        self.settle()
+        self.mkfile("School/a/mine", "M")
+        self.mkfile("School/new/sub/mine", "M")
+        (self.home / "School/a/g").unlink()
+        self.wait(lambda: self.drive_exists(f"{self.remote}/new/sub/mine")
+                  and not self.drive_exists(f"{self.remote}/a/g"), "the changes to be synced")
+        self.wait(lambda: self.service_state()["state"] == "idle" and not self.service_state()["pending"], "the end")
+        self.clear_calls()
+        self.settle()
+        self.assertEqual(self.calls_of("list"), [])
+
+    def test_new_moved_replaced_and_deleted_folders(self):
+        self.start()
+        self.settle()
+        inode = (self.home / "School/b/sub/deep").stat().st_ino
+
+        def work(d, at):
+            at("b")["name"] = "renamed"
+            at("a/f")["parent"] = at("c")["uid"]
+            d.trash(at("c/other"))
+        self.change(work)
+        self.drive_put(f"{self.remote}/x/y/z", "Z")
+        self.settle()
+        expected = {"renamed/sub/deep": "b/sub/deep", "a/g": "a/g", "c/f": "a/f", "x/y/z": "Z"}
+        self.assertEqual(self.files(), expected)
+        self.assertEqual((self.home / "School/renamed/sub/deep").stat().st_ino, inode)   # moved, not downloaded
+
+        self.drive_trash(f"{self.remote}/x")
+        self.drive_put(f"{self.remote}/x/y/other", "O")
+        self.settle()
+        self.assertEqual(self.files(), {**{k: v for k, v in expected.items() if k != "x/y/z"}, "x/y/other": "O"})
+
+        self.drive_trash(f"{self.remote}/renamed")
+        self.change(lambda d, at: at("x/y").update(parent="ROOT"))   # out of the pair
+        self.settle()
+        self.assertEqual(self.files(), {"a/g": "a/g", "c/f": "a/f"})
+        # And the records are right: a full sync has nothing to do.
+        self.stop()
+        self.assertIn("nothing to do", self.ok("preview", "sync").stdout)
+
+    def test_deleted_for_good(self):
+        self.start()
+        self.settle()
+        with self.drive() as d:
+            for node in [d.resolve_live(f"{self.remote}/{rel}") for rel in ("a/f", "b", "b/sub", "b/sub/deep")]:
+                del d.db["nodes"][node["uid"]]
+        self.settle()
+        self.assertEqual(self.files(), {"a/g": "a/g", "c/other": "c/other"})
+
+    def test_a_change_here_never_deletes_what_drive_didnt_report(self):
+        """Something missing from a folder that changed here may have been moved."""
+        self.start(EZPROTON_ASK_EVERY="1000")
+        self.change(lambda d, at: at("a/f").update(parent=at("c")["uid"]))
+        self.mkfile("School/a/here", "H")
+        self.wait(lambda: self.drive_exists(f"{self.remote}/a/here"), "the change here")
+        self.wait(lambda: self.service_state()["state"] == "idle", "the end")
+        self.assertEqual(self.read("School/a/f"), "a/f")
+
+    def test_everything_is_looked_at_when_the_events_dont_go_back_far_enough(self):
+        self.start()
+        self.settle()
+        (self.tmp / "forget").touch()
+        self.drive_put(f"{self.remote}/b/sub/new", "N")
+        self.wait(lambda: (self.home / "School/b/sub/new").exists(), "the change")
+        self.assertFalse((self.tmp / "forget").exists())
+        self.assertIn("c", self.listed_folders())
+
+    def test_a_pause_also_stops_the_questions(self):
+        self.start()
+        self.settle()
+        self.ok("pause")
+        self.wait(lambda: self.service_state()["state"] == "paused", "the pause")
+        time.sleep(0.5)
+        before = len(self.asked())
+        self.drive_put(f"{self.remote}/a/new", "N")
+        time.sleep(1.5)
+        self.assertEqual(len(self.asked()), before)
+        self.ok("resume")
+        self.wait(lambda: (self.home / "School/a/new").exists(), "the change", 90)
+
+    def test_signing_in_later_is_noticed(self):
+        self.env["FAKE_EZ_LOGGED_OUT"] = str(self.tmp / "signed-out")
+        (self.tmp / "signed-out").touch()
+        self.start(EZPROTON_ASK_EVERY="0.1")
+        self.assertEqual(self.asked(), [])
+        (self.tmp / "signed-out").unlink()
+        self.wait(self.asked, "the first question")
+
+
+class LookAnywayTests(unittest.TestCase):
+    """When the service looks through all of Drive, although that reports what changes."""
+
+    def setUp(self):
+        self.now = 100_000
+        self.ez = load_ezproton()
+        self.ez.lock_is_held = lambda: False
+        self.ez.Reports = lambda pairs, since: None
+        self.ez.time = types.SimpleNamespace(time=lambda: self.now)
+        self.service = service = object.__new__(self.ez.Service)
+        service.config = types.SimpleNamespace(drive_check=1800, pairs=[])
+        service.child, service.changed, service.looked = None, {}, {"pair": self.now}
+        service.event, service.event_since, service.next_full = "1", self.now - 1, {"pair": self.now + 1800}
+
+    def test_an_answer_that_comes_during_a_run_is_asked_for_again(self):
+        self.ez.lock_is_held = lambda: True
+        self.hear(600, folders={"pair": {"a"}})
+        self.assertEqual((self.service.event, self.service.changed, self.service.reports), ("1", {}, None))
+
+    def hear(self, after, **answer):
+        """How long until the next look, after an answer that comes this much later."""
+        self.now += after
+        answer = {"last": "2", "all": False, "more": False, "folders": {}, **answer}
+        self.service.reports = types.SimpleNamespace(is_alive=lambda: False, answer=answer)
+        self.service.follow_drive()
+        return self.service.next_full["pair"] - self.now
+
+    def test_each_answer_puts_it_off_but_not_for_more_than_a_day(self):
+        self.assertEqual(self.hear(600), 1800)
+        self.assertEqual(self.hear(1700), 1800)
+        self.assertEqual(self.hear(24 * 3600 - 2300 - 60), 60)
+
+    def test_it_isnt_put_off_in_the_middle_of_an_answer(self):
+        self.assertEqual(self.hear(600, more=True), 1200)
+
+    def test_it_isnt_put_off_if_the_last_look_began_before_the_first_event(self):
+        self.service.looked["pair"] = self.service.event_since - 1
+        self.assertEqual(self.hear(600), 1200)
+
+    def test_it_isnt_put_off_if_something_was_left_undone(self):
+        self.service.looked = {}
+        self.assertEqual(self.hear(600), 1200)
+
+    def test_it_comes_at_once_if_reports_were_missed(self):
+        self.hear(0, all=True)
+        self.hear(1)
+        self.assertEqual(self.service.next_full, {"pair": 0})
+
+
 class FolioTests(RuleTestCase):
     """The optional Folio menu, installed the way a person would and run the way Folio does."""
 
@@ -3933,12 +4169,19 @@ class FakeDrive:
         if self.db_path.exists():
             self.db = json.loads(self.db_path.read_text())
         else:
-            self.db = {"seq": 0, "nodes": {"ROOT": self.node("ROOT", None, ROOT_NAME, "folder")}}
+            self.db = {"seq": 0, "events": ["ROOT"], "nodes": {"ROOT": self.node("ROOT", None, ROOT_NAME, "folder")}}
+        self.before = self.snapshot()
         return self
+
+    def snapshot(self):
+        return {uid: json.dumps(node) for uid, node in self.db["nodes"].items()}
 
     def __exit__(self, *exc):
         if exc[0] is None:
-            self.db_path.write_text(json.dumps(self.db))
+            after = self.snapshot()
+            self.db["events"] += [uid for uid in {**self.before, **after} if self.before.get(uid) != after.get(uid)]
+            if after != self.before or not self.db_path.exists():
+                self.db_path.write_text(json.dumps(self.db))
         self.lock.close()
 
     # Nodes ------------------------------------------------------------------------------
@@ -4625,6 +4868,8 @@ class FakeHelper:
     def __init__(self):
         with open(Path(os.environ["FAKE_PD_ROOT"]) / "helpers.log", "a") as log:
             log.write(f"{os.getpid()}\n")
+        # Like the real one, it only looks for a login when it starts.
+        self.signed_out = os.path.exists(os.environ.get("FAKE_EZ_LOGGED_OUT", ""))
         self.running = {}
         self.lock = threading.Lock()
         self.env = dict(os.environ, FAKE_PD_EXACT="1", FAKE_PD_PARENT=str(os.getppid()))
@@ -4661,7 +4906,7 @@ class FakeHelper:
 
     def answer(self, request):
         number, what = request["id"], request["do"]
-        if os.environ.get("FAKE_EZ_LOGGED_OUT"):
+        if self.signed_out:
             return self.send(number, error="You need to login first")
         try:
             self.send(number, result=getattr(self, f"do_{what}", self.look_up)(request))
@@ -4729,6 +4974,20 @@ class FakeHelper:
         return reasons
 
     do_move = do_trash = do_restore = each
+
+    def do_changes(self, request):
+        """Three at a time, and event numbers for IDs. FAKE_EZ_FORGETS: the events don't go back."""
+        with open(Path(os.environ["FAKE_PD_ROOT"]) / "asked.log", "a") as log:
+            log.write(f"{request.get('since')}\n")
+        with FakeDrive(os.environ["FAKE_PD_ROOT"]) as d:
+            events, nodes = d.db["events"], d.db["nodes"]
+            since = int(request.get("since", len(events)))
+            if os.path.exists(os.environ.get("FAKE_EZ_FORGETS", "")):
+                os.unlink(os.environ["FAKE_EZ_FORGETS"])
+                return {"last": str(len(events)), "all": True, "more": False, "nodes": []}
+            part = events[since:since + 3]
+            return {"last": str(since + len(part)), "all": False, "more": since + len(part) < len(events),
+                    "nodes": [d.to_json(nodes[uid]) if uid in nodes else {"missingUid": uid} for uid in dict.fromkeys(part)]}
 
 
 if __name__ == "__main__":
