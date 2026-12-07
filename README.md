@@ -597,17 +597,16 @@ has everything they show.
 
 ## Good to know
 
-- **Speed:** listing a Drive folder takes about 3 seconds, so ezproton lists up to 32 folders at
-  the same time, about 12 folders a second. Each of those calls uses about 100 MB of memory, so
-  it lists fewer at once when memory is short; set `EZPROTON_LIST_WORKERS` to choose. If Proton
-  throttles the listings ("too many requests") or the network blips, ezproton waits and retries
-  a few times (2, 4, 8… seconds, set with `EZPROTON_RETRY_DELAY`, with some randomness), says so
-  on the progress line, and halves how many it lists at once before ramping back up. A listing
-  that fails for good stops the whole walk straight away. `proton-drive` keeps a local cache in
-  `~/.cache/proton-drive-cli/`; when many calls run at once, one occasionally finds it locked
-  ("database is locked") as it starts, and ezproton simply tries that call again. Large libraries still take a
-  while on the first sync, and the first upload of video and music collections takes as long as
-  your connection needs.
+- **Speed:** ezproton lists about 36 Drive folders a second, so 20,000 folders take about 10
+  minutes. It asks 8 copies of `proton-drive` at the same time (about 50 MB of memory each) and
+  closes them when they aren't needed. With more, set with `EZPROTON_LIST_WORKERS`, Proton soon
+  refuses requests. If Proton throttles the listings ("too many requests") or the network blips,
+  ezproton waits and retries a few times (2, 4, 8… seconds, set with `EZPROTON_RETRY_DELAY`, with
+  some randomness), says so on the progress line, and halves how many it lists at once before
+  ramping back up. A listing that fails for good stops the whole walk straight away. `proton-drive`
+  keeps a local cache in `~/.cache/proton-drive-cli/`; when many calls run at once, one occasionally
+  finds it locked ("database is locked") as it starts, and ezproton simply tries that call again.
+  The first upload of video and music collections takes as long as your connection needs.
 - **No time limit on transfers:** uploads and downloads take as long as your connection needs.
   Up to 6 Drive folders download at the same time, and the progress bar moves as data arrives. A
   download that stops making progress for 5 minutes (`EZPROTON_STALL_TIMEOUT`) is restarted, up to

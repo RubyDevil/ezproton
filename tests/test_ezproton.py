@@ -1343,7 +1343,7 @@ class ListingSpeedTests(EzTestCase):
 
     def test_many_folders_are_listed_at_the_same_time(self):
         self.ok("sync", env={"FAKE_PD_LIST_DELAY": "0.5"})
-        self.assertGreaterEqual(self.peak(), 10)
+        self.assertEqual(self.peak(), 8)
 
     def test_the_number_listed_at_once_can_be_set(self):
         self.ok("sync", env={"FAKE_PD_LIST_DELAY": "0.2", "EZPROTON_LIST_WORKERS": "2"})
@@ -1453,6 +1453,135 @@ class StuckWalkTests(EzTestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("preview.log", result.stderr)
         self.assertIn("Internal server error", (self.state / "preview.log").read_text())
+
+
+# --------------------------------------------------------------------------------------------
+# Lookups through a proton-drive that stays open (issue #21)
+# --------------------------------------------------------------------------------------------
+
+
+class ShellTests(EzTestCase):
+    def setUp(self):
+        super().setUp()
+        self.env["EZPROTON_RETRY_DELAY"] = "0.01"
+        self.sync("~/Big : /my-files/Big")
+        (self.home / "Big").mkdir()
+        for n in range(40):
+            self.drive_put(f"/my-files/Big/f{n}/{n}.txt", str(n))
+
+    def shells(self):
+        return (self.drive_root / "shells.log").read_text().split()
+
+    def assert_synced(self, **more):
+        """The laptop has exactly what's on Drive, in the right folders."""
+        here = {str(p.relative_to(self.home / "Big")): p.read_text() for p in (self.home / "Big").rglob("*") if p.is_file()}
+        self.assertEqual(here, {**{f"f{n}/{n}.txt": str(n) for n in range(40)}, **more})
+
+    def test_a_few_shells_do_all_the_lookups(self):
+        self.ok("sync", env={"EZPROTON_LIST_WORKERS": "4"})
+        self.assert_synced()
+        self.assertGreater(len(self.calls_of("list")), 40)
+        self.assertLessEqual(len(self.shells()), 4)
+
+    def test_no_shell_outlives_ezproton(self):
+        for signal_name, code in (("TERM", 130), ("KILL", -9)):
+            (self.drive_root / "calls.log").write_text("")
+            result = self.run_ez("sync", env={"FAKE_PD_HOOK": signal_on("list", signal_name)})
+            self.assertEqual(result.returncode, code, result.stderr)
+            deadline = time.time() + 10
+            while any(os.path.exists(f"/proc/{pid}") for pid in self.shells()):
+                self.assertLess(time.time(), deadline, "a shell is still there")
+                time.sleep(0.05)
+
+    def test_shells_that_arent_needed_are_closed_during_a_run(self):
+        # An old shell would refresh the login with what it knew when it started.
+        self.mkfile("Big/new.txt", "N")
+        alive = self.tmp / "alive"
+        hook = (f'case " $* " in *" upload "*) sleep 2; for p in $(cat {self.drive_root}/shells.log); do '
+                f'if kill -0 $p 2>/dev/null; then echo $p; fi; done > {alive};; esac')
+        self.ok("sync", env={"FAKE_PD_HOOK": hook, "EZPROTON_SHELL_IDLE": "0.5"})
+        self.assertEqual(alive.read_text(), "")
+        self.assertEqual(self.drive_read("/my-files/Big/new.txt"), "N")
+
+    def test_a_folder_that_disappears_before_its_upload(self):
+        self.ok("sync")
+        self.mkfile("Big/f1/new.txt")
+        hook = f'case " $* " in *" list "*) rm -rf {self.home}/Big/f1;; esac'
+        result = self.run_ez("sync", env={"FAKE_PD_HOOK": hook})
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertNotIn("not installed", result.stdout + result.stderr)
+        self.assertEqual(self.drive_read("/my-files/Big/f1/1.txt"), "1")
+
+    def test_a_shell_that_ends_by_itself_is_replaced(self):
+        self.ok("sync", env={"FAKE_PD_SHELL_ENDS": "1"})
+        self.assert_synced()
+        shutil.rmtree(self.home / "Big/f1")
+        self.mkfile("Big/f2/2.txt", "two")
+        self.ok("sync", env={"FAKE_PD_SHELL_ENDS": "3"})
+        self.assertFalse(self.drive_exists("/my-files/Big/f1"))
+        self.assertEqual(self.drive_read("/my-files/Big/f2/2.txt"), "two")
+
+    def test_shells_that_never_start_are_an_error(self):
+        result = self.run_ez("sync", env={"FAKE_PD_SHELL_ENDS": "0"})
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("can't reach Proton Drive", result.stderr)
+
+    def test_proton_drive_must_be_installed(self):
+        (self.tmp / "empty").mkdir()
+        result = self.run_ez("sync", env={"PATH": str(self.tmp / "empty")})
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("proton-drive is not installed", result.stderr)
+
+    def test_a_hanging_shell_is_given_up(self):
+        result = self.run_ez("sync", env={"FAKE_PD_SLOW": "info=60", "EZPROTON_CALL_TIMEOUT": "1"})
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("proton-drive filesystem info timed out after 1 s", result.stderr)
+
+    def test_a_listing_that_breaks_off_is_asked_again(self):
+        self.ok("sync", env={"FAKE_PD_BREAKS_OFF": "2", "EZPROTON_LIST_WORKERS": "1"})
+        self.assert_synced()
+        self.assertEqual(len(self.shells()), 3)   # a shell isn't trusted after that
+
+    def test_a_listing_that_keeps_breaking_off_changes_nothing(self):
+        self.ok("sync")
+        result = self.run_ez("sync", "--full", env={"FAKE_PD_BREAKS_OFF": "1000"})
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Some items could not be loaded", result.stderr)
+        self.assert_synced()
+
+    def test_no_answer_isnt_an_empty_folder(self):
+        self.ok("sync")
+        result = self.run_ez("sync", "--full", env={"FAKE_PD_SILENT": "1"})
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("unreadable answer", result.stderr)
+        self.assert_synced()
+
+    def test_a_name_that_looks_like_the_prompt(self):
+        self.drive_put("/my-files/Big/proton-drive> ", "tricky")
+        self.ok("sync", env={"EZPROTON_LIST_WORKERS": "1"})
+        self.assert_synced(**{"proton-drive> ": "tricky"})
+        # The shell isn't trusted after that: its next answer could be about another folder.
+        self.assertEqual(len(self.shells()), 2)
+        self.assertEqual(len(self.calls_of("list")), 1 + 41)
+
+    def test_a_message_from_proton_isnt_an_error(self):
+        self.ok("sync", env={"FAKE_PD_NOTICE": "1"})
+        self.assert_synced()
+        self.ok("sync", "--full", env={"FAKE_PD_NOTICE": "1"})
+        self.assert_synced()
+
+    def test_names_that_are_hard_to_type(self):
+        names = ["it's", 'a "b" c', "back\\slash", " spaces ", "tab\tbed", "$HOME `x` *?", "é 日本 🎉",
+                 "line\nbreak", "car\rriage", "line\u2028separator", "'", '"']
+        for name in names:
+            self.mkfile(f"Big/{name}/in/a.txt", name)
+        self.ok("sync")
+        for name in names:                                  # so the folder is looked up by its name
+            self.mkfile(f"Big/{name}/in/b.txt", name * 2)
+        self.ok("sync")
+        for name in names:
+            self.assertEqual(self.drive_read(f"/my-files/Big/{name}/in/a.txt"), name)
+            self.assertEqual(self.drive_read(f"/my-files/Big/{name}/in/b.txt"), name * 2)
 
 
 # --------------------------------------------------------------------------------------------
@@ -1615,12 +1744,7 @@ class ReadOnlyTests(EzTestCase):
         # After the 3 listings of planning, Drive listings come back malformed, so the run fails
         # in a way ezproton can't plan for, partway through.
         (self.home / "Music/locked").chmod(0o755)
-        bad = self.tmp / "bin" / "proton-drive"
-        counter = self.tmp / "lists"
-        trap = (f'case "$*" in *" list "*) n=$(cat {counter} 2>/dev/null || echo 0); n=$((n+1)); '
-                f'echo $n > {counter}; if [ $n -gt 3 ]; then echo \'[{{"name": 5}}]\'; exit 0; fi;; esac\n')
-        bad.write_text(bad.read_text().replace('exec "', trap + 'exec "', 1))
-        result = self.run_ez("sync")
+        result = self.run_ez("sync", env={"FAKE_PD_MALFORMED_AFTER": "3"})
         self.assertEqual(result.returncode, 1)
         self.assertNotIn("Traceback", result.stderr)
         self.assertIn("sync.log", result.stderr)
@@ -1804,7 +1928,7 @@ class OddNameTests(EzTestCase):
         self.ok("sync")
         base = folder.replace("Music", "/my-files/Music", 1)
         for name in self.NAMES:
-            self.assertEqual(self.drive_read(f"{base}/" + name.replace("\\", "\\\\")), f"second {name}", name)
+            self.assertEqual(self.drive_read(f"{base}/{name}"), f"second {name}", name)
         self.assertEqual(self.drive_read(f"{base}/new [x]/in [y]"), "I")
 
     def test_names_and_folders_with_special_characters_are_uploaded(self):
@@ -3540,20 +3664,8 @@ class FakeDrive:
 
     @staticmethod
     def split(path):
-        parts, current, escape = [], "", False
-        for ch in path.lstrip("/"):
-            if escape:
-                current += ch
-                escape = False
-            elif ch == "\\":
-                escape = True
-            elif ch == "/":
-                parts.append(current)
-                current = ""
-            else:
-                current += ch
-        parts.append(current)
-        return [p for p in parts if p != ""]
+        """The names in a path. A backslash only means something before a slash."""
+        return [part.replace("\\/", "/") for part in re.split(r"(?<!\\)/", path) if part]
 
     def resolve_live(self, path, allow_trashed=False):
         """Resolve /my-files/... by names. Like proton-drive 0.9.0, a node UID works as a path
@@ -3654,6 +3766,62 @@ OPTION_KEYS = {"-f": "f", "--file-conflict-strategy": "f", "-d": "d", "--folder-
                "-t": "t", "--type": "t"}
 
 
+class FakeCrash(Exception):
+    """An error that ends proton-drive, also when it's a shell. After any other, a shell goes on."""
+
+
+def fake_split(line):
+    """The words of a line typed into the shell of proton-drive 0.9.0 (its splitQuotedLine)."""
+    words, word, quote, i = [], "", None, 0
+    while i < len(line):
+        c = line[i]
+        if quote == '"' and c == "\\" and line[i + 1:i + 2] in ('"', "\\"):
+            word += line[i + 1]
+            i += 1
+        elif c == quote:
+            quote = None
+        elif quote:
+            word += c
+        elif c in "'\"":
+            quote = c
+        elif c in " \t":
+            words.append(word)
+            word = ""
+        else:
+            word += c
+        i += 1
+    if quote:
+        raise ValueError("Unclosed quote in command line")
+    return words + [word]
+
+
+def fake_shell():
+    """proton-drive without arguments: one command a line, a prompt when it's ready for the next.
+    FAKE_PD_SHELL_ENDS makes a shell end by itself after that many commands, while it waits."""
+    root = os.environ["FAKE_PD_ROOT"]
+    with open(Path(root) / "shells.log", "a") as log:
+        log.write(f"{os.getpid()}\n")
+    commands = 0
+    while True:
+        print("proton-drive> ", end="", flush=True)
+        if str(commands) == os.environ.get("FAKE_PD_SHELL_ENDS"):
+            return 1
+        typed = sys.stdin.buffer.readline()
+        if not typed:
+            return 2
+        if commands == 0 and os.environ.get("FAKE_PD_NOTICE"):
+            print("Update recommended: suggested SDK version 9.9.9 or newer (Node not found)", file=sys.stderr, flush=True)
+        commands += 1
+        try:
+            line = re.split("[\r\u2028\u2029]", typed.decode().rstrip("\n"))[0]
+            fake_main(fake_split(line.strip()))
+        except ValueError as error:
+            print(error, file=sys.stderr, flush=True)
+        except FakeCrash:
+            return 1
+        sys.stdout.flush()
+
+
 def fake_main(argv):
     root = os.environ["FAKE_PD_ROOT"]
     with open(Path(root) / "calls.log", "a") as log:
@@ -3673,7 +3841,7 @@ def fake_main(argv):
               "      at setEntity (src/cache/sqliteCache.ts:26:15)\n"
               "Error details:\n{ code: 'SQLITE_BUSY', errno: 5, byteOffset: -1 }")
         print("=" * 47, file=sys.stderr)
-        return 1
+        raise FakeCrash
     if argv[1:2] == ["list"]:
         return fake_tracked_list(root, argv)
     if argv[1:2] == ["download"]:
@@ -3740,7 +3908,7 @@ def fake_tracked_list(root, argv):
         print("SocketClosedUnexpectedly: The socket connection was closed unexpectedly\n"
               "      at fetch (unknown:1:1)\nError details:\n{ code: 'ECONNRESET', errno: 0 }")
         print("=" * 47, file=sys.stderr)
-        return 1
+        raise FakeCrash
     fail_after = os.environ.get("FAKE_PD_LIST_FAIL_AFTER")
     if fail_after is not None and fake_counter(root, "listed", 1) > int(fail_after):
         print("Error: Internal server error", file=sys.stderr)
@@ -3846,15 +4014,32 @@ def fake_list(d, args, options, as_json):
             print(f"Node not found: {path}", file=sys.stderr)
             return 1
         items = d.children(node)
-    # A listing that's cut off, or silently leaves something out.
+    # A listing that's cut off, isn't what it should be, or silently leaves something out.
     broken = Path.home() / "break-listings"
     if broken.exists() and int(broken.read_text()) > 0:
         broken.write_text(str(int(broken.read_text()) - 1))
         print(json.dumps([d.to_json(n) for n in items])[:-5])
         return 0
+    if os.environ.get("FAKE_PD_SILENT"):
+        return 0
+    good = os.environ.get("FAKE_PD_MALFORMED_AFTER")
+    if good and fake_counter(d.root, "good", 1) > int(good):
+        print('[{"name": 5}]')
+        return 0
     items = [n for n in items if n["name"] != os.environ.get("FAKE_PD_LIST_OMITS")]
     if as_json:
-        print(json.dumps([d.to_json(n) for n in items]))
+        text = "[\n" + ",\n".join(json.dumps(d.to_json(n)) for n in items) + "\n]"
+        if items and fake_counter(d.root, "broken-off", 1) <= int(os.environ.get("FAKE_PD_BREAKS_OFF") or 0):
+            # An error halfway: no line break before the message, or before a shell's next prompt.
+            print(text[:text.index("\n", 2)].rstrip(","), end="")
+            print("Some items could not be loaded", file=sys.stderr)
+            return 1
+        prompt = text.find("proton-drive> ") + len("proton-drive> ")
+        if prompt >= len("proton-drive> ") and fake_counter(d.root, "split", 1) == 1:
+            print(text[:prompt], end="", flush=True)   # the rest comes later
+            time.sleep(1)
+            text = text[prompt:]
+        print(text)
     else:
         for n in items:
             print(f"{'🗂️ ' if n['type'] == 'folder' else '📄 '} {n['name']}")
@@ -4125,5 +4310,8 @@ FAKE_COMMANDS = {
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--fake-proton-drive"]:
-        sys.exit(fake_main(sys.argv[2:]))
+        try:
+            sys.exit(fake_main(sys.argv[2:]) if sys.argv[2:] else fake_shell())
+        except FakeCrash:
+            sys.exit(1)
     unittest.main()

@@ -6,6 +6,7 @@ Only Python's standard library is used.
 """
 
 import concurrent.futures
+import contextlib
 import ctypes
 import datetime
 import errno
@@ -18,6 +19,7 @@ import os
 import random
 import re
 import select as select_module
+import selectors
 import shlex
 import shutil
 import stat
@@ -118,7 +120,7 @@ Environment:
   EZPROTON_CALL_TIMEOUT  Seconds before a quick proton-drive call (not an upload
                          or download) counts as hung (default 300)
   EZPROTON_LIST_WORKERS  How many Drive folders to list at the same time
-                         (default 32, fewer when memory is short)
+                         (default 8)
   EZPROTON_STALL_TIMEOUT Seconds a download may make no progress before it's
                          restarted (default 300)
   EZPROTON_RETRY_DELAY   Seconds before the first retry of a throttled or failed
@@ -127,22 +129,11 @@ Environment:
 DRIVE_ROOT = "/my-files"
 TMP_NAME = ".ezproton-tmp"
 UPLOAD_WORKERS = 4
-def list_workers():
-    """How many Drive folders to list at the same time. Measured on a real Drive (folders per
-    second): 8 at once 3.9, 16 at once 6.9, 32 at once 12.5, 48 at once 16.1. Each call uses about
-    100 MB of memory, so the default is 32, or fewer when memory is short."""
-    configured = os.environ.get("EZPROTON_LIST_WORKERS", "")
-    if configured.isdigit() and int(configured) > 0:
-        return int(configured)
-    try:
-        with open("/proc/meminfo") as handle:
-            available_mb = next(int(line.split()[1]) // 1024 for line in handle if line.startswith("MemAvailable:"))
-    except (OSError, StopIteration, ValueError):
-        return 16
-    return max(4, min(32, available_mb // 4 // 110))
-
-
-LIST_WORKERS = list_workers()
+# How many Drive folders to list at the same time. Measured on a real Drive: 8 at once list 36 folders
+# a second for as long as it takes. 16 are faster at first, but then Proton refuses requests.
+LIST_WORKERS = max(1, int(os.environ.get("EZPROTON_LIST_WORKERS") or 8))
+# A shell (see Shell) that wasn't needed for this many seconds is closed.
+SHELL_IDLE = float(os.environ.get("EZPROTON_SHELL_IDLE") or 30)
 # Temporary errors (throttling, network blips) are retried with growing pauses.
 RETRY_DELAY = float(os.environ.get("EZPROTON_RETRY_DELAY") or 2)
 RETRIES = 5
@@ -1147,6 +1138,135 @@ def only_match(path):
     return not any(other != name and like.fullmatch(other) for other in os.listdir(folder))
 
 
+def is_json(text):
+    try:
+        json.loads(text)
+        return True
+    except ValueError:
+        return False
+
+
+class Shell:
+    """A proton-drive that stays open and answers one lookup after another. Starting it takes ten
+    times as long as an answer. It ends by itself when ezproton does, since its input closes then."""
+
+    PROMPT = b"proton-drive> "
+    # What ends a line for it, even inside quotes.
+    LINE_BREAK = re.compile("[\n\r\u2028\u2029]")
+
+    def __init__(self):
+        self.process = subprocess.Popen(["proton-drive"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        stderr=subprocess.PIPE)
+        self.started = self.usable = False
+        self.used = 0.0
+
+    def ask(self, args, timeout):
+        """What running proton-drive with these arguments would give, as a CompletedProcess."""
+        deadline = time.monotonic() + timeout
+        try:
+            if not self.started:
+                self.started = True
+                out, err = self._read(deadline)   # its first prompt, or why it doesn't start
+            if self.usable:
+                with contextlib.suppress(BrokenPipeError):   # it ended: reading says why
+                    self.process.stdin.write(os.fsencode(shlex.join(args)) + b"\n")
+                    self.process.stdin.flush()
+                out, err = self._read(deadline)
+        except BaseException:
+            self.close(kill=True)
+            raise
+        # There's no exit code. A message without a complete answer is an error; a message alone
+        # isn't, since Proton also uses them to recommend an update.
+        worked = self.usable and (not err or is_json(out))
+        return subprocess.CompletedProcess(args, 0 if worked else 1, out.decode(errors="replace"),
+                                           err.decode(errors="replace"))
+
+    def _read(self, deadline):
+        """(output, messages) up to the next prompt, or until it ends. Messages are written before
+        the prompt, so when that's there, so are they."""
+        out, err = bytearray(), bytearray()
+        streams = {self.process.stdout: out, self.process.stderr: err}
+        with selectors.DefaultSelector() as selector:
+            for stream in streams:
+                selector.register(stream, selectors.EVENT_READ)
+            while selector.get_map():
+                at_prompt = out.endswith(self.PROMPT)
+                ready = selector.select(0 if at_prompt else max(0, deadline - time.monotonic()))
+                if not ready:
+                    if not at_prompt:
+                        raise subprocess.TimeoutExpired("proton-drive", 0)
+                    del out[-len(self.PROMPT):]
+                    # Every complete answer ends its line. Anything else is a listing that broke off,
+                    # or a name that looks like the prompt: what comes next can't be trusted.
+                    self.usable = not out or out.endswith(b"\n")
+                    return bytes(out), bytes(err)
+                for key, _ in ready:
+                    data = os.read(key.fd, 1 << 16)
+                    streams[key.fileobj] += data
+                    if not data:
+                        selector.unregister(key.fileobj)
+        self.usable = False
+        return bytes(out), bytes(err)
+
+    def close(self, kill=False):
+        if kill:
+            self.process.kill()
+        for stream in (self.process.stdin, self.process.stdout, self.process.stderr):
+            with contextlib.suppress(BrokenPipeError):
+                stream.close()
+        self.process.wait()
+
+
+class Shells:
+    """The open shells that aren't answering right now. They are never kept for long: each refreshes
+    the login by itself, and proton-drive signs out when that's refused, which an old login is."""
+
+    def __init__(self):
+        self.idle = []
+        self.lock = threading.Lock()
+        self.timer = None
+
+    def ask(self, args, timeout):
+        while True:
+            with self.lock:
+                shell = self.idle.pop() if self.idle else None
+            reused = shell is not None
+            shell = shell or Shell()
+            result = shell.ask(args, timeout)
+            if shell.usable:
+                self.put_back(shell)
+                return result
+            shell.close(kill=True)
+            # One that ended while it wasn't used says nothing about this question.
+            if not reused:
+                return result
+
+    def put_back(self, shell):
+        shell.used = time.monotonic()
+        with self.lock:
+            self.idle.append(shell)
+            self.watch()
+
+    def watch(self):
+        if self.idle and self.timer is None:
+            self.timer = threading.Timer(SHELL_IDLE, self.close_old)
+            self.timer.daemon = True
+            self.timer.start()
+
+    def close_old(self):
+        with self.lock:
+            limit = time.monotonic() - SHELL_IDLE
+            old = [shell for shell in self.idle if shell.used <= limit]
+            self.idle = [shell for shell in self.idle if shell.used > limit]
+            self.timer = None
+            self.watch()
+        for shell in old:
+            shell.close()
+
+
+SHELLS = Shells()
+
+
 class Drive:
     """Calls Proton's CLI. Every call is logged, so 'last --log' can show it."""
 
@@ -1157,15 +1277,26 @@ class Drive:
         self.unusable = []              # (rel, reason): Drive names with / or NUL in them
 
     def run(self, *args, timeout=CALL_TIMEOUT, cwd=None, on_sent=None):
+        """Run proton-drive once. For everything that changes Drive or moves files: only its exit
+        code says for sure whether that worked."""
+        return self._call(args, timeout, cwd, lambda: run_and_watch(
+            ["proton-drive", *args], on_sent, capture_output=True, text=True, stdin=subprocess.DEVNULL,
+            timeout=timeout, cwd=cwd))
+
+    def look_up(self, command, path):
+        """Ask an open shell about a path on Drive ("info" or "list")."""
+        args = ("filesystem", command, "--json", path)
+        if Shell.LINE_BREAK.search(path):
+            return self.run(*args)   # can't be typed into a shell
+        return self._call(args, CALL_TIMEOUT, None, lambda: SHELLS.ask(args, CALL_TIMEOUT))
+
+    def _call(self, args, timeout, cwd, call):
         # proton-drive keeps a local SQLite cache. With many calls at once, one sometimes starts while
         # another holds it and fails at start-up ("database is locked"), before doing anything,
         # so it's safe to try again.
         for attempt in range(LOCK_RETRIES + 1):
             try:
-                result = run_and_watch(
-                    ["proton-drive", *args], on_sent, capture_output=True, text=True, stdin=subprocess.DEVNULL,
-                    timeout=timeout, cwd=cwd
-                )
+                result = call()
             except FileNotFoundError:
                 if cwd and not os.path.isdir(cwd):
                     raise DriveError(f"{show(cwd)} is gone.")
@@ -1194,7 +1325,7 @@ class Drive:
         return "not found" in text.lower()
 
     def check_login(self):
-        result = self.run("filesystem", "info", "--json", DRIVE_ROOT)
+        result = self.look_up("info", DRIVE_ROOT)
         if result.returncode != 0:
             raise DriveError(
                 "can't reach Proton Drive (not logged in, or offline). Log in with \"proton-drive auth login\", "
@@ -1202,7 +1333,7 @@ class Drive:
             )
 
     def info(self, path):
-        result = self.run("filesystem", "info", "--json", path)
+        result = self.look_up("info", path)
         if result.returncode != 0:
             if self.not_found(result):
                 return None
@@ -1218,10 +1349,10 @@ class Drive:
                 raise DriveError("stopped")
             try:
                 with GATE:
-                    result = self.run("filesystem", "list", "--json", path)
+                    result = self.look_up("list", path)
                 error = explain(result) if result.returncode != 0 else ""
                 if not error:
-                    items = json.loads(result.stdout or "[]")
+                    items = json.loads(result.stdout)
                     GATE.succeeded()
                     return items
             except DriveError as timeout:
