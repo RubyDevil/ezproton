@@ -28,7 +28,7 @@ install_folio() {
 import json, sys
 folders = [row["path"] + "/" for row in json.load(sys.stdin)["paths"]]
 if not folders:
-    sys.exit("No sync pairs yet: add some with \"ezproton edit sync\" first.")
+    sys.exit("Nothing to sync yet. Add folders with \"ezproton edit sync\" first.")
 manifest = json.load(open(sys.argv[1]))
 manifest["actions"][0]["under"] = manifest["details"]["under"] = folders
 print(json.dumps(manifest, indent=2))

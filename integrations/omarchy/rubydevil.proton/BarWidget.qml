@@ -5,8 +5,9 @@ import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
 
-// How ezproton is doing. The service writes its state to a file, and every run how far it is, also
-// one started by hand. Both are watched, so nothing is polled; the totals per folder are worked out by "ezproton status" when the card opens.
+// How ezproton is doing. The service keeps its state in a file, and so does every sync, also one
+// started by hand. Those are watched, so nothing is polled. The totals per folder come from
+// "ezproton status" when the card opens.
 BarWidget {
   id: root
   moduleName: "rubydevil.proton"
@@ -33,7 +34,7 @@ BarWidget {
   // Stopping a sync takes a few seconds, so what was asked for is known before the service's state
   // shows it. 0 is until resumed, otherwise it's a time.
   readonly property var pausedUntil: root.parse(memoryFile.text).paused
-  readonly property bool pauseAsked: root.service && root.sync !== "off" && (root.sync === "paused" || root.pausedUntil === 0 || root.pausedUntil * 1000 > Date.now())
+  readonly property bool pauseAsked: root.sync !== "off" && (root.sync === "paused" || root.pausedUntil === 0 || root.pausedUntil * 1000 > Date.now())
   readonly property string headline: {
     if (root.sync === "syncing" && root.pauseAsked) return strings.t("state.pausing")
     if (root.busy && root.sync !== "syncing" && root.sync !== "attention") return strings.t("state.byhand")
@@ -44,7 +45,6 @@ BarWidget {
   function close() { popupOpen = false }
   onPopupOpenChanged: if (popupOpen) { problem = ""; refresh() }
   onServiceChanged: { dead = false; if (popupOpen) refresh() }
-
   onProgressChanged: over = false
   onBusyChanged: if (!busy && popupOpen) refresh()
 
@@ -58,7 +58,7 @@ BarWidget {
     while (value >= 1000 && i < units.length - 1) { value /= 1000; i++ }
     return Commons.I18n.formatNumber(value, i === 0 || value >= 100 ? 0 : 1) + " " + units[i]
   }
-  readonly property string percent: Commons.I18n.formatNumber(Math.floor(Math.max(0, fraction) * 100)) + "%"
+  readonly property string percent: Commons.I18n.formatNumber(Math.floor(fraction * 100)) + "%"
   function name(path) { return String(path).split("/").pop() }
   function summary(row) {
     var parts = []
@@ -245,7 +245,7 @@ BarWidget {
           color: Qt.alpha(Commons.Color.popups.text, 0.2)
           Rectangle {
             anchors.left: parent.left
-            width: parent.width * Math.max(0, root.fraction)
+            width: parent.width * Math.max(0, root.fraction)   // -1 while hidden
             height: parent.height
             color: Commons.Color.accent
           }
