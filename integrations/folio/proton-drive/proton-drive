@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""The Proton Drive entries in Folio's right-click menu, its details column and its sidebar.
+
+  proton-drive poll       the submenu's entries, and the state of the service
+  proton-drive act PATH…  what was chosen in the submenu (FOLIO_TARGET)
+  proton-drive details PATH
+
+Everything is done by ezproton: this only translates between the two."""
+
+import fcntl
+import json
+import os
+import subprocess
+import sys
+import time
+
+STATE = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "ezproton")
+
+# id: (name in the menu, the ezproton command, what to say afterwards)
+CHOICES = {
+    "restore-24h": ("Download for 24 Hours", ["restore", "--for", "24h"], "Here for 24 hours, then offloaded again."),
+    "restore-7d": ("Download for 7 Days", ["restore", "--for", "7d"], "Here for 7 days, then offloaded again."),
+    "restore-30d": ("Download for 30 Days", ["restore", "--for", "30d"], "Here for 30 days, then offloaded again."),
+    "restore": ("Download and Keep", ["restore"], "Downloaded, and no longer offloaded."),
+    "offload": ("Offload Later", ["offload"], "Will be offloaded after the waiting time."),
+    "offload-now": ("Offload Now", ["offload", "--now"], "Offloaded."),
+    "two-way": ("Sync Both Ways", ["mode", "two-way"], "Synced both ways."),
+    "upload": ("Only Upload", ["mode", "upload"], "Only uploaded from now on."),
+    "download": ("Only Download", ["mode", "download"], "Only downloaded from now on."),
+    "ignore": ("Don't Sync", ["mode", "ignore"], "Not synced from now on."),
+}
+
+
+def read(name):
+    try:
+        with open(os.path.join(STATE, name)) as handle:
+            return json.load(handle)
+    except (OSError, ValueError):
+        return {}
+
+
+def service_is_running():
+    try:
+        with open(os.path.join(STATE, "service.lock")) as handle:
+            fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except OSError:
+        pass
+    return False
+
+
+def poll():
+    service = read("service.json") if service_is_running() else {"state": "off"}
+    with open("manifest.json") as handle:
+        folders = json.load(handle)["actions"][0]["under"]
+    words = {"syncing": ("syncing", "quiet"), "paused": ("paused", "warning"), "attention": ("check", "warning")}
+    places = []
+    if service.get("state") in words:
+        status, tone = words[service["state"]]
+        places = [{"path": folder.rstrip("/"), "icon": "folder", "status": status, "tone": tone} for folder in folders]
+    # Folio ignores "seen", but asks about files again whenever the poll prints something new.
+    try:
+        rules = os.stat(os.path.join(STATE, "rules.json")).st_mtime
+    except OSError:
+        rules = 0
+    return {"items": [{"id": key, "name": name} for key, (name, _, _) in CHOICES.items()],
+            "places": places, "seen": [service.get("since"), rules]}
+
+
+def act(paths):
+    _, (command, *options), done = CHOICES[os.environ["FOLIO_TARGET"]]
+    # mode takes one path at a time, followed by the mode.
+    calls = [[command, path, *options] for path in paths] if command == "mode" else [[command, *options, "--", *paths]]
+    for call in calls:
+        result = subprocess.run(["ezproton", *call], capture_output=True, text=True,
+                                env=dict(os.environ, NO_COLOR="1"))
+        if result.returncode:
+            said = [line.strip() for line in (result.stdout + result.stderr).splitlines()]
+            wrong = next((line.split(": ", 1)[1] for line in said if line.startswith("ezproton: ")), None) \
+                or next((line for line in said if " skipped: " in line), None) or "it didn't work; see ezproton last"
+            return {"error": ["Proton Drive: %1", wrong]}
+    if "The service is on it" in result.stdout:
+        done = "Proton Drive is on it."
+    return {"notice": done}
+
+
+def human(size):
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1000:
+            break
+        size /= 1000
+    else:
+        unit = "TB"
+    return f"{size:.0f} {unit}" if unit == "B" or size >= 100 else f"{size:.1f} {unit}"
+
+
+def details(path):
+    result = subprocess.run(["ezproton", "status", "--json", "--", path], capture_output=True, text=True)
+    if result.returncode:
+        return []   # not synced at all, such as an excluded name
+    [row] = json.loads(result.stdout)["paths"]
+    folder = os.path.isdir(path)
+    modes = {"two-way": "both ways", "upload": "only upload", "download": "only download",
+             "offload": "offloaded", "ignore": "not synced"}
+    words = {"synced": "up to date", "waiting": "waiting to sync", "offloaded": "on Drive only",
+             "partly offloaded": "partly on Drive only", "leaving": "here, to be offloaded", "ignored": "not synced"}
+    rows = [["Proton Drive", words[row["status"]]]]
+    if row["mode"] != "ignore":
+        rows.append(["Sync", modes[row["mode"]]])
+    if row["leaves_at"] is not None:
+        rows.append(["Offloads", "at the next sync" if row["leaves_at"] <= time.time() else
+                     time.strftime("%-d %b, %H:%M", time.localtime(row["leaves_at"]))])
+    if row["offloaded_files"]:
+        rows.append(["On Drive", (f"{row['offloaded_files']} files, " if folder else "") + human(row["offloaded_bytes"])])
+    if folder and row["waiting_files"]:
+        rows.append(["Waiting", f"{row['waiting_files']} files, {human(row['waiting_bytes'])}"])
+    return rows
+
+
+if __name__ == "__main__":
+    what, arguments = sys.argv[1], sys.argv[2:]
+    print(json.dumps(poll() if what == "poll" else act(arguments) if what == "act" else details(arguments[0])))
