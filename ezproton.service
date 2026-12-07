@@ -1,5 +1,5 @@
 # Keeps the sync pairs of ezproton in sync in the background. install.sh puts this file in place;
-# turn it on with: systemctl --user enable --now ezproton
+# turn it on with: ezproton service on
 [Unit]
 Description=ezproton: sync folders with Proton Drive
 Documentation=https://github.com/RubyDevil/ezproton

@@ -34,7 +34,7 @@ BarWidget {
   readonly property string message: root.sync === "off" ? "" : String(root.service.message || "").slice(0, 300)
 
   function close() { popupOpen = false }
-  onPopupOpenChanged: if (popupOpen) refresh()
+  onPopupOpenChanged: if (popupOpen) { problem = ""; refresh() }
   onServiceChanged: { dead = false; if (popupOpen) refresh() }
 
   onProgressChanged: over = false
@@ -94,6 +94,24 @@ BarWidget {
     }
   }
   Process { id: pauseProc; onExited: root.refresh() }
+
+  // ezproton refuses to turn the service off with work left; the button says so beforehand.
+  readonly property bool unfinished: root.sync !== "off" && (root.sync === "syncing" || root.busy || root.service.pending === true)
+  property string problem: ""
+  Process {
+    id: switchProc
+    stderr: StdioCollector { id: switchSaid }
+    onExited: function(code) {
+      root.problem = code === 0 ? "" : switchSaid.text.trim().replace(/^ezproton: /, "").slice(0, 300) || strings.t("failed")
+      root.refresh()
+    }
+  }
+  function toggleService() {
+    if (switchProc.running || unfinished) return
+    problem = ""
+    switchProc.command = ["env", "NO_COLOR=1", "ezproton", "service", sync === "off" ? "on" : "off"]
+    switchProc.running = true
+  }
   function togglePause() {
     if (sync === "off" || pauseProc.running) return
     pauseProc.command = ["ezproton", sync === "paused" ? "resume" : "pause"]
@@ -138,11 +156,12 @@ BarWidget {
 
       Item {
         width: parent.width
-        height: Math.max(heading.implicitHeight, pauseButton.visible ? pauseButton.implicitHeight : 0)
+        height: Math.max(heading.implicitHeight, buttons.implicitHeight)
         Column {
           id: heading
           anchors.left: parent.left
-          anchors.right: pauseButton.visible ? pauseButton.left : parent.right
+          anchors.right: buttons.left
+          anchors.rightMargin: Style.space(8)
           anchors.verticalCenter: parent.verticalCenter
           Line { width: parent.width; text: strings.t("title"); font.pixelSize: Style.font.subtitle; font.bold: true }
           Line {
@@ -151,16 +170,42 @@ BarWidget {
             color: root.sync === "attention" ? Commons.Color.urgent : Commons.Color.popups.text
           }
         }
-        Button {
-          id: pauseButton
+        Row {
+          id: buttons
           anchors.right: parent.right
           anchors.verticalCenter: parent.verticalCenter
-          visible: root.sync !== "off"
-          bordered: true
-          foreground: Commons.Color.popups.text
-          text: root.sync === "paused" ? strings.t("resume") : strings.t("pause")
-          onClicked: root.togglePause()
+          spacing: Style.space(6)
+          Button {
+            visible: root.sync !== "off"
+            bordered: true
+            foreground: Commons.Color.popups.text
+            text: root.sync === "paused" ? strings.t("resume") : strings.t("pause")
+            onClicked: root.togglePause()
+          }
+          Button {
+            bordered: true
+            enabled: !root.unfinished && !switchProc.running
+            opacity: enabled ? 1 : 0.4
+            foreground: Commons.Color.popups.text
+            text: root.sync === "off" ? strings.t("on") : strings.t("off")
+            onClicked: root.toggleService()
+          }
         }
+      }
+      Line {
+        width: parent.width
+        visible: root.unfinished
+        opacity: 0.7
+        wrapMode: Text.Wrap
+        font.pixelSize: Style.font.caption
+        text: strings.t(root.sync === "paused" && !root.busy ? "unfinished.paused" : "unfinished")
+      }
+      Line {
+        width: parent.width
+        visible: text !== ""
+        wrapMode: Text.Wrap
+        color: Commons.Color.urgent
+        text: root.problem
       }
       Line {
         width: parent.width

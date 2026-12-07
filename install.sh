@@ -113,7 +113,7 @@ fi
 "${sudo[@]}" install -m 644 -- "$temporary/ezproton.service" "$unit_dir/ezproton.service"
 if command -v systemctl >/dev/null && systemctl --user daemon-reload 2>/dev/null; then
     systemctl --user try-restart ezproton.service 2>/dev/null || true
-    say "To sync by itself in the background: systemctl --user enable --now ezproton"
+    say "To sync by itself in the background: ezproton service on"
 fi
 
 # --- proton-drive -----------------------------------------------------------------------
