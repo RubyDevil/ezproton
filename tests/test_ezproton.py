@@ -1785,9 +1785,10 @@ case "$1" in init) mkdir -p "$3/cli/src";; esac
 """
     BUN = """#!/bin/sh
 echo "bun $* as $CLI_APP_VERSION_NAME@$CLI_VERSION" >>"$HOME/built"
-[ "$1" = install ] && exit
-[ -z "$BUILD_FAILS" ] || { echo "error: no such module" >&2; exit 1; }
-[ -f src/ezproton/serve.ts ] && mkdir release && cp "$HOME/program" "release/$(basename "$2" .ts)"
+[ "$1" != "$BUN_FAILS" ] || { echo "error: $1 failed" >&2; exit 1; }
+[ "$1" = install ] && mkdir node_modules && exit
+# The SDK's source is in a folder next to this one.
+[ -d ../node_modules/ ] && [ -f src/ezproton/serve.ts ] && mkdir release && cp "$HOME/program" "release/$(basename "$2" .ts)"
 """
     PROGRAM = """#!/bin/sh
 echo "$1" >>"$HOME/ran"
@@ -1842,9 +1843,10 @@ echo "$1" >>"$HOME/ran"
     def test_a_failed_build_changes_nothing(self):
         self.install("--user")
         self.installed.write_text("the old one")
-        result = self.install("--user", BUILD_FAILS="1")
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("error: no such module\nThe build failed", result.stderr)
+        for step in ("install", "scripts/build-cli.mjs"):
+            result = self.install("--user", BUN_FAILS=step)
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.stderr, f"error: {step} failed\nThe build failed; nothing was installed.\n")
         self.assertNotEqual(self.install("--user", PROGRAM_FAILS="version").returncode, 0)
         self.assertEqual(self.installed.read_text(), "the old one")
 
