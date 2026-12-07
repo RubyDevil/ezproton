@@ -523,6 +523,8 @@ ezproton pause --for 2h                     # or without --for, until "ezproton 
   They go before everything else, even during a pause.
 - **The deletion limit** still holds: it stops, says so in a notification and in `status`, and
   waits for you to run `ezproton sync --yes`. Without a connection it tries again later.
+- **Skipped files** show as a warning in `status`, except Drive names this computer can't hold:
+  those would warn forever. `ezproton preview` lists them.
 - `last` and `undo last` are about the last sync that did something, which may be a small one.
 
 Run `ezproton preview` before turning it on, and set an `ignore` rule on anything big that keeps
