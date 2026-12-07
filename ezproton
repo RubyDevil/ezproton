@@ -541,6 +541,7 @@ TEMPLATES = {
 # Examples:
 #   ~/Music    : /my-files/Music
 #   ~/Pictures : /my-files/Photos/Laptop
+#   ~/.bashrc  : /my-files/Laptop/.bashrc     (a single file, with the same name on both sides)
 """,
     "rules": """# How files and folders inside your sync pairs are synced. The closest rule wins, and
 # anything without one is two-way.
@@ -604,22 +605,39 @@ def clean_drive_path(text):
 
 @dataclass
 class SyncPair:
+    """A folder and its Drive folder, or a file and its copy on Drive. Paths inside a pair are relative
+    to the folder; for a file, to the one it's in, where everything else is left alone."""
     local: str
     remote: str
-    root: dict = None   # its Drive folder, as Drive describes it (see find_roots)
-    inner: dict = field(default_factory=dict)   # path inside this pair -> the pair that has that Drive folder
+    root: dict = None   # its Drive folder or file, as Drive describes it (see find_roots)
+    inner: dict = field(default_factory=dict)   # path inside this pair -> the pair that has that place on Drive
 
     def __post_init__(self):
         self.key = pair_key(self.local, self.remote)   # names its records
+        # A file that isn't here yet is only recognised on Drive.
+        self.file = os.path.isfile(self.local) or (not os.path.lexists(self.local)
+                                                   and read_placeholder(self.local + SUFFIX) is not None)
+
+    @property
+    def base(self):
+        return os.path.dirname(self.local) if self.file else self.local
+
+    @property
+    def top(self):
+        """The pair itself, as a path inside it."""
+        return os.path.basename(self.local) if self.file else ""
 
     def path(self, rel):
-        return rel_join(self.local, rel)
+        return rel_join(self.base, rel)
 
     def rel(self, path):
-        return path[len(self.local) + 1:]
+        return path[len(self.base.rstrip("/")) + 1:]
 
     def drive_path(self, rel):
-        return drive_join(self.remote, *rel.split("/")) if rel else self.remote
+        return drive_join(os.path.dirname(self.remote) if self.file else self.remote, *rel.split("/"))
+
+    def same_name(self):
+        return os.path.basename(self.local) == os.path.basename(self.remote)
 
 
 def pair_key(local, remote):
@@ -703,6 +721,10 @@ class Config:
     excludes: list = field(default_factory=list)
     problems: list = field(default_factory=list)
     warnings: list = field(default_factory=list)
+
+    def about(self, pair):
+        """The config for one pair. A file with its own line is synced whatever its name is."""
+        return replace(self, excludes=[]) if pair.file else self
 
     def excluded_by(self, name):
         for rule in self.excludes:
@@ -810,7 +832,13 @@ def load_config(overrides=None):
             problems.append(f"{where}: {show(twice)} is listed twice in sync")
             continue
         config.pairs.append(SyncPair(local, remote))
-    overlaps = [f"sync: {show(a.local)} is inside {show(b.local)}. Folders can't overlap here, only on Drive."
+    for pair in config.pairs:
+        if pair.file and not pair.same_name():
+            problems.append(f"sync: {show(pair.local)} is a file, so it needs the same name on Drive: "
+                            f"{drive_join(os.path.dirname(pair.remote), os.path.basename(pair.local))}")
+        problems.extend(f"sync: {other.remote} can't be inside {pair.remote}, which is a file" for other in config.pairs
+                        if pair.file and other is not pair and is_under(other.remote, pair.remote))
+    overlaps = [f"sync: {show(a.local)} is inside {show(b.local)}. Pairs can't overlap here, only on Drive."
                 for a in config.pairs for b in config.pairs if a is not b and is_under(a.local, b.local)]
     problems.extend(overlaps)
     if not overlaps:
@@ -882,6 +910,14 @@ class Remote:
     size: int = 0
     sha1: str = ""
     mtime: float = 0.0
+
+
+def remote_file(rel, node):
+    rev = node.get("activeRevision") or {}
+    return Remote(rel, "file", node.get("uid", ""), rev.get("uid", ""),
+                  int(rev.get("claimedSize") or node.get("totalStorageSize") or 0),
+                  ((rev.get("claimedDigests") or {}).get("sha1") or "").lower(),
+                  parse_time(rev.get("claimedModificationTime")) or parse_time(node.get("modificationTime")) or 0)
 
 
 class Gate:
@@ -1322,13 +1358,7 @@ class Drive:
                         pool.start(rel, self.list, f"{DRIVE_ROOT}/{item['uid']}")
                         phase.grow(1)
                 elif item.get("type") == "file":
-                    rev = item.get("activeRevision") or {}
-                    found[rel] = Remote(
-                        rel, "file", item.get("uid", ""), rev.get("uid", ""),
-                        int(rev.get("claimedSize") or item.get("totalStorageSize") or 0),
-                        ((rev.get("claimedDigests") or {}).get("sha1") or "").lower(),
-                        parse_time(rev.get("claimedModificationTime")) or parse_time(item.get("modificationTime")) or 0,
-                    )
+                    found[rel] = remote_file(rel, item)
 
 
 class CliDrive(Drive):
@@ -1804,10 +1834,12 @@ class Scan:
                 return
 
 
-def scan_local(root, config, rules=None, start=""):
-    """Walk a local folder. Symlinks, excluded names, ignored folders, placeholders of offloaded
+def scan_local(pair, config, rules=None, start=""):
+    """Walk a pair's local folder. Symlinks, excluded names, ignored folders, placeholders of offloaded
     files and ezproton's temp folder are skipped. `start`: only this part of it."""
     scan = Scan()
+    config = config.about(pair)
+
     def walk(path, rel):
         try:
             iterator = list(os.scandir(path))
@@ -1818,7 +1850,7 @@ def scan_local(root, config, rules=None, start=""):
         for entry in iterator:
             name = entry.name
             child = f"{rel}/{name}" if rel else name
-            if name == TMP_NAME:
+            if name == TMP_NAME or (pair.file and name not in (pair.top, pair.top + SUFFIX)):
                 continue
             rule = config.excluded_by(name)
             if not rule and rules and rules.mode(child) == "ignore":
@@ -1858,7 +1890,7 @@ def scan_local(root, config, rules=None, start=""):
                 scan.mark_dirty(child)
 
     with PROGRESS.phase("Scanning files"):
-        walk(rel_join(root, start), start)
+        walk(pair.path(start), start)
     return scan
 
 
@@ -1876,7 +1908,7 @@ def folder_size(path):
 def remove_leftover_tmp(pair):
     """A sync that crashed leaves its temporary download folder behind. Only call this while
     holding the run lock, so it can't belong to a run that's still going."""
-    path = os.path.join(pair.local, TMP_NAME)
+    path = pair.path(TMP_NAME)
     if os.path.isdir(path) and not os.path.islink(path):
         shutil.rmtree(path, ignore_errors=True)
         return True
@@ -2243,7 +2275,7 @@ class Moves:
     remote_map: object   # Drive path now -> path once the moves are done
 
 
-class MissingFolder(EzError):
+class PairProblem(EzError):
     """One pair can't be synced. The others can."""
 
 
@@ -2483,6 +2515,9 @@ def find_roots(config, pairs, drive, write):
             continue
         PROGRESS.header(f"{pair.remote} is now {path}: {show(pair.local)} stays in sync with it")
         pair.remote, pair.root = path, node
+    for pair in pairs:
+        if pair.root and not os.path.lexists(pair.local) and pair.same_name():
+            pair.file = pair.root["type"] == "file"
     nest(config.pairs)
 
 
@@ -2529,7 +2564,7 @@ def in_the_way(config):
 
 
 def not_synced(config):
-    return [f"{show(place)} isn't synced, because that place on Drive is for {show(pair.local)}. Move what's in it there."
+    return [f"{show(place)} isn't synced, because that place on Drive is for {show(pair.local)}. Move what you want synced there."
             for place, pair in in_the_way(config) if os.path.lexists(pair.local)]
 
 
@@ -2744,29 +2779,39 @@ def plan_sync(entry, config, drive, kind="full", rels=(), look_everywhere=False,
     Drive reported it. write: this is a real run, so rules may be updated (a preview only works them
     out)."""
     plan = Plan(entry)
-    if not os.path.isdir(entry.local):
-        raise MissingFolder(f"{show(entry.local)} doesn't exist, so it wasn't synced."
+    config = config.about(entry)
+    if entry.file and os.path.islink(entry.local):
+        raise PairProblem(f"{show(entry.local)} is a symlink, so it wasn't synced. Sync the file it leads to: "
+                          f"{show(os.path.realpath(entry.local))}")
+    if entry.root and os.path.exists(entry.local) and entry.file != (entry.root["type"] == "file"):
+        raise PairProblem(f"{show(entry.local)} is a file on one side and a folder on the other, so it wasn't synced.")
+    if not os.path.isdir(entry.base):
+        raise PairProblem(f"{show(entry.base)} doesn't exist, so {show(entry.local) if entry.file else 'it'} wasn't synced."
                             + "".join(f" It's still in its old place: mv {shlex.quote(place)} {shlex.quote(entry.local)}"
                                       for place, pair in in_the_way(config) if pair.local == entry.local))
     memory = load_memory()
     rules = PairRules(entry, config.rules)
-    scan = scan_local(entry.local, config, rules=rules)
+    scan = scan_local(entry, config, rules=rules)
     if follow_rules(entry, config, scan, memory, write):
         rules = PairRules(entry, config.rules)
-        scan = scan_local(entry.local, config, rules=rules)
+        scan = scan_local(entry, config, rules=rules)
     note_rules(entry, config, memory, write)
     plan.scan = scan
     state = load_state(entry)
     if state is None:
         warn_big_first_sync(entry, scan)
+    root = entry.root
+    if entry.file and (root is None or entry.top not in {**scan.entries, **scan.unreadable}):
+        state = {}   # gone on one side: it comes back from the other, as long as it has its own line
     seen = PairRules(entry, [Rule(entry.path(rel), mode)
                              for rel, mode in memory["seen"].get(entry.key, {}).items()])
     scope = plan.scope = make_scope(entry, config, rules, scan, state or {}, memory, seen, kind, rels, look_everywhere)
     reported = Scope("changed", flat=[rel for rel in rels if rels[rel]] if kind == "changed" else ())
-    root = entry.root
-    if root is None:
+    if entry.file:
+        everything = {entry.top: remote_file(entry.top, root)} if root else {}
+    elif root is None:
         if state:
-            raise MissingFolder(
+            raise PairProblem(
                 f"the Drive folder {entry.remote} for {show(entry.local)} is missing. ezproton won't treat that as "
                 "\"everything was deleted\". Restore it on drive.proton.me, or remove the pair and add it again."
             )
@@ -2796,7 +2841,7 @@ def plan_sync(entry, config, drive, kind="full", rels=(), look_everywhere=False,
                    and not (scope.resting and scope.resting(rel))]
     remote, remote_dirty = {}, set()
     try:
-        name_max = os.pathconf(entry.local, "PC_NAME_MAX")
+        name_max = os.pathconf(entry.base, "PC_NAME_MAX")
     except (OSError, ValueError):
         name_max = 255
 
@@ -3386,7 +3431,7 @@ def undo_moves(plan, failed, state, original):
 
 def run_sync(plan, drive, outcome):
     entry = plan.entry
-    base = entry.local
+    base = entry.base
     remote = plan.remote or {}
     original = load_state(entry) or {}
     state = plan.state if plan.state is not None else original
@@ -3439,9 +3484,8 @@ def run_sync(plan, drive, outcome):
             actions = [a for a in actions if not is_blocked(a.rel) and a.op not in ("move_remote", "move_local")]
 
         # 1. Folders.
-        if any(a.op == "mkdir_remote" and a.rel == "" for a in actions):
-            drive.mkdirs(entry.remote)
-            entry.root = drive.info(entry.remote)
+        if entry.root is None and actions:
+            drive.mkdirs(entry.drive_path(""))
         for action in sorted((a for a in actions if a.op == "mkdir_remote" and a.rel), key=lambda a: a.rel.count("/")):
             node = drive.info(rpath(action.rel))
             if node is None:
@@ -4088,7 +4132,7 @@ def select(config, paths):
     pairs = []
     for text in paths:
         pair, rel = inside_pair(config, text)
-        if rel:
+        if rel != pair.top:
             raise UsageError(f"this works on whole pairs: use {show(pair.local)}, not something inside it.")
         if pair not in pairs:
             pairs.append(pair)
@@ -4106,7 +4150,7 @@ def select_parts(config, paths):
     for text in paths:
         pair, rel = inside_pair(config, text)
         parts.setdefault(pair.local, (pair, []))[1].append(rel)
-    return [(pair, "full", []) if "" in rels else (pair, "only", rels) for pair, rels in parts.values()]
+    return [(pair, "full", []) if pair.top in rels else (pair, "only", rels) for pair, rels in parts.values()]
 
 
 def title(pair):
@@ -4127,7 +4171,7 @@ KIND_ORDER = ("conflict", "move on Drive", "move locally", "trash on Drive", "tr
 
 def plan_lines(plan):
     """Every path a plan touches, as (kind, shown path, size or None, files affected)."""
-    base, lines = plan.entry.local, []
+    base, lines = plan.entry.base, []
     for action in plan.actions:
         kind = LABELS[action.op]
         if action.op in ("upload_dir", "download_dir"):
@@ -4196,7 +4240,7 @@ def print_plan(plan, full=False):
     for note in plan.notes:
         print(f"  {YELLOW}{note}{RESET}")
     if plan.unsyncable:
-        base = plan.entry.local
+        base = plan.entry.base
         print(f"  {YELLOW}{'not synced':<24} {plural(len(plan.unsyncable), 'item')} on Drive this computer can't hold{RESET}")
         for rel, reason in plan.unsyncable[:EXAMPLES]:
             print(f"  {'':<24}   {show(rel_join(base, rel))}  {DIM}({reason}){RESET}")
@@ -4233,7 +4277,7 @@ def make_plans(config, work, drive, write, look_everywhere=False):
             warn(f"Removed a temporary folder left by an earlier sync that didn't finish: {show(pair.path(TMP_NAME))}")
         try:
             plans.append(plan_sync(pair, config, drive, kind, rels, look_everywhere, write))
-        except MissingFolder as problem:
+        except PairProblem as problem:
             problems.append(str(problem))
     if problems and not plans and not os.environ.get("EZPROTON_SERVICE"):
         raise EzError("\n".join(problems))
@@ -4323,6 +4367,8 @@ def run_plan(plan, run_log):
         PROGRESS.header(f"{title(entry)}: syncing")
     try:
         run_sync(plan, drive, outcome)
+        if plan.actions and (entry.file or entry.root is None):
+            entry.root = drive.info(entry.remote)
         finish_sync(plan, outcome)
         due = due_now(entry, outcome.sent)
         if due:   # "offload --now" of files that weren't on Drive yet
@@ -4476,14 +4522,14 @@ def check(paths, log):
         find_roots(config, pairs, drive, write=False)
     missing = []
     for pair in pairs:
-        here = os.path.isdir(pair.local)
-        if not here:
+        here = os.path.exists(pair.local)
+        if not here and not pair.file:
             missing.append(f"{show(pair.local)} doesn't exist")
         print(f"{BOLD}{title(pair)}{RESET}")
-        print("  on this computer: " + ("exists" if here else f"{RED}missing{RESET}"))
+        print("  on this computer: " + ("exists" if here else "on Drive only" if pair.file else f"{RED}missing{RESET}"))
         print("  on Drive:         " + ("exists" if pair.root else "unknown" if not online or problems else "not created yet"))
         print(f"  last sync:        {last_line(pair)}")
-        leftover = os.path.join(pair.local, TMP_NAME)
+        leftover = pair.path(TMP_NAME)
         if os.path.isdir(leftover) and not lock_is_held():
             print(f"  {YELLOW}{TMP_NAME} left by a sync that didn't finish ({human(folder_size(leftover))}); "
                   f"the next sync removes it{RESET}")
@@ -4533,7 +4579,7 @@ def preview(paths, options, log):
 
 
 def print_excluded(plan):
-    base, scan = plan.entry.local, plan.scan
+    base, scan = plan.entry.base, plan.scan
     if not scan.excluded and not scan.unreadable:
         return
     print(f"  {BOLD}skipped{RESET}")
@@ -4597,7 +4643,7 @@ def find_targets(config, paths):
                 records[pair.key] = load_state(pair) or {}
             if rel not in records[pair.key]:
                 raise EzError(f"{show(path)} doesn't exist.")
-        if excluded_path(rel, config):
+        if excluded_path(rel, config.about(pair)):
             raise EzError(f"{show(path)} is skipped by the exclude file, so it's never synced.")
         targets.append((pair, rel, path))
     return targets
@@ -4782,7 +4828,7 @@ def look_at(pair, rel, config, memory):
     rules, state = PairRules(pair, config.rules), load_state(pair) or {}
     path = pair.path(rel)
     if os.path.isdir(path) and not os.path.islink(path):
-        scan = scan_local(pair.local, config, rules=rules, start=rel)
+        scan = scan_local(pair, config, rules=rules, start=rel)
     else:
         scan, said = Scan(), read_placeholder(path + SUFFIX)
         if os.path.isfile(path):
@@ -4847,15 +4893,15 @@ def cmd_status(paths, options):
     else:
         for pair in config.pairs:
             rules = PairRules(pair, config.rules)
-            groups = look_at(pair, "", config, memory)
-            row = status_row(pair, "", rules.rules.get(""), add_totals(groups.values()))
+            groups = look_at(pair, pair.top, config, memory)
+            row = status_row(pair, pair.top, rules.rules.get(pair.top), add_totals(groups.values()))
             row["rules"] = [status_row(pair, rel, rule, groups.get(rel, empty_totals()))
-                            for rel, rule in sorted(rules.rules.items()) if rel and rel not in pair.inner]
+                            for rel, rule in sorted(rules.rules.items()) if rel != pair.top and rel not in pair.inner]
             row["last"] = last_line(pair)
             out["paths"].append(row)
     for pair in config.pairs[:1]:
-        if os.path.isdir(pair.local):
-            out["free"] = shutil.disk_usage(pair.local).free
+        if os.path.isdir(pair.base):
+            out["free"] = shutil.disk_usage(pair.base).free
     if "--json" in options:
         print(json.dumps(out))
         return OK
@@ -5001,7 +5047,7 @@ def changed_folders(drive, pairs, nodes):
     for pair in pairs:
         for rel, record in (load_state(pair) or {}).items():
             known[record.get("uid")] = pair.local, rel, record
-        known[roots.get(pair.key) or (drive.info(pair.remote) or {}).get("uid")] = pair.local, "", {}
+        known.setdefault(roots.get(pair.key) or (drive.info(pair.remote) or {}).get("uid"), (pair.local, "", {}))
     known.pop(None, None)
     folders = {}
     for node in nodes:
@@ -5110,10 +5156,14 @@ class Service:
                     self.ask_for(path)
 
     def watch(self):
-        """Watch the pairs that aren't watched yet. Their folder may not have been there before."""
+        """Watch the pairs that aren't watched yet: the folder, or what a file or missing folder is in."""
         for pair in self.config.pairs:
-            if pair.local not in self.watcher.watches and os.path.isdir(pair.local):
-                self.watcher.add_tree(pair.local, lambda path, pair=pair: self.skips(pair, path))
+            around = os.path.dirname(pair.local)
+            if os.path.isdir(pair.local):
+                if pair.local not in self.watcher.watches:
+                    self.watcher.add_tree(pair.local, lambda path, pair=pair: self.skips(pair, path))
+            elif around not in self.watcher.watches and os.path.isdir(around):
+                self.watcher.add(around)
 
     def about(self):
         """The part of the config that decides what a full sync looks at."""
@@ -5140,7 +5190,7 @@ class Service:
 
     def skips(self, pair, path):
         name = os.path.basename(path)
-        return name == TMP_NAME or bool(self.config.excluded_by(name)) \
+        return name == TMP_NAME or (path != pair.local and bool(self.config.excluded_by(name))) \
             or self.rules[pair.local].mode(pair.rel(path)) == "ignore"
 
     def pair_of(self, path):
@@ -5153,10 +5203,12 @@ class Service:
             if folder is None:
                 self.look_through(*self.next_full)
                 reload = True   # folders may have been created unseen
-            elif folder == CONFIG_DIR:
+                continue
+            if folder == CONFIG_DIR:
                 reload = reload or name in CONFIG_FILES
-            elif folder != STATE_DIR and not self.config.problems:
-                pair, path = self.pair_of(folder), os.path.join(folder, name)
+            if folder != STATE_DIR and not self.config.problems:
+                path = os.path.join(folder, name)
+                pair = self.pair_of(path)
                 if path in inner_places(self.config):
                     update_links(self.config)
                 if pair is None or name.endswith(SUFFIX) or self.skips(pair, path):
@@ -5167,7 +5219,7 @@ class Service:
                     self.watcher.add_tree(path, lambda inner: self.skips(pair, inner))
                 if mask == 0x100:
                     continue   # a file being written: what counts is when it's closed
-                self.add_changed(pair.local, {pair.rel(folder): False})
+                self.add_changed(pair.local, {"" if path == pair.local else pair.rel(folder): False})
         if reload:
             self.load()
 
@@ -5698,20 +5750,20 @@ def find_editor():
     return editor
 
 
-def folders_to_move(before, after):
+def places_to_change(before, after):
     """[(from, to)] for pairs that came to be, or no longer are, inside another on Drive: asks whether to
-    move their folder."""
+    move their folder or file."""
     moves = []
     for place, pair in in_the_way(after):
-        if not os.path.lexists(pair.local) and os.path.isdir(place):
+        if not os.path.lexists(pair.local):
             moves.append((place, pair.local, f"{show(place)} is still in its old place."))
     for outer in before.pairs:
         for rel, pair in outer.inner.items() if outer.key in [p.key for p in after.pairs] else ():
             place = outer.path(rel)
-            if pair.local not in [p.local for p in after.pairs] and os.path.isdir(pair.local) \
+            if pair.local not in [p.local for p in after.pairs] and os.path.exists(pair.local) \
                     and (not os.path.lexists(place) or os.path.islink(place)):
                 moves.append((pair.local, place, f"{show(pair.local)} will no longer be synced on its own. The next sync "
-                                                 f"downloads its files to {show(place)}, unless the folder is there."))
+                                                 f"downloads it to {show(place)}, unless it's there."))
     chosen = []
     for source, target, why in moves:
         print(why)
@@ -5720,8 +5772,8 @@ def folders_to_move(before, after):
     return chosen
 
 
-def move_folder(source, target, rules):
-    """Move a pair's folder, with its rules, while holding the run lock: see cmd_edit."""
+def change_place(source, target, rules):
+    """Move a pair's folder or file, with its rules, while holding the run lock: see cmd_edit."""
     try:
         if leads_to(target, source):
             os.unlink(target)
@@ -5784,13 +5836,13 @@ def cmd_edit(names, options):
             if choice == "k":
                 break
         before = load_config()
-        moves = folders_to_move(before, config) if name == "sync" and not config.problems else []
+        moves = places_to_change(before, config) if name == "sync" and not config.problems else []
         # With a folder to move, no sync may use the new config before that's done, nor the old one after.
         with Lock(wait=True) if moves else contextlib.nullcontext():
             atomic_write(path, text)
             print(f"Saved {show(path)}.")
             for source, target in moves:
-                move_folder(source, target, before.rules)
+                change_place(source, target, before.rules)
         if not config.problems:
             update_links(load_config())
         return OK

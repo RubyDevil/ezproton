@@ -18,6 +18,16 @@ Blank lines, repeated lines and lines starting with `#` are ignored. Paths start
 Each line is a *pair*. Drive folders are `/my-files` or inside it, and are created if missing. Write
 `\:` for a `:` in a path.
 
+### Single files
+
+```
+~/.bashrc       : /my-files/Laptop/.bashrc
+```
+
+A file needs the same name on both sides. Nothing else in its folder is touched, and the `exclude` file
+doesn't apply to it. Deleted on one side, it comes back from the other: to stop syncing a file, remove its
+line. A symlink isn't synced; use the file it leads to.
+
 ### Folders inside each other on Drive
 
 A folder can be inside another pair's on Drive, and somewhere else here:
@@ -29,7 +39,8 @@ A folder can be inside another pair's on Drive, and somewhere else here:
 
 `~/School` then leaves `CEGEP` to the second line, and shows it with a symlink, `~/School/CEGEP`. If that
 folder already exists, `ezproton edit sync` offers to move it to `~/CEGEP`. See
-[how it works](how-it-works.md#pairs-inside-each-other). Local folders can't be inside each other.
+[how it works](how-it-works.md#pairs-inside-each-other). This works for single files too. On this computer,
+pairs can't be inside each other.
 
 ## `rules`: how parts of a pair are synced
 

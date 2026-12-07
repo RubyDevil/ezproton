@@ -2,7 +2,8 @@
 
 Sync folders on a Linux computer with Proton Drive.
 
-- **Two-way sync** between any local folder and any Drive folder, also one inside another on Drive.
+- **Two-way sync** between any local folder and any Drive folder, also one inside another on Drive, and of
+  single files.
 - **A mode for every file or folder:** both ways, upload only, download only, or not at all.
 - **Offloading:** keep old files on Drive only and get the disk space back. They stay visible as small
   placeholders, and come back when you ask.
@@ -59,7 +60,7 @@ The first sync only merges both sides: nothing is deleted.
 | `ezproton check [PAIR...]` | Check the login and the configuration. Exits with 1 if there's a problem |
 | `ezproton edit [FILE]` | Edit the `sync`, `rules`, `exclude` or `settings` file |
 
-A *pair* is a local folder and its Drive folder. `ezproton COMMAND --help` says more about each command.
+A *pair* is a local folder and its Drive folder, or a file and its copy on Drive. `ezproton COMMAND --help` says more about each command.
 
 ## Modes
 
@@ -80,6 +81,14 @@ delete here also goes to Drive's trash:
 
 ```sh
 ezproton mode ~/Documents upload delete
+```
+
+Only some parts of your computer? Give each its own line in `ezproton edit sync`. The files stay where your
+programs expect them:
+
+```
+~/.bashrc        : /my-files/Laptop/.bashrc
+~/.config/nvim   : /my-files/Laptop/nvim
 ```
 
 ## Integrations
