@@ -1993,6 +1993,30 @@ class OddNameTests(EzTestCase):
         self.assertEqual(self.drive_read("/my-files/Music/x-1"), "x-1")
         self.assertFalse(self.drive_exists("/my-files/Music/x{1"))
 
+    def test_names_proton_drive_changes_arrive_unchanged(self):
+        self.sync("~/Music : /my-files/Music")
+        self.mkfile("Music/first", "F")
+        self.ok("sync")
+        files = {f"{folder}{name}": f"{folder}{name}" for folder in ("", "new/", "new/w: x?/", "new/w: x?/plain/")
+                 for name in ("a:b.txt", "a?b.txt", "a_b.txt", "back\\s", "tab\tbed", 'say "hi" <*|>')}
+        for rel, content in files.items():
+            self.drive_put(f"/my-files/Music/{rel}", content)
+        self.ok("sync")
+        here = {str(p.relative_to(self.home / "Music")): p.read_text()
+                for p in (self.home / "Music").rglob("*") if p.is_file()}
+        self.assertEqual(here, {"first": "F", **files})
+        self.assertIn("nothing to do", self.ok("preview").stdout)
+
+    def test_folders_without_such_names_still_arrive_in_one_download(self):
+        self.sync("~/Music : /my-files/Music")
+        self.mkfile("Music/first", "F")
+        self.ok("sync")
+        for name in ("new/a", "new/b", "odd:/in/a", "odd:/in/b"):
+            self.drive_put(f"/my-files/Music/{name}", name)
+        self.ok("sync")
+        self.assertEqual(self.read("Music/odd:/in/b"), "odd:/in/b")
+        self.assertEqual(len(self.calls_of("download")), 2)
+
     def test_backup_of_a_folder_with_brackets(self):
         self.backup("~/Docs [2026]")
         self.mkfile("Docs [2026]/a[1]", "A")
@@ -3980,7 +4004,8 @@ def fake_tracked_download(root, argv):
     files = []
     with FakeDrive(root) as d:
         def collect(node, folder):
-            dest = os.path.join(folder, node["name"])
+            # Like proton-drive 0.9.0, which changes these also where they're allowed.
+            dest = os.path.join(folder, re.sub(r'[\x00-\x1f\x7f<>:"|?*\\]', "_", node["name"]))
             if node["type"] == "folder":
                 files.append((dest, None))
                 for kid in d.children(node):
@@ -4197,40 +4222,6 @@ def fake_upload(d, args, options, as_json):
     return 0
 
 
-def fake_download(d, args, options, as_json):
-    *sources, target = args
-    strategy = options.get("f", "skip")
-    if strategy not in ("rename", "remove", "skip"):
-        print(f'Invalid conflict strategy "{strategy}". Expected one of: rename, remove, skip', file=sys.stderr)
-        return 1
-    count = 0
-
-    def write(node, folder):
-        nonlocal count
-        dest = os.path.join(folder, node["name"])
-        if node["type"] == "folder":
-            os.makedirs(dest, exist_ok=True)
-            for kid in d.children(node):
-                write(kid, dest)
-            return
-        if os.path.exists(dest):
-            if strategy == "skip":
-                return
-            if strategy == "rename":
-                dest += " (1)"
-        Path(dest).write_bytes(d.content(node))
-        count += 1
-
-    for source in sources:
-        node = d.resolve_live(source)
-        if node is None:
-            print(f"Node not found: {source}", file=sys.stderr)
-            return 1
-        write(node, target)
-    print(f"Transfer summary:\n  Downloaded: {count} items")
-    return 0
-
-
 def fake_trash(d, args, options, as_json):
     nodes = []
     for path in args:
@@ -4340,7 +4331,6 @@ FAKE_COMMANDS = {
     "create-folder": fake_create_folder,
     "upload": fake_upload,
     "up": fake_upload,
-    "download": fake_download,
     "trash": fake_trash,
     "restore": fake_restore,
     "delete": fake_delete,
