@@ -85,8 +85,9 @@ ezproton restore ~/School/2024                     # back for good
 - **Changes here** are synced a few seconds after they stop.
 - **Changes on Drive** are found by looking through it every `drive-check` (30 minutes), or less often
   when that takes long. With [`ezproton-drive`](ezproton-drive.md), Drive is asked every 30 seconds what
-  changed, and only those folders are synced. It still looks through everything when it starts, once a
-  day, and after something was skipped.
+  changed, and only those folders are synced. After a restart it goes on from where it was, with what
+  changed here and on Drive in the meantime. It still looks through everything once a day, after something
+  was skipped, and when the config changed while it was off.
 - **`pause`** takes a few seconds, also in the middle of an upload. A file that was halfway starts again
   after `resume`.
 - **`offload` and `restore`** are handed to the service while it runs. They go first, even during a pause.
