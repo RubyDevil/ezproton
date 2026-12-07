@@ -3824,6 +3824,15 @@ fi
         self.assertEqual(self.calls(), [])   # it waits before trying again
 
 
+class UnitTests(unittest.TestCase):
+    def test_the_service_finds_programs_installed_for_one_user(self):
+        # ezproton can be installed for everyone, and ezproton-drive with --user.
+        unit = (HERE.parent / "ezproton.service").read_text()
+        path = re.search(r"^Environment=PATH=(.*)$", unit, re.M)[1].split(":")
+        self.assertEqual(path[0], "@BIN@")
+        self.assertIn("%h/.local/bin", path)
+
+
 class DriveReportsTests(ServiceTestCase):
     """The service with ezproton-drive, which tells it what changed on Drive (issue #24)."""
 
