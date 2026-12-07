@@ -221,6 +221,6 @@ esac
 
 if ((status == 0)); then
     say ""
-    say "Next: proton-drive auth login, then ezproton edit backup / ezproton edit sync."
+    say "Next: proton-drive auth login, then ezproton edit sync."
 fi
 exit "$status"
