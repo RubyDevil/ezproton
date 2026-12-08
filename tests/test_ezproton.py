@@ -5420,7 +5420,7 @@ class FolioTests(RuleTestCase):
         placeholder = Path(f"{path}.offloaded")
         self.assertIn("notice", self.folio("act", path, target="offload-now"))
         self.assertTrue(placeholder.exists() and not path.exists())
-        self.assertEqual(self.folio("details", placeholder)[0], ["Proton Drive", "on Drive only"])
+        self.assertEqual(self.folio("details", placeholder)[0], ["ezproton", "on Drive only"])
         for item in self.folio("poll")["items"]:
             # Each on an offloaded file, as right-clicking its placeholder would.
             self.folio("act", path, target="offload-now")

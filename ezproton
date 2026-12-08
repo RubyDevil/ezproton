@@ -5385,7 +5385,7 @@ class Service:
         self.state, self.message, self.since = state, message, time.time()
         self.write()
         if tell and shutil.which("notify-send"):
-            subprocess.run(["notify-send", "--app-name=ezproton", "Proton Drive sync", message], check=False,
+            subprocess.run(["notify-send", "--app-name=ezproton", "ezproton", message], check=False,
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def write(self):

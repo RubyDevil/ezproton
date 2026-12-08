@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Optional extras for ezproton, each on its own and only for you. ezproton needs none of them.
 #
-#   integrations/install.sh folio      a Proton Drive menu in the Folio file manager
+#   integrations/install.sh folio      an ezproton menu in the Folio file manager
 #   integrations/install.sh omarchy    an icon with the sync status on the Omarchy bar
 #   integrations/install.sh --uninstall folio|omarchy
 #
@@ -37,7 +37,7 @@ print(json.dumps(manifest, indent=2))
     install -m 755 -- "$here/folio/proton-drive/proton-drive" "$folio_dir/proton-drive"
     printf '%s\n' "$manifest" >"$folio_dir/manifest.json"
     chmod 644 -- "$folio_dir/manifest.json"
-    echo "Folio: right-click something in a synced folder > Proton Drive. Press F5 if Folio is open."
+    echo "Folio: right-click something in a synced folder > ezproton. Press F5 if Folio is open."
 }
 
 install_omarchy() {

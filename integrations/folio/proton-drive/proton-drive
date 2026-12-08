@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The Proton Drive entries in Folio's right-click menu, its details column and its sidebar.
+"""The ezproton entries in Folio's right-click menu, its details column and its sidebar.
 
   proton-drive poll       the submenu's entries, and the state of the service
   proton-drive act PATH…  what was chosen in the submenu (FOLIO_TARGET)
@@ -79,9 +79,9 @@ def act(paths):
             said = [line.strip() for line in (result.stdout + result.stderr).splitlines()]
             wrong = next((line.split(": ", 1)[1] for line in said if line.startswith("ezproton: ")), None) \
                 or next((line for line in said if " skipped: " in line), None) or "it didn't work; see ezproton last"
-            return {"error": ["Proton Drive: %1", wrong]}
+            return {"error": ["ezproton: %1", wrong]}
     if "The service is on it" in result.stdout:
-        done = "Proton Drive is on it."
+        done = "ezproton is on it."
     return {"notice": done}
 
 
@@ -109,7 +109,7 @@ def details(path):
              "offload": "offloaded", "ignore": "not synced"}
     words = {"synced": "up to date", "waiting": "waiting to sync", "offloaded": "on Drive only",
              "partly offloaded": "partly on Drive only", "leaving": "here, to be offloaded", "ignored": "not synced"}
-    rows = [["Proton Drive", words[row["status"]]]]
+    rows = [["ezproton", words[row["status"]]]]
     if row["mode"] != "ignore":
         rows.append(["Sync", modes[row["mode"]]])
     if row["leaves_at"] is not None:

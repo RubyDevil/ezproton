@@ -1,11 +1,11 @@
 {
   "schemaVersion": 1,
   "id": "rubydevil.proton",
-  "name": "Proton Drive",
+  "name": "ezproton",
   "version": "1.0.0",
   "author": "rubydevil",
   "description": "How ezproton's sync with Proton Drive is doing",
   "kinds": ["bar-widget"],
   "entryPoints": { "barWidget": "BarWidget.qml" },
-  "barWidget": { "displayName": "Proton Drive", "description": "Sync status, and what's on Drive only", "category": "Tools", "allowMultiple": false, "defaultSection": "right" }
+  "barWidget": { "displayName": "ezproton", "description": "Sync status, and what's on Drive only", "category": "Tools", "allowMultiple": false, "defaultSection": "right" }
 }

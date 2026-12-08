@@ -28,7 +28,8 @@ Unofficial: not made by, affiliated with or supported by Proton.
 type Session = Awaited<ReturnType<typeof init>>;
 
 async function login({ auth }: Session): Promise<void> {
-    console.log('ezproton-drive is a third-party application that is not officially supported by Proton.');
+    // Proton's guidelines ask for this sentence.
+    console.log('This is a third-party application not officially supported by Proton.');
     await auth.authViaWeb((url) => {
         openBrowserUrl(url);
         console.log(`Sign in in your browser. If it didn't open, go to:\n  ${url}`);
