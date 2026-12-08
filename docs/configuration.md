@@ -76,7 +76,7 @@ aren't opened either, so excluding big tool folders makes syncs much faster.
 |---|---|---|
 | `delete-limit` | `50` | Most deletions a sync may make without `--yes` |
 | `offload-after` | `3d` | How long offloaded files stay on this computer first |
-| `drive-check` | `30m` | How often the service looks through Drive for changes |
+| `drive-check` | `6h` | How often the service looks through Drive for changes, at least `1h`. [`ezproton-drive`](ezproton-drive.md) hears about them by itself |
 | `autolink` | `on` | Whether a pair [inside another on Drive](#folders-inside-each-other-on-drive) is shown there with a symlink |
 
 Write them as `delete-limit = 100`. Times are a number and a unit: `30m`, `24h`, `7d`, `2w`.

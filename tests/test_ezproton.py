@@ -379,7 +379,7 @@ class ConfigTests(EzTestCase):
         module = load_ezproton()
         with mock.patch.object(module, "CONFIG_DIR", str(self.config)):
             config = module.load_config()
-        self.assertEqual((config.problems, config.delete_limit, config.offload_after, config.drive_check), ([], 0, 7200, 60))
+        self.assertEqual((config.problems, config.delete_limit, config.offload_after, config.drive_check), ([], 0, 7200, 3600))
 
     def test_nothing_set_up_says_what_to_do(self):
         for command in ("sync", "preview", "check", "status"):

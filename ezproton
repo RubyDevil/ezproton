@@ -561,7 +561,7 @@ TEMPLATES = {
     "settings": """# All settings are optional.
 # delete-limit  = 50    # most deletions a sync may make without --yes
 # offload-after = 3d    # how long offloaded files stay on this computer first
-# drive-check   = 30m   # how often the service looks for changes on Drive
+# drive-check   = 6h    # how often the service looks for changes on Drive
 # autolink      = on    # show a folder that's inside another on Drive there too, with a symlink
 """,
 }
@@ -714,7 +714,7 @@ class PairRules:
 class Config:
     delete_limit: int = 50
     offload_after: int = 3 * 86400
-    drive_check: int = 30 * 60
+    drive_check: int = 6 * 3600
     autolink: bool = True
     rules: list = field(default_factory=list)
     pairs: list = field(default_factory=list)
@@ -791,7 +791,7 @@ def load_config(overrides=None):
             elif key == "offload-after":
                 config.offload_after = seconds
             else:
-                config.drive_check = max(60, seconds)
+                config.drive_check = max(3600, seconds)   # Proton asks not to look through Drive often
         elif key == "autolink":
             config.autolink = value == "on"
             if value not in ("on", "off"):

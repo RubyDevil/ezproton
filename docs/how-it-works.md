@@ -97,8 +97,8 @@ A systemd user service that syncs by itself. The installer turns it on, and `ezp
 switch it, now and for every login. Until there are folders to sync, it only waits for them.
 
 - **Changes here** are synced a few seconds after they stop.
-- **Changes on Drive** are found by looking through it every `drive-check` (30 minutes), or less often
-  when that takes long. With [`ezproton-drive`](ezproton-drive.md), Drive is asked every 30 seconds what
+- **Changes on Drive** are found by looking through it every `drive-check` (6 hours), or less often when
+  that takes long: Proton asks programs not to do that often. `ezproton sync` looks right away. With [`ezproton-drive`](ezproton-drive.md), Drive is asked every 30 seconds what
   changed, and only those folders are synced. After a restart it goes on from where it was, with what
   changed here and on Drive in the meantime. It still looks through everything once a day, after something
   was skipped, and when the config changed while it was off.
