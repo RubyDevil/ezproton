@@ -605,6 +605,7 @@ class SyncPair:
     local: str
     remote: str
     root: dict = None   # its Drive folder or file, as Drive describes it (see find_roots)
+    secret: bool = False   # it's on Drive, but a name in its path there can't be decrypted
     inner: dict = field(default_factory=dict)   # path inside this pair -> the pair that has that place on Drive
 
     def __post_init__(self):
@@ -889,6 +890,19 @@ class Remote:
     mtime: float = 0.0
 
 
+SECRET = "its name on Drive can't be decrypted: check it on drive.proton.me, and whether there's a newer ezproton"
+
+
+def drive_name(node):
+    """The name of something on Drive, or None if it can't be decrypted."""
+    name = node.get("name") or {}
+    if name.get("ok", True):
+        return name.get("value") or None
+    # One that the SDK finds too long comes as an error too, with the name in it.
+    error = name.get("error")
+    return error.get("name") or None if isinstance(error, dict) and isinstance(error.get("error"), str) else None
+
+
 def remote_file(rel, node):
     rev = node.get("activeRevision") or {}
     return Remote(rel, "file", node.get("uid", ""), rev.get("uid", ""),
@@ -1108,6 +1122,7 @@ class Drive:
         self.also = also   # a shared list that also receives every call, for the command's log file
         self.stop = threading.Event()   # set to make retrying listings and transfers give up at once
         self.unusable = []              # (rel, reason): Drive names with / or NUL in them
+        self.secret = {}                # ID -> folder it's in, for what has a name that can't be decrypted
 
     def note(self, entry):
         """Every call is logged, so 'last --log' can show it."""
@@ -1239,8 +1254,9 @@ class Drive:
         for prefix, items in pool.results():
             phase.advance()
             for item in items:
-                name = (item.get("name") or {}).get("value")
-                if not (item.get("name") or {}).get("ok", True) or not name:
+                name = drive_name(item)
+                if name is None:
+                    self.secret[item.get("uid")] = prefix
                     continue
                 if "/" in name or "\0" in name:
                     self.unusable.append((f"{prefix}/{name}" if prefix else name,
@@ -1731,6 +1747,8 @@ class Plan:
     remote: dict = None
     notes: list = field(default_factory=list)
     unsyncable: list = field(default_factory=list)   # (rel, reason): Drive items this computer can't hold
+    secret: set = field(default_factory=set)   # what's on record, and has a name on Drive that can't be decrypted now
+    protected: object = None   # whether a path is left alone, because it can't be read here or on Drive
     state: dict = None       # the record of the last run, keyed by where things are once moves are done
     moves: object = None     # Moves, when something was moved or renamed since the last run
     outside: dict = field(default_factory=dict)   # the part of the record this run doesn't look at
@@ -1771,6 +1789,22 @@ def topmost(rels):
         if not any(is_under(rel, kept) for kept in out):
             out.append(rel)
     return out
+
+
+def folders_around(rel):
+    """The folders that a path is in, up to the pair itself ("")."""
+    out = set()
+    while rel:
+        rel = parent_rel(rel)
+        out.add(rel)
+    return out
+
+
+def untouchable(rels):
+    """A function that says whether a path is one of these, inside one, or around one."""
+    rels = set(rels)
+    outside = set().union(*map(folders_around, rels))
+    return lambda rel: rel in rels or rel in outside or not rels.isdisjoint(folders_around(rel))
 
 
 def count_under(rel, items):
@@ -2016,13 +2050,14 @@ def remap(items, mapping):
 
 
 def where_is(drive, uid):
-    """(path, description) of something on Drive, by its ID. (None, None) if it's deleted or in the trash."""
+    """(path, description) of something on Drive, by its ID. (None, None) if it's deleted or in the trash.
+    The path is also None if a name in it can't be decrypted."""
     found = node = drive.info(f"{DRIVE_ROOT}/{uid}")
     top, names = (drive.info(DRIVE_ROOT) or {}).get("uid"), []
     while node and not node.get("trashTime") and node.get("parentUid"):
-        names.insert(0, (node.get("name") or {}).get("value") or "")
+        names.insert(0, drive_name(node))
         if node["parentUid"] == top:
-            return drive_join(DRIVE_ROOT, *names), found
+            return None if None in names else drive_join(DRIVE_ROOT, *names), found
         node = drive.info(f"{DRIVE_ROOT}/{node['parentUid']}")
     return None, None
 
@@ -2034,11 +2069,12 @@ def find_roots(config, pairs, drive, write):
     with Pool(LIST_WORKERS) as pool:
         nodes = list(pool.map(lambda pair: drive.info(pair.remote), pairs))
     for pair, node in zip(pairs, nodes):
-        pair.root = node
+        pair.root, pair.secret = node, False
         known = roots.get(pair.key)
         if known is None or (node and node.get("uid") == known):
             continue
         path, node = where_is(drive, known)
+        pair.secret = path is None and node is not None
         if path is None or any(other.remote == path for other in config.pairs) or (write and not write_pair(pair, path)):
             continue
         PROGRESS.header(f"{pair.remote} is now {path}: {show(pair.local)} stays in sync with it")
@@ -2047,6 +2083,11 @@ def find_roots(config, pairs, drive, write):
         if pair.root and not os.path.lexists(pair.local) and pair.same_name():
             pair.file = pair.root["type"] == "file"
     nest(config.pairs)
+
+
+def secret_pair(pair):
+    return (f"the name of {pair.remote} on Drive, or of a folder around it, can't be decrypted, so {show(pair.local)} "
+            "isn't synced. Check it on drive.proton.me, and whether there's a newer ezproton.")
 
 
 def write_pair(pair, remote):
@@ -2317,6 +2358,7 @@ def plan_sync(entry, config, drive, kind="full", rels=(), look_everywhere=False,
     Drive reported it. write: this is a real run, so rules may be updated (a preview only works them
     out)."""
     plan = Plan(entry)
+    drive.unusable, drive.secret = [], {}   # not those of another pair
     config = config.about(entry)
     if entry.file and os.path.islink(entry.local):
         raise PairProblem(f"{show(entry.local)} is a symlink, so it wasn't synced. Sync the file it leads to: "
@@ -2327,6 +2369,8 @@ def plan_sync(entry, config, drive, kind="full", rels=(), look_everywhere=False,
         raise PairProblem(f"{show(entry.base)} doesn't exist, so {show(entry.local) if entry.file else 'it'} wasn't synced."
                             + "".join(f" It's still in its old place: mv {shlex.quote(place)} {shlex.quote(entry.local)}"
                                       for place, pair in in_the_way(config) if pair.local == entry.local))
+    if entry.secret:
+        raise PairProblem(secret_pair(entry))
     memory = load_memory()
     rules = PairRules(entry, config.rules)
     scan = scan_local(entry, config, rules=rules)
@@ -2400,6 +2444,8 @@ def plan_sync(entry, config, drive, kind="full", rels=(), look_everywhere=False,
     for rel, reason in drive.unusable:
         plan.unsyncable.append((rel, reason))
         mark_dirty(rel)
+    for folder in drive.secret.values():
+        mark_dirty(f"{folder}/")
     for rel, r in everything.items():
         if excluded_path(rel, config) or rules.mode(rel) == "ignore":
             mark_dirty(rel)
@@ -2474,8 +2520,22 @@ def plan_sync(entry, config, drive, kind="full", rels=(), look_everywhere=False,
         plan.moves = moves
     plan.remote = remote
 
-    def protected(rel):
-        return any(is_under(rel, bad) or is_under(bad, rel) for bad in scan.unreadable)
+    # What has a name that can't be decrypted is still on Drive, so it's left alone on both sides. It's
+    # recognized by its ID, or without one on record, by being missing from the same folder.
+    secret_folders = {moves.remote_map(rel) if moves and rel else rel for rel in drive.secret.values()}
+
+    def is_secret(rel, uid):
+        return uid in drive.secret if uid else rel not in remote and parent_rel(rel) in secret_folders
+
+    if drive.secret:
+        on_record = {**placeholders, **state}
+        secret = {rel for rel, rec in on_record.items() if is_secret(rel, rec.get("uid"))}
+        plan.secret = {rel for rel in secret if not folders_around(rel) & secret}
+        plan.notes += [f"{show(entry.path(rel))} ({SECRET})" for rel in sorted(plan.secret)]
+        known = {rec.get("uid") for rec in (*whole.values(), *scan.placeholders.values())}
+        plan.unsyncable += [(rel_child(folder, "(unknown name)"), SECRET)
+                            for uid, folder in drive.secret.items() if uid not in known]
+    protected = plan.protected = untouchable(plan.secret | set(scan.unreadable))
 
     def local_changed(rel):
         s, l = state.get(rel), local.get(rel)
@@ -2647,7 +2707,7 @@ def plan_sync(entry, config, drive, kind="full", rels=(), look_everywhere=False,
                 rel = parent_rel(rel)
         return out
 
-    holding = ancestors(kept | set(scan.unreadable))
+    holding = ancestors(kept | plan.secret | set(scan.unreadable))
     others = set(entry.inner) if moves is None else {moves.remote_map(rel) for rel in entry.inner}
     ruled = {"remote": {rel for rel in rules.rules if rel in on_drive or rel in others},
              "local": {rel for rel in rules.rules if not os.path.islink(lpath(rel))
@@ -2729,7 +2789,7 @@ def plan_sync(entry, config, drive, kind="full", rels=(), look_everywhere=False,
             if leaves_at(lpath(rel), rule, config, memory, l.ctime, l.mtime_ns / 1e9) <= now:
                 actions.append(Action("free", rel, local=l, remote=r))
     # Placeholders go when the file is back, is no longer on Drive, or was never wanted here.
-    plan.stale = [(rel, rel not in remote or rules.mode(rel) == "upload") for rel in placeholders]
+    plan.stale = [(rel, rel not in remote or rules.mode(rel) == "upload") for rel in placeholders if not protected(rel)]
     plan.state = state
     if moves:
         plan.actions.extend(moves.actions)
@@ -3296,11 +3356,16 @@ def run_sync(plan, drive, outcome):
                 forget(action.rel)
             trashing.advance(len(remote_trash))
         def still_on_drive(action):
-            """A listing that left something out must not delete it here, so ask for the item itself."""
+            """A listing that left something out must not delete it here, so ask for the item itself. By its
+            path, and by its ID: one with a name that can't be decrypted isn't found by path."""
             if action.rel in remote:
                 return ""   # something else took its place
+            uid = state.get(action.rel, {}).get("uid")
             try:
-                return "" if drive.info(rpath(action.rel)) is None else "it's still on Drive; left for next time"
+                if drive.info(rpath(action.rel)) is not None:
+                    return "it's still on Drive; left for next time"
+                node = drive.info(f"{DRIVE_ROOT}/{uid}") if uid else None
+                return SECRET if node and not node.get("trashTime") and drive_name(node) is None else ""
             except DriveError as error:
                 return f"not trashed: {error}"
 
@@ -3381,7 +3446,7 @@ def run_sync(plan, drive, outcome):
     for rel in state:
         if rel in written or rel in scan.entries or rel in remote or rel in plan.outside or is_blocked(rel):
             continue
-        if not any(is_under(rel, bad) or is_under(bad, rel) for bad in scan.unreadable):
+        if not plan.protected(rel):
             new_state.pop(rel, None)
     if new_state != original or not os.path.exists(state_path(entry)):
         save_state(entry, new_state)
@@ -3772,7 +3837,7 @@ def print_plan(plan, full=False):
         print(f"  {YELLOW}{note}{RESET}")
     if plan.unsyncable:
         base = plan.entry.base
-        print(f"  {YELLOW}{'not synced':<24} {plural(len(plan.unsyncable), 'item')} on Drive this computer can't hold{RESET}")
+        print(f"  {YELLOW}{'not synced':<24} {plural(len(plan.unsyncable), 'item')} on Drive{RESET}")
         for rel, reason in plan.unsyncable[:EXAMPLES]:
             print(f"  {'':<24}   {show(rel_join(base, rel))}  {DIM}({reason}){RESET}")
         if len(plan.unsyncable) > EXAMPLES:
@@ -4058,13 +4123,13 @@ def check(paths, log):
             missing.append(f"{show(pair.local)} doesn't exist")
         print(f"{BOLD}{title(pair)}{RESET}")
         print("  on this computer: " + ("exists" if here else "on Drive only" if pair.file else f"{RED}missing{RESET}"))
-        print("  on Drive:         " + ("exists" if pair.root else "unknown" if not online or problems else "not created yet"))
+        print("  on Drive:         " + ("exists" if pair.root or pair.secret else "unknown" if not online or problems else "not created yet"))
         print(f"  last sync:        {last_line(pair)}")
         leftover = pair.path(TMP_NAME)
         if os.path.isdir(leftover) and not lock_is_held():
             print(f"  {YELLOW}{TMP_NAME} left by a sync that didn't finish ({human(folder_size(leftover))}); "
                   f"the next sync removes it{RESET}")
-    problems += missing + not_synced(config)
+    problems += missing + [secret_pair(pair) for pair in pairs if pair.secret] + not_synced(config)
     if problems:
         print(f"\n{RED}Problems:{RESET}")
         for problem in problems:
