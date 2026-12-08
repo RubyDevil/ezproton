@@ -41,6 +41,10 @@ print(json.dumps(manifest, indent=2))
 }
 
 install_omarchy() {
+    local updated=false
+    if [[ -e "$omarchy_dir" ]] && ! diff -rq -- "$here/omarchy/rubydevil.proton" "$omarchy_dir" >/dev/null; then
+        updated=true
+    fi
     install -d -m 755 -- "$omarchy_dir" "$omarchy_dir/i18n"
     install -m 644 -- "$here/omarchy/rubydevil.proton/"{manifest.json,BarWidget.qml} "$omarchy_dir/"
     install -m 644 -- "$here/omarchy/rubydevil.proton/i18n/"*.json "$omarchy_dir/i18n/"
@@ -52,6 +56,10 @@ install_omarchy() {
     done
     omarchy bar put rubydevil.proton --section right
     echo "Omarchy: the cloud on the bar. Click for details, right-click to pause or resume."
+    # The shell keeps the code of a widget it has loaded before.
+    if $updated; then
+        echo "The bar shows the new version after: omarchy restart shell"
+    fi
 }
 
 for part in "$@"; do

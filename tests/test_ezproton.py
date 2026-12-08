@@ -5234,6 +5234,25 @@ class LookAnywayTests(unittest.TestCase):
         self.assertEqual(self.service.next_full, {"pair": 0})
 
 
+class OmarchyTests(EzTestCase):
+    """Installing the optional bar widget, with a stand-in for Omarchy."""
+
+    def test_an_update_says_to_restart_the_shell(self):
+        for name in ("omarchy", "omarchy-shell"):
+            program = self.tmp / "bin" / name
+            program.write_text("#!/bin/sh\necho 'rubydevil.proton  enabled'\n")
+            program.chmod(0o755)
+        widget = self.home / ".config/omarchy/plugins/rubydevil.proton/BarWidget.qml"
+        for before, said in ((None, False), ("same", False), ("old", True)):
+            with self.subTest(before=before):
+                if before == "old":
+                    widget.write_text("old")
+                out = subprocess.run([str(HERE.parent / "integrations/install.sh"), "omarchy"], env=self.env, check=True,
+                                     capture_output=True, text=True).stdout
+                self.assertEqual("omarchy restart shell" in out, said)
+                self.assertEqual(widget.read_text(), (HERE.parent / "integrations/omarchy/rubydevil.proton/BarWidget.qml").read_text())
+
+
 class FolioTests(RuleTestCase):
     """The optional Folio menu, installed the way a person would and run the way Folio does."""
 
