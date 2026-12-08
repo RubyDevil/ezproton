@@ -3,6 +3,15 @@
 The format follows [Keep a Changelog](https://keepachangelog.com), and versions follow
 [Semantic Versioning](https://semver.org).
 
+## [Unreleased]
+
+### Fixed
+- Files and folders whose names on Drive can't be decrypted counted as deleted, and the copies here went to
+  the desktop trash. If it was the Drive folder of a pair, the pair was also changed to another folder. They're
+  now left alone on both sides, and reported.
+- Names on Drive that this computer can't hold were also reported for the pairs synced after theirs, and those
+  of more than 255 characters weren't reported at all.
+
 ## [1.0.0] - 2026-12-08
 
 The first stable release.

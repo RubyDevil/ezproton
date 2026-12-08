@@ -1953,6 +1953,162 @@ class BadListingTests(EzTestCase):
         self.assertEqual((self.read("Music/a/one"), self.read("Music/b")), ("1", "2"))
 
 
+class UndecryptableNameTests(EzTestCase):
+    """Drive lists items whose names can't be decrypted, but doesn't find them by name. They're still there."""
+
+    def setUp(self):
+        super().setUp()
+        self.sync("~/Music : /my-files/Music")
+        self.mkfile("Music/a/one", "1")
+        self.mkfile("Music/a/two", "2")
+        self.mkfile("Music/b", "3")
+        self.ok("sync")
+
+    def files(self):
+        return {str(path.relative_to(self.home / "Music")): path.read_text()
+                for path in (self.home / "Music").rglob("*") if path.is_file()}
+
+    def partial(self, secret, *args):
+        result = self.run_ez("sync", *args, env={"FAKE_SECRET": secret})
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        return result
+
+    def test_nothing_is_trashed(self):
+        before = self.files()
+        for secret in ("b", "one", "a", "*[!c]"):
+            for _ in range(2):
+                self.partial(secret)
+                self.assertEqual(self.files(), before, secret)
+        self.assertEqual((self.desktop_trash(), self.drive_trash_names()), ({}, []))
+        self.assertIn("nothing to do", self.ok("sync").stdout)
+
+    def test_it_says_which(self):
+        result = self.partial("a")
+        self.assertIn("~/Music/a", result.stdout)
+        self.assertNotIn("~/Music/a/one", result.stdout)
+        self.assertIn("can't be decrypted", result.stdout)
+        self.assertIn("can't be decrypted", self.run_ez("preview", env={"FAKE_SECRET": "a"}).stdout)
+
+    def test_the_rest_is_synced(self):
+        with self.drive() as d:
+            d.trash(d.resolve_live("/my-files/Music/a/two"))
+        self.mkfile("Music/c", "4")
+        self.partial("one")
+        self.assertEqual(self.files(), {"a/one": "1", "b": "3", "c": "4"})
+        self.assertEqual(self.drive_read("/my-files/Music/c"), "4")
+
+    def test_an_edit_waits_until_the_name_is_readable(self):
+        self.mkfile("Music/a/one", "edited")
+        self.partial("a")
+        self.assertEqual(self.drive_read("/my-files/Music/a/one"), "1")
+        self.ok("sync")
+        self.assertEqual(self.drive_read("/my-files/Music/a/one"), "edited")
+
+    def test_a_deletion_here_waits_too(self):
+        (self.home / "Music/b").unlink()
+        shutil.rmtree(self.home / "Music/a")
+        self.partial("[bo]*")
+        self.assertTrue(self.drive_exists("/my-files/Music/a/one"))
+        self.assertTrue(self.drive_exists("/my-files/Music/b"))
+        self.ok("sync")
+        self.assertEqual(self.files(), {})
+        self.assertFalse(self.drive_exists("/my-files/Music/b"))
+
+    def test_records_without_an_id(self):
+        record = next((self.state / "sync").glob("*/state.json"), None) or next((self.state / "sync").glob("*.json"))
+        self.assertIn('"uid"', record.read_text())
+        record.write_text(re.sub(r'"uid": "[^"]*"', '"uid": ""', record.read_text()))
+        before = self.files()
+        self.partial("b")
+        self.assertEqual(self.files(), before)
+
+    def test_one_that_was_also_moved(self):
+        with self.drive() as d:
+            d.resolve_live("/my-files/Music/b")["parent"] = d.resolve_live("/my-files/Music/a")["uid"]
+        before = self.files()
+        self.partial("b")
+        self.assertEqual(self.files(), before)
+
+    def test_one_that_becomes_unreadable_after_the_listing(self):
+        """Left out of the listing, and then not found by name: only its ID shows that it's there."""
+        before = self.files()
+        result = self.run_ez("sync", env={"FAKE_LIST_OMITS": "b", "FAKE_SECRET": "b"})
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertEqual(self.files(), before)
+
+    def test_the_folder_of_the_pair(self):
+        config = (self.config / "sync").read_text()
+        before = self.files()
+        for secret in ("Music", "*"):
+            result = self.run_ez("sync", env={"FAKE_SECRET": secret})
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("can't be decrypted", result.stderr)
+            self.assertEqual((self.config / "sync").read_text(), config)
+            self.assertEqual(self.files(), before)
+        result = self.run_ez("check", env={"FAKE_SECRET": "Music"})
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("can't be decrypted", result.stdout)
+        self.assertIn("nothing to do", self.ok("sync").stdout)
+
+    def test_a_folder_around_the_pair(self):
+        self.sync("~/Music : /my-files/Around/Music")
+        self.ok("sync")
+        config = (self.config / "sync").read_text()
+        result = self.run_ez("sync", env={"FAKE_SECRET": "Around"})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual((self.config / "sync").read_text(), config)
+
+    def test_a_single_file(self):
+        self.mkfile("note", "mine")
+        self.sync("~/note : /my-files/note")
+        self.ok("sync")
+        self.mkfile("note", "edited")
+        result = self.run_ez("sync", env={"FAKE_SECRET": "note"})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual((self.read("note"), self.drive_read("/my-files/note")), ("edited", "mine"))
+
+    def test_an_offloaded_file_keeps_its_placeholder(self):
+        self.ok("offload", "~/Music/a", "--now")
+        self.ok("sync")
+        self.assertTrue((self.home / "Music/a/one.offloaded").exists())
+        for secret in ("one", "a"):
+            self.run_ez("sync", "--full", env={"FAKE_SECRET": secret})
+            self.assertTrue((self.home / "Music/a/one.offloaded").exists(), secret)
+        self.ok("sync", "--full")
+        self.assertTrue((self.home / "Music/a/one.offloaded").exists())
+
+    def test_a_new_folder_with_one_inside(self):
+        for name in ("readable", "secret"):
+            self.drive_put(f"/my-files/Music/new/{name}", "5")
+        self.partial("secret")
+        self.assertEqual(self.files(), {"a/one": "1", "a/two": "2", "b": "3", "new/readable": "5"})
+        self.ok("sync")
+        self.assertEqual(self.read("Music/new/secret"), "5")
+
+    def test_only_its_own_pair_mentions_it(self):
+        self.sync("~/Music : /my-files/Music", "~/Other : /my-files/Other")
+        self.mkfile("Other/b", "5")
+        self.ok("sync")
+        self.drive_put("/my-files/Music/new", "6")
+        out = self.partial("new").stdout
+        self.assertEqual(out.count("(unknown name)"), 1, out)
+        self.assertRegex(out, "~/Other: success")
+
+    def test_a_name_that_the_sdk_finds_too_long(self):
+        """It comes as an error as well, but the name is known."""
+        self.drive_put("/my-files/Music/" + "x" * 300, "5")
+        self.assertIn("300 bytes", self.partial("").stdout)
+
+    def test_one_that_was_never_here(self):
+        """There's nothing to lose, so the service doesn't keep warning about it."""
+        self.drive_put("/my-files/Music/new", "5")
+        self.partial("new")
+        result = self.run_ez("sync", env={"FAKE_SECRET": "new", "EZPROTON_SERVICE": "1"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.ok("sync")
+        self.assertEqual(self.read("Music/new"), "5")
+
+
 class FollowTests(EzTestCase):
     """Any run can be followed from outside, also while one big upload is under way."""
 
@@ -4804,6 +4960,18 @@ class DriveReportsTests(ServiceTestCase):
         self.assertEqual((self.read("School/a/new"), self.read("School/a/f")), ("N", "changed"))
         self.assertEqual(set(self.listed_folders()), {"School", "a"})
 
+    def test_names_that_cant_be_decrypted_are_left_alone(self):
+        self.env["FAKE_SECRET"] = "[fs]*"   # a/f, and the folder b/sub
+        before = self.files()
+        self.start()
+        self.settle()
+        self.drive_put(f"{self.remote}/a/new", "N")
+        self.drive_put(f"{self.remote}/b/new", "N")
+        self.change(lambda d, find: d.trash(find("a/g")))
+        self.settle()
+        del before["a/g"]
+        self.assertEqual(self.files(), {**before, "a/new": "N", "b/new": "N"})
+
     def test_what_ezproton_did_itself_causes_nothing(self):
         self.start()
         self.settle()
@@ -5342,7 +5510,8 @@ class FakeDrive:
             if part in self.db["nodes"] and part != "ROOT":
                 node = self.db["nodes"][part]
                 continue
-            match = next((k for k in self.children(node) if k["name"] == part), None)
+            # Like Proton's, it goes by the names it can decrypt.
+            match = next((k for k in self.children(node) if k["name"] == part and not is_undecryptable(part)), None)
             if match is None:
                 return None
             node = match
@@ -5395,11 +5564,19 @@ class FakeDrive:
 
     # JSON output, shaped like the SDK's ----------------------------------------------------
 
+    @staticmethod
+    def name_to_json(name):
+        if is_undecryptable(name):
+            return {"ok": False, "error": {"name": "DecryptionError"}}
+        if len(name) > 255:
+            return {"ok": False, "error": {"name": name, "error": "Name must be 255 characters long at most"}}
+        return {"ok": True, "value": name}
+
     def to_json(self, node):
         out = {
             "uid": node["uid"],
             "parentUid": node["parent"],
-            "name": {"ok": True, "value": node["name"]},
+            "name": self.name_to_json(node["name"]),
             "type": node["type"],
             "creationTime": now_iso(node["created"]),
             "modificationTime": now_iso(node["modified"]),
@@ -5423,6 +5600,11 @@ class FakeDrive:
 # --------------------------------------------------------------------------------------------
 # The fake ezproton-drive
 # --------------------------------------------------------------------------------------------
+
+
+def is_undecryptable(name):
+    """FAKE_SECRET: names that can't be decrypted. Those items are still listed."""
+    return fnmatch.fnmatch(name, os.environ.get("FAKE_SECRET", ""))
 
 
 def fake_counter(name, change=1):
@@ -5544,12 +5726,13 @@ class FakeHelper:
         try:
             self.wait(request, fake_seconds("LIST_DELAY"))
             with FakeDrive(self.root) as d:
-                items = [d.to_json(n) for n in d.children(self.find(d, request["path"]))]
+                items = [d.to_json(n) for n in d.children(self.find(d, request["path"]))
+                         if n["name"] != os.environ.get("FAKE_LIST_OMITS")]
         finally:
             fake_counter("listing", -1)
         if "FAKE_MALFORMED_AFTER" in os.environ and fake_counter("good") > int(os.environ["FAKE_MALFORMED_AFTER"]):
             return [{"name": 5}]
-        return [item for item in items if item["name"]["value"] != os.environ.get("FAKE_LIST_OMITS")]
+        return items
 
     def do_create(self, request):
         with FakeDrive(self.root) as d:

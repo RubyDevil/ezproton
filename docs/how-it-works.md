@@ -138,6 +138,9 @@ alone and reported.
 - **A missing folder never counts as emptied.** If a pair's folder doesn't exist, that pair isn't synced, and
   the others are.
 - **Drive is asked twice** before something is deleted here because it's gone from Drive.
+- **Names that can't be decrypted:** Drive lists such items, so they never count as deleted. They're left
+  alone on both sides and reported, and the rest is synced. If it's the Drive folder of a pair, that pair
+  isn't synced.
 - **Interrupted syncs:** each finished step is saved at once, also when ezproton is killed. The next sync
   goes on from there, and `undo` can reverse it. A second Ctrl-C quits without waiting.
 - **Files that change during a sync** are left for the next one. Files that can't be read or written are
