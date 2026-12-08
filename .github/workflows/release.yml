@@ -1,0 +1,30 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check that the tag is the program's version
+        run: test "$(./ezproton --version)" = "ezproton ${GITHUB_REF_NAME#v}"
+      - name: Publish, with this version's part of the changelog
+        run: |
+          awk -v version="${GITHUB_REF_NAME#v}" '/^## /{on = index($0, "## [" version "]") == 1; next} /^\[/{next} on' CHANGELOG.md |
+            sed -E "s#\]\(((docs/|README)[^)]*)\)#](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/\1)#g" >notes.md
+          test -s notes.md
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "ezproton ${GITHUB_REF_NAME#v}" --notes-file notes.md
+        env:
+          GH_TOKEN: ${{ github.token }}

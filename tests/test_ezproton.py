@@ -5996,7 +5996,7 @@ def fake_upload(d, args, options, as_json):
     for pattern in patterns:
         matches = [pattern] if os.environ.get("FAKE_PD_EXACT") else fake_glob(pattern)
         if not matches:
-            print(f"Transfer summary:\n  Uploaded: 0 items (0 B)")
+            print("Transfer summary:\n  Uploaded: 0 items (0 B)")
             print(f"No paths matched: {pattern}", file=sys.stderr)
             return 1
         sources += matches
