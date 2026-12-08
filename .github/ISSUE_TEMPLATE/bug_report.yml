@@ -1,0 +1,33 @@
+name: Bug report
+description: Something doesn't work as documented
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        If files seem to be missing, run `ezproton pause` first. Then look in the trash, here and on Drive, and at `ezproton last`.
+        File names can be private: leave out what you don't want to share.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Output of the command, or of "ezproton last"
+      render: text
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: From `ezproton --version` and `proton-drive version`, and your distribution
+    validations:
+      required: true

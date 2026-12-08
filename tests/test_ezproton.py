@@ -5444,7 +5444,7 @@ class FolioTests(RuleTestCase):
 
 class DocumentationTests(EzTestCase):
     ROOT = HERE.parent
-    PAGES = [ROOT / "README.md", ROOT / "CHANGELOG.md", *sorted((ROOT / "docs").glob("*.md"))]
+    PAGES = [*sorted(ROOT.glob("*.md")), *sorted((ROOT / "docs").glob("*.md"))]
 
     def test_the_readme_covers_every_command_and_option(self):
         readme = (self.ROOT / "README.md").read_text()
