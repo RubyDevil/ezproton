@@ -1639,7 +1639,7 @@ cp "$HOME/bun.zip" "$2" 2>/dev/null
         self.assertEqual((self.bin / "ezproton").read_text(), EZPROTON.read_text())
         self.assertEqual(sorted(os.listdir(self.bin)), ["ezproton", "ezproton-drive"])
         # An update leaves it as it is now, which may be off.
-        self.install("--user")
+        self.assertNotIn("login", self.install("--user"))
         self.assertFalse(self.turned_on())
         self.assertIn("--user try-restart ezproton.service", (self.home / "systemctl-calls").read_text())
 

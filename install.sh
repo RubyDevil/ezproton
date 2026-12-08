@@ -81,6 +81,8 @@ if [[ -z "$here" || ! -f "$here/ezproton" ]]; then
     git clone -q --depth 1 --branch "${EZPROTON_REF:-main}" https://github.com/RubyDevil/ezproton "$here"
 fi
 
+first=true
+[[ ! -e "$bin_dir/ezproton-drive" ]] || first=false
 new_drive=false
 drive_version=$("$here/sdk/build.sh" --version)
 if [[ "$("$bin_dir/ezproton-drive" version 2>/dev/null)" != "$drive_version" ]]; then
@@ -137,6 +139,8 @@ case ":$PATH:" in
         ;;
 esac
 
-say ""
-say "Next: ezproton-drive login, then ezproton edit sync."
-say "ezproton is unofficial: not made by, affiliated with or supported by Proton."
+if $first; then
+    say ""
+    say "Next: ezproton-drive login, then ezproton edit sync."
+    say "ezproton is unofficial: not made by, affiliated with or supported by Proton."
+fi
