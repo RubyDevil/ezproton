@@ -29,11 +29,12 @@ so Proton's website and apps can open them.
   placeholders, and come back when you ask.
 - **Careful with your files:** deletions go to a trash, big ones need your approval, and the last sync can
   be undone.
-- **Small:** one Python file, without dependencies besides Proton's command-line tool.
+- **Built on Proton's own SDK,** which does the encryption and the transfers. Drive reports changes made
+  elsewhere, so they arrive within a minute.
 
 ## Install
 
-You need Linux, Python 3.9 or newer, `curl`, and a Proton account with Drive.
+You need Linux, Python 3.9 or newer, `git`, `curl`, and a Proton account with Drive.
 
 ```sh
 git clone https://github.com/RubyDevil/ezproton.git
@@ -45,16 +46,16 @@ This also installs:
 
 - **The background service,** a systemd user service, and turns it on. It does nothing until you choose
   folders. `--no-service` leaves it out, and `ezproton service off` turns it off later.
-- **Proton's command-line tool,** [`proton-drive`](https://proton.me/support/drive-cli), after checking its
-  SHA-512. `--no-proton-drive` leaves it out. ezproton is tested with `proton-drive` 0.9.0.
+- **[`ezproton-drive`](docs/ezproton-drive.md),** which gives ezproton access to Drive. It's compiled on your
+  computer, with Proton's SDK, and takes up 90 MB.
 
-To update, run `git pull` and the installer again. `./install.sh --uninstall --user` removes ezproton, and leaves your
-settings and files alone.
+To update, run `git pull` and the installer again. `./install.sh --uninstall --user` signs out and removes
+ezproton, and leaves your settings and files alone.
 
 ## Get started
 
 ```sh
-proton-drive auth login     # sign in, in your browser
+ezproton-drive login        # sign in, in your browser
 ezproton edit sync          # choose the folders, such as  ~/Music : /my-files/Music
 ezproton status             # see how it's going
 ```
@@ -129,7 +130,7 @@ Run the first one again after changing your pairs.
 
 - [Configuration](docs/configuration.md): the config files, settings and environment variables
 - [How it works](docs/how-it-works.md): conflicts, moves, offloading, undo, safety and exit codes
-- [ezproton-drive](docs/ezproton-drive.md): an experimental, faster way to hear about changes on Drive
+- [ezproton-drive](docs/ezproton-drive.md): how ezproton reaches Drive, and Proton's rules for that
 - [Changelog](CHANGELOG.md)
 
 ## Contributing
@@ -138,6 +139,9 @@ Bug reports, ideas and pull requests are welcome: see [CONTRIBUTING.md](CONTRIBU
 vulnerabilities [privately](SECURITY.md).
 
 ## Disclaimer
+
+**For personal use.** Proton allows its SDK [only in personal, non-commercial projects](docs/ezproton-drive.md#protons-rules)
+for now, and says it isn't ready for production use by others yet. Don't use ezproton commercially.
 
 **Not affiliated with Proton.** ezproton is an independent project. It's not made, endorsed, sponsored or
 supported by Proton AG. "Proton" and "Proton Drive" are trademarks of Proton AG, and are only used here to
@@ -151,5 +155,5 @@ damaged data. Sync is not a backup: keep another copy of everything you can't af
 
 ## License
 
-[MIT](LICENSE). `ezproton-drive` is built with Proton's SDK, which has
-[its own MIT license](sdk/LICENSE.proton.md).
+[MIT](LICENSE). `ezproton-drive` is compiled on your computer together with Proton's SDK, which has
+[its own MIT license](sdk/LICENSE.proton.md), and other packages with licenses of their own.

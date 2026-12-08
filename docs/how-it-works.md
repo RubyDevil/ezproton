@@ -97,11 +97,11 @@ A systemd user service that syncs by itself. The installer turns it on, and `ezp
 switch it, now and for every login. Until there are folders to sync, it only waits for them.
 
 - **Changes here** are synced a few seconds after they stop.
-- **Changes on Drive** are found by looking through it every `drive-check` (6 hours), or less often when
-  that takes long: Proton asks programs not to do that often. `ezproton sync` looks right away. With [`ezproton-drive`](ezproton-drive.md), Drive is asked every 30 seconds what
-  changed, and only those folders are synced. After a restart it goes on from where it was, with what
-  changed here and on Drive in the meantime. It still looks through everything once a day, after something
-  was skipped, and when the config changed while it was off.
+- **Changes on Drive** arrive within a minute: Drive is asked every 30 seconds what changed, and only those
+  folders are synced. After a restart the service goes on from where it was, with what changed here and on
+  Drive in the meantime.
+- **It looks through everything** once a day, when the config changed while it was off, and `drive-check`
+  (6 hours) after something was skipped. Proton asks programs not to do that often.
 - **`pause`** takes a few seconds, also in the middle of an upload. A file that was halfway starts again
   after `resume`.
 - **`offload` and `restore`** are handed to the service while it runs. They go first, even during a pause.
@@ -127,10 +127,6 @@ alone and reported.
 | Kept both copies of a conflict | Removes the extra copy and restores the name |
 | Moved or renamed something | Moves it back |
 | Offloaded a file | Lists it: `ezproton restore` brings it back |
-
-`proton-drive` restores trashed items by name. If others with the same name are ahead of yours in the
-trash, ezproton asks whether to leave it to you, move them aside for a moment, or delete them for good.
-`ezproton-drive` restores exactly the right item.
 
 ## Safety
 
@@ -160,12 +156,11 @@ trash, ezproton asks whether to leave it to you, move them aside for a moment, o
 
 ## Limits and speed
 
-- **Listing:** about 36 Drive folders a second, so 20,000 folders take about 10 minutes. It takes 8 copies
-  of `proton-drive` at about 50 MB of memory each, which are closed when they aren't needed. If Proton
-  refuses requests, ezproton slows down and tries again.
+- **Listing:** about 35 Drive folders a second, so 20,000 folders take about 10 minutes. The very first time
+  is slower, at about 5 a second. If Proton refuses requests, ezproton slows down and tries again.
 - **Transfers** have no time limit. A download that stops making progress is restarted.
 - **The disk is never filled:** 1 GiB always stays free, and downloads that don't fit are skipped and
   reported.
 - **Thumbnails:** a picture Proton can't make a preview of is uploaded without one.
 - **The login** in your keyring can reach your whole Drive, and so can anything running as your user. To
-  revoke it: `proton-drive auth logout`, or the session list of your Proton account.
+  revoke it: `ezproton-drive logout`, or the session list of your Proton account.

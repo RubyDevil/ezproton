@@ -1,4 +1,4 @@
-// The program that install.sh compiles together with Proton's own CLI. The login, the keys, the cache
+// The program that build.sh compiles together with Proton's own CLI. The login, the keys, the cache
 // and everything else between here and the SDK come from there.
 
 import path from 'node:path';

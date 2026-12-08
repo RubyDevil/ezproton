@@ -20,7 +20,6 @@ import queue
 import random
 import re
 import select as select_module
-import selectors
 import shlex
 import shutil
 import stat
@@ -40,15 +39,12 @@ UPLOAD_WORKERS = 4
 # How many Drive folders to list at the same time. Measured on a real Drive: 8 at once list 36 folders
 # a second for as long as it takes. 16 are faster at first, but then Proton refuses requests.
 LIST_WORKERS = max(1, int(os.environ.get("EZPROTON_LIST_WORKERS") or 8))
-# A shell (see Shell) that wasn't needed for this many seconds is closed.
-SHELL_IDLE = float(os.environ.get("EZPROTON_SHELL_IDLE") or 30)
 # Temporary errors (throttling, network blips) are retried with growing pauses.
 RETRY_DELAY = float(os.environ.get("EZPROTON_RETRY_DELAY") or 2)
 RETRIES = 5
 # A pair's first sync is announced when it's at least this big.
 WARN_FILES = int(os.environ.get("EZPROTON_WARN_FILES") or 20000)
 WARN_BYTES = int(float(os.environ.get("EZPROTON_WARN_GB") or 20) * 1024 ** 3)
-LOCK_RETRIES = 8
 # Downloads: how many Drive folders at once, and when a download that stopped growing is restarted.
 DOWNLOAD_WORKERS = 6
 # Moves and renames on Drive made at the same time.
@@ -59,12 +55,11 @@ UNFAMILIAR_RETRIES = 2
 PERMANENT = ("not found", "permission", "not logged", "log in", "unauthorized", "forbidden", "invalid")
 TRANSIENT = ("too many requests", "429", "rate limit", "try again", "fetch failed", "econnreset",
              "etimedout", "network", "502", "503", "504", "timed out")
-# Quick proton-drive calls (info, list, trash...) that take longer than this count as hung.
+# Quick requests to Drive (info, list, trash...) that take longer than this count as hung.
 # Transfers (upload, download) have no limit: they take as long as the connection needs.
 CALL_TIMEOUT = float(os.environ.get("EZPROTON_CALL_TIMEOUT") or 300)
 # How long ezproton-drive gets to stop something, before it's stopped itself.
 CANCEL_TIMEOUT = float(os.environ.get("EZPROTON_CANCEL_TIMEOUT") or 10)
-SENT_EVERY = float(os.environ.get("EZPROTON_SENT_EVERY") or 2)   # seconds between looks at how far uploads are
 HOSTNAME = os.uname().nodename
 
 # How a file or folder inside a sync pair can be synced (the rules file).
@@ -561,7 +556,7 @@ TEMPLATES = {
     "settings": """# All settings are optional.
 # delete-limit  = 50    # most deletions a sync may make without --yes
 # offload-after = 3d    # how long offloaded files stay on this computer first
-# drive-check   = 6h    # how often the service looks for changes on Drive
+# drive-check   = 6h    # how soon the service looks through everything again after something was skipped
 # autolink      = on    # show a folder that's inside another on Drive there too, with a symlink
 """,
 }
@@ -875,30 +870,12 @@ def config_or_die():
 
 
 # --------------------------------------------------------------------------------------------
-# proton-drive
+# Drive
 # --------------------------------------------------------------------------------------------
 
 
 class DriveError(EzError):
     pass
-
-
-def explain(result):
-    """The meaningful part of a failed proton-drive call. It prints errors as a stack trace, often
-    on stdout, followed by "Error details:" and a line such as { code: 'ECONNRESET', ... }, with
-    separator lines like ====== around it."""
-    text = result.stderr + "\n" + result.stdout
-    lines = [line.strip() for line in text.splitlines()]
-    useful = [line for line in lines if line and not set(line) <= set("=-_*~ ")
-              and not line.startswith(("{", "}", "[", "]", "at ", "errno", "code:", "byteOffset"))
-              and line.lower().rstrip(":") != "error details"]
-    chosen = next((line for line in useful if re.match(r"^[A-Za-z]+: \S", line)), None)
-    chosen = chosen or next((line for line in useful if "error" in line.lower() or "not found" in line.lower()), None)
-    chosen = chosen or (useful[-1] if useful else f"proton-drive exited with code {result.returncode}")
-    code = re.search(r"code:\s*['\"]?([A-Z][A-Z0-9_]{2,})", text)
-    if code and code.group(1) not in chosen:
-        chosen += f" ({code.group(1)})"
-    return chosen
 
 
 @dataclass
@@ -960,82 +937,6 @@ class Gate:
 
 GATE = Gate(LIST_WORKERS)
 THROTTLE_WORDS = ("too many requests", "429", "rate limit", "slow down")
-
-
-def run_and_watch(command, on_sent, stop, **options):
-    """subprocess.run for uploads: ends the program when stop is set, and tells on_sent every two
-    seconds how many bytes it has sent. proton-drive says nothing until an upload is over, but the
-    system counts what each of its connections got across ("ss", from iproute2; without it,
-    on_sent just isn't called). Other calls have no on_sent, and simply run."""
-    if on_sent is None:
-        return subprocess.run(command, **options)
-    can_count = shutil.which("ss")
-    options.pop("timeout")
-    options.pop("capture_output")
-    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options) as process:
-        connections, total, asked = {}, 0, None
-        try:
-            while True:
-                if stop.is_set() and asked is None:
-                    process.terminate()
-                    asked = time.time()
-                elif asked is not None and time.time() - asked > 3:
-                    process.kill()
-                try:
-                    stdout, stderr = process.communicate(timeout=min(SENT_EVERY, 0.5) if asked else SENT_EVERY)
-                    return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
-                except subprocess.TimeoutExpired:
-                    pass
-                if not can_count or asked:
-                    continue
-                for connection, nbytes in bytes_sent(process.pid).items():
-                    before = connections.get(connection, 0)
-                    total += nbytes - before if nbytes >= before else nbytes   # less: a new one, same port
-                    connections[connection] = nbytes
-                if total:
-                    on_sent(total)
-        except BaseException:
-            process.kill()
-            raise
-
-
-def bytes_sent(pid):
-    """{connection: bytes the other side confirmed} of a program's open connections."""
-    try:
-        said = subprocess.run(["ss", "-tinpHO"], capture_output=True, text=True, timeout=5, stdin=subprocess.DEVNULL).stdout
-    except (OSError, subprocess.SubprocessError):
-        return {}
-    out = {}
-    for line in said.splitlines():
-        sent = re.search(r"\bbytes_acked:(\d+)", line)
-        if sent and f"pid={pid}," in line:
-            out[tuple(line.split()[3:5])] = int(sent[1])
-    return out
-
-
-def upload_pattern(name):
-    """A file name as proton-drive's upload takes it. It reads local paths as patterns, so
-    "[ABC-123]" would mean one of those characters, and "a?" would upload "ab" too. A backslash
-    doesn't help, but [x] means exactly x. Nothing does for { and \\: ? stands for any character
-    there (see only_match). The folder is given as the working directory, which isn't a pattern."""
-    return "./" + "".join("?" if c in "{\\" else f"[{c}]" if c in "[]*?()|@+" else c for c in name)
-
-
-def only_match(path):
-    """Whether upload_pattern's pattern for this file matches nothing else next to it."""
-    folder, name = os.path.split(path)
-    if not set(name) & set("{\\"):
-        return True
-    like = re.compile("".join("." if c in "{\\" else re.escape(c) for c in name), re.S)
-    return not any(other != name and like.fullmatch(other) for other in os.listdir(folder))
-
-
-def is_json(text):
-    try:
-        json.loads(text)
-        return True
-    except ValueError:
-        return False
 
 
 class Pool(concurrent.futures.ThreadPoolExecutor):
@@ -1103,477 +1004,8 @@ class Pool(concurrent.futures.ThreadPoolExecutor):
             yield key, result
 
 
-class Shell:
-    """A proton-drive that stays open and answers one lookup after another. Starting it takes ten
-    times as long as an answer. It ends by itself when ezproton does, since its input closes then."""
-
-    PROMPT = b"proton-drive> "
-    # What ends a line for it, even inside quotes.
-    LINE_BREAK = re.compile("[\n\r\u2028\u2029]")
-
-    def __init__(self):
-        self.process = subprocess.Popen(["proton-drive"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                        stderr=subprocess.PIPE)
-        self.started = self.usable = False
-        self.used = 0.0
-
-    def ask(self, args, timeout):
-        """What running proton-drive with these arguments would give, as a CompletedProcess."""
-        deadline = time.monotonic() + timeout
-        try:
-            if not self.started:
-                self.started = True
-                out, err = self._read(deadline)   # its first prompt, or why it doesn't start
-            if self.usable:
-                with contextlib.suppress(BrokenPipeError):   # it ended: reading says why
-                    self.process.stdin.write(os.fsencode(shlex.join(args)) + b"\n")
-                    self.process.stdin.flush()
-                out, err = self._read(deadline)
-        except BaseException:
-            self.close(kill=True)
-            raise
-        # There's no exit code. A message without a complete answer is an error; a message alone
-        # isn't, since Proton also uses them to recommend an update.
-        worked = self.usable and (not err or is_json(out))
-        return subprocess.CompletedProcess(args, 0 if worked else 1, out.decode(errors="replace"),
-                                           err.decode(errors="replace"))
-
-    def _read(self, deadline):
-        """(output, messages) up to the next prompt, or until it ends. Messages are written before
-        the prompt, so when that's there, so are they."""
-        out, err = bytearray(), bytearray()
-        streams = {self.process.stdout: out, self.process.stderr: err}
-        with selectors.DefaultSelector() as selector:
-            for stream in streams:
-                selector.register(stream, selectors.EVENT_READ)
-            while selector.get_map():
-                at_prompt = out.endswith(self.PROMPT)
-                ready = selector.select(0 if at_prompt else max(0, deadline - time.monotonic()))
-                if not ready:
-                    if not at_prompt:
-                        raise subprocess.TimeoutExpired("proton-drive", 0)
-                    del out[-len(self.PROMPT):]
-                    # Every complete answer ends its line. Anything else is a listing that broke off,
-                    # or a name that looks like the prompt: what comes next can't be trusted.
-                    self.usable = not out or out.endswith(b"\n")
-                    return bytes(out), bytes(err)
-                for key, _ in ready:
-                    data = os.read(key.fd, 1 << 16)
-                    streams[key.fileobj] += data
-                    if not data:
-                        selector.unregister(key.fileobj)
-        self.usable = False
-        return bytes(out), bytes(err)
-
-    def close(self, kill=False):
-        if kill:
-            self.process.kill()
-        for stream in (self.process.stdin, self.process.stdout, self.process.stderr):
-            with contextlib.suppress(BrokenPipeError):
-                stream.close()
-        self.process.wait()
-
-
-class Shells:
-    """The open shells that aren't answering right now. They are never kept for long: each refreshes
-    the login by itself, and proton-drive signs out when that's refused, which an old login is."""
-
-    def __init__(self):
-        self.idle = []
-        self.lock = threading.Lock()
-        self.timer = None
-
-    def ask(self, args, timeout):
-        while True:
-            with self.lock:
-                shell = self.idle.pop() if self.idle else None
-            reused = shell is not None
-            shell = shell or Shell()
-            result = shell.ask(args, timeout)
-            if shell.usable:
-                self.put_back(shell)
-                return result
-            shell.close(kill=True)
-            # One that ended while it wasn't used says nothing about this question.
-            if not reused:
-                return result
-
-    def put_back(self, shell):
-        shell.used = time.monotonic()
-        with self.lock:
-            self.idle.append(shell)
-            self.watch()
-
-    def watch(self):
-        if self.idle and self.timer is None:
-            self.timer = threading.Timer(SHELL_IDLE, self.close_old)
-            self.timer.daemon = True
-            self.timer.start()
-
-    def close_old(self):
-        with self.lock:
-            limit = time.monotonic() - SHELL_IDLE
-            old = [shell for shell in self.idle if shell.used <= limit]
-            self.idle = [shell for shell in self.idle if shell.used > limit]
-            self.timer = None
-            self.watch()
-        for shell in old:
-            shell.close()
-
-
-SHELLS = Shells()
-
-
 class Refused(DriveError):
-    """What was asked can't be done. `said` is everything the program said about it."""
-
-    def __init__(self, why, said=""):
-        super().__init__(why)
-        self.said = said or why
-
-
-class Drive:
-    """What ezproton does on Drive, and how it recovers from errors. Two programs can do the work:
-    Proton's own (see CliDrive) and the optional ezproton-drive (see SdkDrive)."""
-
-    def __init__(self, also=None):
-        self.log = []
-        self.also = also   # a shared list that also receives every call, for the command's log file
-        self.stop = threading.Event()   # set to make retrying listings and transfers give up at once
-        self.unusable = []              # (rel, reason): Drive names with / or NUL in them
-
-    def note(self, entry):
-        """Every call is logged, so 'last --log' can show it."""
-        self.log.append(entry)
-        if self.also is not None:
-            self.also.append(entry)
-
-    def check_login(self):
-        try:
-            self.look_up("info", DRIVE_ROOT)
-        except Refused as why:
-            raise DriveError(f"can't reach Proton Drive (not logged in, or offline). Log in with \"{self.LOGIN}\", "
-                             f"and check the internet connection.\n  {why}")
-
-    def info(self, path):
-        try:
-            return self.look_up("info", path)
-        except Refused as why:
-            if "not found" in why.said.lower():
-                return None
-            raise DriveError(f"can't read {path} on Drive: {why}")
-
-    def list(self, path):
-        for attempt in range(RETRIES + 1):
-            if self.stop.is_set():
-                raise DriveError("stopped")
-            try:
-                with GATE:
-                    items = self.look_up("list", path)
-                GATE.succeeded()
-                return items
-            except DriveError as why:
-                error = str(why)
-            lowered = error.lower()
-            transient = any(word in lowered for word in TRANSIENT)
-            permanent = any(word in lowered for word in PERMANENT)
-            # Listing is read-only, so an unfamiliar error gets two more tries; known permanent
-            # errors (not found, not logged in…) get none.
-            if attempt == RETRIES or permanent or (not transient and attempt >= UNFAMILIAR_RETRIES):
-                raise DriveError(f"can't list {path} on Drive"
-                                 + (f" (gave up after {RETRIES} retries)" if attempt else "") + f": {error}")
-            throttled = any(word in lowered for word in THROTTLE_WORDS)
-            if throttled:
-                GATE.throttled()
-            # Random spread, so parallel listings don't all retry at the same moment.
-            delay = RETRY_DELAY * 2 ** attempt * random.uniform(0.75, 1.25)
-            reason = "Proton is slowing requests" if throttled else "a listing failed"
-            PROGRESS.notice(f"{reason}: retrying in {duration(delay)}")
-            if self.stop.wait(delay):
-                raise DriveError("stopped")
-
-    def create_folder(self, parent, name):
-        """Create a Drive folder. Returns its ID, if the program says it."""
-        try:
-            return self.new_folder(parent, name)
-        except Refused as why:
-            if "already exists" in why.said:
-                return ""
-            raise DriveError(f"can't create {drive_join(parent, name)} on Drive: {why}")
-
-    def mkdirs(self, path):
-        """Make sure a Drive folder exists, creating each missing level."""
-        if self.info(path) is not None:
-            return False
-        parts = path[len(DRIVE_ROOT) + 1:].split("/")
-        current = DRIVE_ROOT
-        for part in parts:
-            target = drive_join(current, part)
-            if self.info(target) is None:
-                self.create_folder(current, part)
-            current = target
-        return True
-
-    def is_gone(self, path):
-        """Whether it's in the trash, or deleted."""
-        node = self.info(path)
-        return node is None or bool(node.get("trashTime"))
-
-    def walk(self, base, prune=None, label="Listing Drive"):
-        """Everything below a Drive folder as {rel: Remote}, listing folders in parallel.
-        Folders that `prune(folder)` accepts are recorded but not opened. `base` can also be
-        {prefix: Drive folder}, to walk several folders at once (results keyed "prefix/rel")."""
-        found = {}
-        bases = base if isinstance(base, dict) else {"": base}
-        pool = Pool(LIST_WORKERS)
-        try:
-            with PROGRESS.phase(label, total=len(bases), unit="folders", open_ended=True) as phase:
-                for prefix, path in bases.items():
-                    pool.start(prefix, self.list, path)
-                self._walk(pool, found, phase, prune)
-        except BaseException:
-            # Stop now: cancel everything queued, and make retrying listings give up.
-            self.stop.set()
-            pool.shutdown(wait=False, cancel_futures=True)
-            raise
-        pool.shutdown(wait=True)
-        return found
-
-    def _walk(self, pool, found, phase, prune):
-        for prefix, items in pool.results():
-            phase.advance()
-            for item in items:
-                name = (item.get("name") or {}).get("value")
-                if not (item.get("name") or {}).get("ok", True) or not name:
-                    continue
-                if "/" in name or "\0" in name:
-                    self.unusable.append((f"{prefix}/{name}" if prefix else name,
-                                          "its name contains a / or NUL character, which this computer "
-                                          "doesn't allow: rename it on drive.proton.me"))
-                    continue
-                rel = f"{prefix}/{name}" if prefix else name
-                if item.get("type") == "folder":
-                    found[rel] = Remote(rel, "dir", item.get("uid", ""))
-                    if prune is None or not prune(found[rel]):
-                        pool.start(rel, self.list, f"{DRIVE_ROOT}/{item['uid']}")
-                        phase.grow(1)
-                elif item.get("type") == "file":
-                    found[rel] = remote_file(rel, item)
-
-
-class CliDrive(Drive):
-    """Through Proton's command-line tool."""
-
-    PROGRAM, LOGIN = "proton-drive", "proton-drive auth login"
-
-    def run(self, *args, timeout=CALL_TIMEOUT, cwd=None, on_sent=None):
-        """Run proton-drive once. For everything that changes Drive or moves files: only its exit
-        code says for sure whether that worked."""
-        return self._call(args, timeout, cwd, lambda: run_and_watch(
-            ["proton-drive", *args], on_sent, self.stop, capture_output=True, text=True, stdin=subprocess.DEVNULL,
-            timeout=timeout, cwd=cwd))
-
-    def look_up(self, command, path):
-        """What's at a path on Drive ("info"), or in that folder ("list")."""
-        args = ("filesystem", command, "--json", path)
-        if Shell.LINE_BREAK.search(path):
-            result = self.run(*args)   # can't be typed into a shell
-        else:
-            result = self._call(args, CALL_TIMEOUT, None, lambda: SHELLS.ask(args, CALL_TIMEOUT))
-        self.check(result)
-        try:
-            return json.loads(result.stdout)
-        except ValueError as unreadable:
-            # Seen once in 5,000 listings; the same folder was fine right after.
-            self.note(f"That answer in full, since it couldn't be read:\n{result.stdout}")
-            raise Refused(f"unreadable answer ({unreadable})")
-
-    def _call(self, args, timeout, cwd, call):
-        # proton-drive keeps a local SQLite cache. With many calls at once, one sometimes starts while
-        # another holds it and fails at start-up ("database is locked"), before doing anything,
-        # so it's safe to try again.
-        for attempt in range(LOCK_RETRIES + 1):
-            try:
-                result = call()
-            except FileNotFoundError:
-                if cwd and not os.path.isdir(cwd):
-                    raise DriveError(f"{show(cwd)} is gone.")
-                raise DriveError("proton-drive is not installed. Install it with ezproton's install.sh, "
-                                 "or from https://proton.me/download/drive/cli")
-            except subprocess.TimeoutExpired:
-                raise DriveError(f"proton-drive {' '.join(args[:2])} timed out after {timeout:g} s "
-                                 "(check the internet connection)")
-            said = result.stdout
-            if args[1:2] == ("list",) and result.returncode == 0 and len(said) > 1000:
-                said = f"({len(said)} characters of listing)\n"   # thousands of them fill the disk
-            self.note(f"$ proton-drive {shlex.join(args)}\n{said}{result.stderr}")
-            output = (result.stdout + result.stderr).lower()
-            if result.returncode == 0 or not ("database is locked" in output or "sqlite_busy" in output):
-                return result
-            if attempt < LOCK_RETRIES:
-                time.sleep(min(RETRY_DELAY, 2) * 0.25 * (attempt + 1) * random.uniform(0.5, 1.5))
-        return result
-
-    @staticmethod
-    def check(result):
-        if result.returncode != 0:
-            raise Refused(explain(result), result.stdout + result.stderr)
-
-    @staticmethod
-    def worked(result):
-        """Whether a call that says ✅ or ❌ for each item did them all. The exit code is 0 either way."""
-        return result.returncode == 0 and not any(line.startswith("❌") for line in result.stdout.splitlines())
-
-    def new_folder(self, parent, name):
-        result = self.run("filesystem", "create-folder", parent, name)
-        self.check(result)
-        found = re.search(r"""(?m)^\s*["']?uid["']?:\s*["']([^"']+)["']""", result.stdout)
-        return found.group(1) if found else ""
-
-    def upload(self, sources, parent, on_sent=None):
-        """Upload local files or folders, all from one folder, into a Drive folder. Returns
-        (ok, failed names).
-        Files proton-drive refuses only because it can't make a thumbnail (an image it can't read)
-        are uploaded again without one; files already uploaded are skipped by proton-drive."""
-        base = ("filesystem", "upload", "--file-conflict-strategy", "create-new-revision",
-                "--folder-conflict-strategy", "merge")
-        folder = os.path.dirname(sources[0])
-        unclear = {os.path.basename(s) for s in sources if not only_match(s)}
-        sources = [upload_pattern(os.path.basename(s)) for s in sources if os.path.basename(s) not in unclear]
-        if not sources:
-            return False, unclear
-        result = self.run(*base, *sources, parent, timeout=None, cwd=folder, on_sent=on_sent)
-        failed = self.upload_failures(result)
-        if failed and any("failed to generate thumbnails" in why.lower() for why in failed.values()):
-            result = self.run(*base, "--skip-thumbnails", *sources, parent, timeout=None, cwd=folder,
-                              on_sent=lambda nbytes: None)
-            failed = self.upload_failures(result)
-        names = set(failed)
-        if result.returncode != 0 and not names:
-            names.add("*")
-        return result.returncode == 0 and not unclear, names | unclear
-
-    @staticmethod
-    def upload_failures(result):
-        """{file name: reason} from proton-drive's "Failed:" list."""
-        failed, in_failed = {}, False
-        for line in result.stdout.splitlines():
-            stripped = line.strip()
-            if stripped.startswith("Failed:"):
-                in_failed = True
-            elif in_failed and stripped.startswith("- "):
-                name, _, why = stripped[2:].partition(": ")
-                failed[name] = why
-        return failed
-
-    @staticmethod
-    def saved_as(name):
-        """What proton-drive calls a file or folder it downloads."""
-        return re.sub(r'[\x00-\x1f\x7f<>:"|?*\\]', "_", name)
-
-    def download(self, sources, folder, on_progress=None):
-        """Download into a folder. There's no overall time limit, but a download whose files stop
-        growing for STALL_TIMEOUT seconds is stopped and tried again (up to STALL_RETRIES times).
-        Returns (ok, stalled)."""
-        args = ("filesystem", "download", "--file-conflict-strategy", "remove", *sources, folder)
-        lock_tries = 0
-        attempt = 0
-        while attempt <= STALL_RETRIES:
-            if self.stop.is_set():
-                return False, False
-            with tempfile.TemporaryFile("w+") as out, tempfile.TemporaryFile("w+") as err:
-                try:
-                    process = subprocess.Popen(["proton-drive", *args], stdout=out, stderr=err,
-                                               stdin=subprocess.DEVNULL, text=True)
-                except FileNotFoundError:
-                    raise DriveError("proton-drive is not installed.")
-                size, changed, stalled = folder_size(folder), time.time(), False
-                interval = max(0.25, min(1.0, STALL_TIMEOUT / 4))   # also how often progress moves
-                try:
-                    while True:
-                        try:
-                            process.wait(timeout=interval)
-                            break
-                        except subprocess.TimeoutExpired:
-                            pass
-                        if self.stop.is_set():
-                            process.kill()
-                            process.wait()
-                            return False, False
-                        now_size = folder_size(folder)
-                        if now_size != size:
-                            if on_progress and now_size > size:
-                                on_progress(now_size - size)
-                            size, changed = now_size, time.time()
-                        elif time.time() - changed > STALL_TIMEOUT:
-                            process.kill()
-                            process.wait()
-                            stalled = True
-                            break
-                except BaseException:
-                    process.kill()
-                    process.wait()
-                    raise
-                out.seek(0)
-                err.seek(0)
-                stdout, stderr = out.read(), err.read()
-            self.note(f"$ proton-drive {shlex.join(args)}\n{stdout}{stderr}"
-                      + (f"\n(no progress for {STALL_TIMEOUT:g} s: stopped)" if stalled else ""))
-            if stalled:
-                if on_progress and size:
-                    on_progress(-size)   # those bytes will arrive again
-                shutil.rmtree(folder, ignore_errors=True)
-                os.makedirs(folder)
-                attempt += 1
-                continue
-            text = (stdout + stderr).lower()
-            if process.returncode != 0 and ("database is locked" in text or "sqlite_busy" in text) \
-                    and lock_tries < LOCK_RETRIES:
-                lock_tries += 1
-                time.sleep(min(RETRY_DELAY, 2) * 0.25 * lock_tries * random.uniform(0.5, 1.5))
-                continue
-            return process.returncode == 0, False
-        return False, True
-
-    def trash(self, paths):
-        """Trash several paths; on a failure, retry one by one. Returns the paths that failed."""
-        if not paths or self.worked(self.run("filesystem", "trash", *paths)):
-            return []
-        return [path for path in paths
-                if not self.worked(self.run("filesystem", "trash", path)) and not self.is_gone(path)]
-
-    def move(self, sources, parent):
-        """Move Drive items into a folder. Returns {source: None if moved, else why not}.
-        proton-drive checks every path first (and moves nothing if one is missing), then says
-        per item whether it moved; a name already taken in the folder is refused."""
-        result = self.run("filesystem", "move", *sources, parent)
-        lines = [line.strip() for line in result.stdout.splitlines() if line.strip().startswith(("✅", "❌"))]
-        if result.returncode == 0 and len(lines) == len(sources):
-            return {source: None if line.startswith("✅") else line.partition(": ")[2] or "not moved"
-                    for source, line in zip(sources, lines)}
-        if len(sources) == 1:
-            return {sources[0]: explain(result) if result.returncode else "not moved"}
-        out = {}
-        for source in sources:
-            out.update(self.move([source], parent))
-        return out
-
-    def rename(self, path, name):
-        """Rename a Drive item in place. Returns None, or why it failed."""
-        result = self.run("filesystem", "rename", path, name)
-        return None if result.returncode == 0 else explain(result)
-
-    def restore(self, name):
-        result = self.run("filesystem", "restore", drive_join("/trash", name))
-        text = (result.stdout + result.stderr).strip()
-        return self.worked(result), text
-
-    def delete_trashed(self, name):
-        return self.worked(self.run("filesystem", "delete", drive_join("/trash", name)))
-
-    def first_in_trash(self, name):
-        node = self.info(drive_join("/trash", name))
-        return node.get("uid") if node else None
+    """What was asked can't be done."""
 
 
 class Helper:
@@ -1664,21 +1096,34 @@ class Helper:
             self.process.wait()
 
 
-class SdkDrive(Drive):
-    """Through ezproton-drive, the optional program built on Proton's SDK (see sdk/)."""
+class Drive:
+    """What ezproton does on Drive, and how it recovers from errors. ezproton-drive does the work: a
+    program built on Proton's SDK (see sdk/)."""
 
-    PROGRAM, LOGIN = "ezproton-drive", "ezproton-drive login"
     helper = None   # the one that all of them use
     lock = threading.Lock()
 
+    def __init__(self, also=None):
+        self.log = []
+        self.also = also   # a shared list that also receives every call, for the command's log file
+        self.stop = threading.Event()   # set to make retrying listings and transfers give up at once
+        self.unusable = []              # (rel, reason): Drive names with / or NUL in them
+
+    def note(self, entry):
+        """Every call is logged, so 'last --log' can show it."""
+        self.log.append(entry)
+        if self.also is not None:
+            self.also.append(entry)
+
     def ask(self, what, timeout=CALL_TIMEOUT, stop=None, on_progress=None, **args):
         with self.lock:
-            if SdkDrive.helper is None or SdkDrive.helper.ended:
+            if Drive.helper is None or Drive.helper.ended:
                 try:
-                    SdkDrive.helper = Helper()
+                    Drive.helper = Helper()
                 except OSError as error:
-                    raise DriveError(f"ezproton-drive can't be started: {error.strerror}")
-            helper = SdkDrive.helper
+                    raise DriveError("ezproton-drive isn't installed. Install it with ezproton's install.sh."
+                                     if isinstance(error, FileNotFoundError) else f"ezproton-drive can't be started: {error.strerror}")
+            helper = Drive.helper
         said = "stopped"
         try:
             result = helper.ask(what, args, timeout, stop, on_progress)
@@ -1699,12 +1144,117 @@ class SdkDrive(Drive):
         except subprocess.TimeoutExpired:
             raise DriveError(f"ezproton-drive {what} timed out after {CALL_TIMEOUT:g} s (check the internet connection)")
 
-    def look_up(self, command, path):
-        """What's at a path on Drive ("info"), or in that folder ("list")."""
-        return self.quick(command, path=path)
+    def check_login(self):
+        try:
+            self.quick("info", path=DRIVE_ROOT)
+        except Refused as why:
+            raise DriveError(f"can't reach Proton Drive (not logged in, or offline). Log in with \"ezproton-drive login\", "
+                             f"and check the internet connection.\n  {why}")
 
-    def new_folder(self, parent, name):
-        return self.quick("create", parent=parent, name=name)
+    def info(self, path):
+        try:
+            return self.quick("info", path=path)
+        except Refused as why:
+            if "not found" in str(why).lower():
+                return None
+            raise DriveError(f"can't read {path} on Drive: {why}")
+
+    def list(self, path):
+        for attempt in range(RETRIES + 1):
+            if self.stop.is_set():
+                raise DriveError("stopped")
+            try:
+                with GATE:
+                    items = self.quick("list", path=path)
+                GATE.succeeded()
+                return items
+            except DriveError as why:
+                error = str(why)
+            lowered = error.lower()
+            transient = any(word in lowered for word in TRANSIENT)
+            permanent = any(word in lowered for word in PERMANENT)
+            # Listing is read-only, so an unfamiliar error gets two more tries; known permanent
+            # errors (not found, not logged in…) get none.
+            if attempt == RETRIES or permanent or (not transient and attempt >= UNFAMILIAR_RETRIES):
+                raise DriveError(f"can't list {path} on Drive"
+                                 + (f" (gave up after {RETRIES} retries)" if attempt else "") + f": {error}")
+            throttled = any(word in lowered for word in THROTTLE_WORDS)
+            if throttled:
+                GATE.throttled()
+            # Random spread, so parallel listings don't all retry at the same moment.
+            delay = RETRY_DELAY * 2 ** attempt * random.uniform(0.75, 1.25)
+            reason = "Proton is slowing requests" if throttled else "a listing failed"
+            PROGRESS.notice(f"{reason}: retrying in {duration(delay)}")
+            if self.stop.wait(delay):
+                raise DriveError("stopped")
+
+    def create_folder(self, parent, name):
+        """Create a Drive folder. Returns its ID, or "" if it's already there."""
+        try:
+            return self.quick("create", parent=parent, name=name)
+        except Refused as why:
+            if "already exists" in str(why):
+                return ""
+            raise DriveError(f"can't create {drive_join(parent, name)} on Drive: {why}")
+
+    def mkdirs(self, path):
+        """Make sure a Drive folder exists, creating each missing level."""
+        if self.info(path) is not None:
+            return False
+        parts = path[len(DRIVE_ROOT) + 1:].split("/")
+        current = DRIVE_ROOT
+        for part in parts:
+            target = drive_join(current, part)
+            if self.info(target) is None:
+                self.create_folder(current, part)
+            current = target
+        return True
+
+    def is_gone(self, path):
+        """Whether it's in the trash, or deleted."""
+        node = self.info(path)
+        return node is None or bool(node.get("trashTime"))
+
+    def walk(self, base, prune=None, label="Listing Drive"):
+        """Everything below a Drive folder as {rel: Remote}, listing folders in parallel.
+        Folders that `prune(folder)` accepts are recorded but not opened. `base` can also be
+        {prefix: Drive folder}, to walk several folders at once (results keyed "prefix/rel")."""
+        found = {}
+        bases = base if isinstance(base, dict) else {"": base}
+        pool = Pool(LIST_WORKERS)
+        try:
+            with PROGRESS.phase(label, total=len(bases), unit="folders", open_ended=True) as phase:
+                for prefix, path in bases.items():
+                    pool.start(prefix, self.list, path)
+                self._walk(pool, found, phase, prune)
+        except BaseException:
+            # Stop now: cancel everything queued, and make retrying listings give up.
+            self.stop.set()
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
+        pool.shutdown(wait=True)
+        return found
+
+    def _walk(self, pool, found, phase, prune):
+        for prefix, items in pool.results():
+            phase.advance()
+            for item in items:
+                name = (item.get("name") or {}).get("value")
+                if not (item.get("name") or {}).get("ok", True) or not name:
+                    continue
+                if "/" in name or "\0" in name:
+                    self.unusable.append((f"{prefix}/{name}" if prefix else name,
+                                          "its name contains a / or NUL character, which this computer "
+                                          "doesn't allow: rename it on drive.proton.me"))
+                    continue
+                rel = f"{prefix}/{name}" if prefix else name
+                if item.get("type") == "folder":
+                    found[rel] = Remote(rel, "dir", item.get("uid", ""))
+                    if prune is None or not prune(found[rel]):
+                        pool.start(rel, self.list, f"{DRIVE_ROOT}/{item['uid']}")
+                        phase.grow(1)
+                elif item.get("type") == "file":
+                    found[rel] = remote_file(rel, item)
 
     def upload(self, sources, parent, on_sent=None):
         """Upload local files or folders into a Drive folder. Returns (ok, failed names)."""
@@ -1721,11 +1271,6 @@ class SdkDrive(Drive):
         except (Refused, subprocess.TimeoutExpired):
             return False, {"*"}
         return not failed, {os.path.basename(path) for path in failed}
-
-    @staticmethod
-    def saved_as(name):
-        """What ezproton-drive calls a file or folder it downloads."""
-        return name
 
     def download(self, sources, folder, on_progress):
         """Download into a folder. One that makes no progress for STALL_TIMEOUT seconds is stopped and
@@ -1772,33 +1317,10 @@ class SdkDrive(Drive):
         except Refused as why:
             return str(why)
 
-    def restore_exactly(self, uid):
-        """Restore this item from the trash, whatever else has its name. Returns None, or why it failed."""
+    def restore(self, uid):
+        """Restore an item from the trash. Returns None, or why it failed."""
         path = f"{DRIVE_ROOT}/{uid}"
         return self.each("restore", [path])[path]
-
-
-_drive_class = None
-
-
-def open_drive(also=None):
-    """Access to Drive through ezproton-drive if that's installed and signed in, or else proton-drive.
-    What's chosen first stays for as long as ezproton runs: a change that one of them left halfway is
-    never tried again by the other."""
-    global _drive_class
-    if _drive_class is None:
-        wanted = os.environ.get("EZPROTON_DRIVE")
-        if wanted not in (None, "", CliDrive.PROGRAM, SdkDrive.PROGRAM):
-            raise EzError(f"EZPROTON_DRIVE is \"{wanted}\"; it can be {CliDrive.PROGRAM} or {SdkDrive.PROGRAM}.")
-        _drive_class = SdkDrive if wanted == SdkDrive.PROGRAM else CliDrive
-        if not wanted and shutil.which(SdkDrive.PROGRAM):
-            try:
-                SdkDrive(also).look_up("info", DRIVE_ROOT)
-                _drive_class = SdkDrive
-            except DriveError as why:
-                warn(f"using proton-drive, since ezproton-drive doesn't work: {why}")
-    return _drive_class(also)
-
 
 
 # --------------------------------------------------------------------------------------------
@@ -2850,8 +2372,7 @@ def plan_sync(entry, config, drive, kind="full", rels=(), look_everywhere=False,
         for i in range(len(parts)):
             remote_dirty.add("/".join(parts[:i]))
 
-    # Names that can't exist on this computer (too long, or containing / or NUL) are left out;
-    # downloading them makes proton-drive hang.
+    # Names that can't exist on this computer (too long, or containing / or NUL) are left out.
     for rel in sorted(everything):
         bad = next((part for part in rel.split("/") if len(part.encode()) > name_max), None)
         if bad is None:
@@ -3175,10 +2696,6 @@ def plan_sync(entry, config, drive, kind="full", rels=(), look_everywhere=False,
             out.append(action)
         return out
 
-    # Except folders holding names that proton-drive would change: those files are downloaded one by one.
-    for rel in remote:
-        if drive.saved_as(rel_name(rel)) != rel_name(rel):
-            mark_dirty(f"{rel}/")
     actions = compact("mkdir_remote", "upload_dir", "upload", scan.dirty, local)
     actions = compact("mkdir_local", "download_dir", "download", remote_dirty, remote)
 
@@ -3656,12 +3173,10 @@ def run_sync(plan, drive, outcome):
                        if is_under(rel, a.rel) and rel != a.rel and r.type == "file"]
             downloading = PROGRESS.phase("Downloading", total=len(downloads) + len(in_dirs),
                                          total_bytes=sum(a.remote.size for a in downloads) + sum(r.size for r in in_dirs))
-            # One job per Drive folder. A file that arrives under another name gets its own job, since
-            # that name can be another file's.
+            # One job per Drive folder.
             together = {}
             for action in downloads:
-                name = rel_name(action.rel)
-                together.setdefault(parent_rel(action.rel) if drive.saved_as(name) == name else action.rel, []).append(action)
+                together.setdefault(parent_rel(action.rel), []).append(action)
             jobs = []   # (kind, actions or action, staging folder, files, bytes)
             for index, (_, group) in enumerate(sorted(together.items())):
                 jobs.append(("files", group, os.path.join(tmp_root, f"f{index}"),
@@ -3697,7 +3212,7 @@ def run_sync(plan, drive, outcome):
                         continue
                     if kind == "files":
                         for action in what:
-                            place_download(action, os.path.join(staging, drive.saved_as(rel_name(action.rel))),
+                            place_download(action, os.path.join(staging, rel_name(action.rel)),
                                            lpath(action.rel), outcome, remember)
                         continue
                     action = what
@@ -4313,7 +3828,7 @@ def sync(paths, options, run_log):
         return OK
     with Lock():
         config = config_or_die()   # again: a run that just ended may have changed it
-        drive = open_drive(run_log)
+        drive = Drive(run_log)
         plans, left_out = make_plans(config, select_parts(config, paths), drive, True, "--full" in options)
         total = sum(p.deletions for p in plans)
         if total > config.delete_limit and "--yes" not in options:
@@ -4351,7 +3866,7 @@ def run_plan(plan, run_log):
     entry = plan.entry
     started = time.time()
     outcome = Outcome()
-    drive = open_drive(run_log)
+    drive = Drive(run_log)
     # The service looks at everything all the time: runs with nothing to do leave no record, so
     # "last" and "undo" are about the last run that did something.
     recorded = bool(plan.actions) or not os.environ.get("EZPROTON_SERVICE")
@@ -4507,10 +4022,10 @@ def check(paths, log):
     for message in config.warnings:
         warn(message)
     pairs = config.pairs if problems else select(config, paths)
-    drive = open_drive(log)
+    drive = Drive(log)
     try:
         drive.check_login()
-        login = f"{GREEN}logged in{RESET} {DIM}(through {drive.PROGRAM}){RESET}"
+        login = f"{GREEN}logged in{RESET}"
         online = True
     except DriveError as error:
         login = f"{RED}{str(error).splitlines()[0]}{RESET}"
@@ -4559,7 +4074,7 @@ def preview(paths, options, log):
     if not pairs:
         print(NO_PAIRS)
         return OK
-    plans, left_out = make_plans(config, [(pair, "full", []) for pair in pairs], open_drive(log), write=False)
+    plans, left_out = make_plans(config, [(pair, "full", []) for pair in pairs], Drive(log), write=False)
     deletions, texts, cut = 0, [], False
     for plan in plans:
         truncated, text = print_plan(plan, "--list" in options)
@@ -5066,8 +4581,8 @@ def changed_folders(drive, pairs, nodes):
 
 
 class Reports(threading.Thread):
-    """Asks what changed on Drive since an event (None: only what the newest one is). Only
-    ezproton-drive can tell. `answer` is None if it didn't."""
+    """Asks what changed on Drive since an event (None: only what the newest one is). `answer` is
+    None if there was no answer."""
 
     def __init__(self, pairs, since):
         super().__init__(daemon=True)
@@ -5075,7 +4590,7 @@ class Reports(threading.Thread):
         self.start()
 
     def run(self):
-        drive = SdkDrive()
+        drive = Drive()
         try:
             answer = drive.quick("changes", **({"since": self.since} if self.since else {}))
             answer["folders"] = changed_folders(drive, self.pairs, answer["nodes"]) if answer["nodes"] else {}
@@ -5103,6 +4618,7 @@ class Service:
         self.reports = None      # the question that's being asked
         self.ask_at = 0
         self.asked = False       # whether Drive answered since the service started
+        self.reached = True      # whether it answered the last time
         self.event = None        # everything on Drive up to this event was taken in,
         self.event_since = 0     # beginning at this time
         self.looked = {}         # pair -> start of its last full sync, if nothing was left undone since
@@ -5232,12 +4748,11 @@ class Service:
             known[rel] = known.get(rel) or on_drive
 
     def follow_drive(self):
-        """Take in what changed on Drive. Without ezproton-drive, only full syncs find out."""
+        """Take in what changed on Drive."""
         now = time.time()
         if self.reports is None:
             if now >= self.ask_at and self.config.pairs and not self.config.problems and not self.busy() \
-                    and paused_until(load_memory()) is None \
-                    and os.environ.get("EZPROTON_DRIVE") != CliDrive.PROGRAM and shutil.which(SdkDrive.PROGRAM):
+                    and paused_until(load_memory()) is None:
                 self.reports = Reports(self.config.pairs, self.event)
             return
         if self.reports.is_alive():
@@ -5245,7 +4760,10 @@ class Service:
         answer, self.reports = self.reports.answer, None
         if answer is None:
             self.ask_at = now + 10 * self.ASK_EVERY
+            self.reached = False
             return
+        if not self.reached:
+            self.reached, self.retry_at = True, 0   # signed in, or online again
         if self.event and self.busy():
             return   # what that run does isn't on record yet: ask again afterwards
         if not self.event or answer["all"]:
@@ -5514,7 +5032,7 @@ def cmd_undo(paths, options):
             print("Nothing was changed.")
             return OK
     with Lock():
-        drive = open_drive()
+        drive = Drive()
         drive.check_login()
         worst = OK
         for entry, record, journal in records:
@@ -5548,7 +5066,6 @@ def cmd_undo(paths, options):
 def undo_record(record, journal, drive, others):
     """Reverse what a sync did. others: the other pairs. Returns what's left to the user."""
     leftovers = []
-    trash_cache = {}
     undoing = PROGRESS.phase("Undoing", total=len(journal), unit="actions")
     for item in reversed(journal):
         undoing.advance()
@@ -5576,7 +5093,7 @@ def undo_record(record, journal, drive, others):
                 if node is not None and not drive.list(f"{DRIVE_ROOT}/{node['uid']}"):
                     drive.trash([f"{DRIVE_ROOT}/{node['uid']}"])
             elif op == "trash_remote":
-                message = undo_trash_remote(item, drive, trash_cache)
+                message = undo_trash_remote(item, drive)
                 if message:
                     leftovers.append(message)
             elif op == "download_new" and item.get("dir"):
@@ -5662,79 +5179,16 @@ def undo_move_remote(item, drive):
     return None
 
 
-def undo_trash_remote(item, drive, cache):
-    """Restore one item from Drive's trash, making sure it's the right one."""
-    name, uid, path = item["name"], item.get("uid"), item["remote"]
-    node = drive.info(f"{DRIVE_ROOT}/{uid}") if uid else None
-    if uid and (node is None or not node.get("trashTime")):
-        return None if node is not None else f"{path}: no longer in Drive's trash"
-    if uid and isinstance(drive, SdkDrive):
-        why = drive.restore_exactly(uid)
-        return f"{path}: {why}" if why else None
-    # proton-drive restores by name, and takes the first item in the trash that has it.
-    first = drive.first_in_trash(name)
-    if first is None:
+def undo_trash_remote(item, drive):
+    """Restore one item from Drive's trash."""
+    uid, path = item.get("uid"), item["remote"]
+    if not uid:
+        return f"{path}: restore it yourself in the trash on drive.proton.me"
+    node = drive.info(f"{DRIVE_ROOT}/{uid}")
+    if node is None:
         return f"{path}: no longer in Drive's trash"
-    if first != uid:
-        if "trash" not in cache:
-            cache["trash"] = drive.list("/trash")
-        same = [n for n in cache["trash"] if (n.get("name") or {}).get("value") == name and n.get("uid") != uid]
-        choice = "m"
-        paused = PROGRESS.pause()
-        if sys.stdin.isatty():
-            print(f"\n{plural(len(same), 'other item')} named \"{name}\" are in the Drive trash ahead of yours "
-                  f"({path}).")
-            print("  [m] I'll restore it myself on drive.proton.me   (default)")
-            print("  [s] Move the others aside, restore mine, then put them back in the trash")
-            print("  [d] Permanently delete the others, then restore mine")
-            choice = ask("Choice [m/s/d]: ", ["m", "s", "d"])
-        if choice != "d":
-            PROGRESS.resume(paused)
-        if choice == "m":
-            return f"{path}: restore it yourself in the trash on drive.proton.me (other items have the same name)"
-        if choice == "d":
-            print("These will be deleted for good:")
-            for n in same:
-                size = n.get("totalStorageSize") or (n.get("activeRevision") or {}).get("claimedSize") or 0
-                print(f"  {name}  {n.get('type')}, {human(size)}, trashed {n.get('trashTime')}")
-            try:
-                confirm = input("Type delete to confirm: ").strip()
-            except EOFError:
-                confirm = ""
-            PROGRESS.resume(paused)
-            if confirm != "delete":
-                return f"{path}: not restored (permanent deletion wasn't confirmed). Restore it on drive.proton.me."
-            for _ in range(len(same) + 1):
-                first = drive.first_in_trash(name)
-                if first is None or first == uid:
-                    break
-                if not drive.delete_trashed(name):
-                    return f"{path}: couldn't delete the other items; restore it on drive.proton.me"
-            cache.pop("trash", None)
-        else:
-            moved = []
-            for _ in range(len(same) + 1):
-                first = drive.first_in_trash(name)
-                if first is None or first == uid:
-                    break
-                ok, text = drive.restore(name)
-                if not ok:
-                    for other in moved:
-                        drive.trash([f"{DRIVE_ROOT}/{other}"])
-                    return f"{path}: an item ahead of it couldn't be moved aside ({text}); restore it on drive.proton.me"
-                moved.append(first)
-            ok, text = drive.restore(name)
-            for other in moved:
-                drive.trash([f"{DRIVE_ROOT}/{other}"])
-            cache.pop("trash", None)
-            return None if ok else f"{path}: {text}"
-        if drive.first_in_trash(name) != uid:
-            return f"{path}: restore it yourself on drive.proton.me"
-    ok, text = drive.restore(name)
-    cache.pop("trash", None)
-    if not ok:
-        return f"{path}: {text.splitlines()[-1] if text else 'restore failed'}"
-    return None
+    why = drive.restore(uid) if node.get("trashTime") else None
+    return f"{path}: {why}" if why else None
 
 
 # edit ---------------------------------------------------------------------------------------

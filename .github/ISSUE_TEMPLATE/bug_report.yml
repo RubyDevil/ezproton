@@ -28,6 +28,6 @@ body:
     id: versions
     attributes:
       label: Versions
-      description: From `ezproton --version` and `proton-drive version`, and your distribution
+      description: From `ezproton --version` and `ezproton-drive version`, and your distribution
     validations:
       required: true

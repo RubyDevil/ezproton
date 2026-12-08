@@ -76,7 +76,7 @@ aren't opened either, so excluding big tool folders makes syncs much faster.
 |---|---|---|
 | `delete-limit` | `50` | Most deletions a sync may make without `--yes` |
 | `offload-after` | `3d` | How long offloaded files stay on this computer first |
-| `drive-check` | `6h` | How often the service looks through Drive for changes, at least `1h`. [`ezproton-drive`](ezproton-drive.md) hears about them by itself |
+| `drive-check` | `6h` | How soon [the service](how-it-works.md#the-service) looks through everything again after something was skipped, at least `1h` |
 | `autolink` | `on` | Whether a pair [inside another on Drive](#folders-inside-each-other-on-drive) is shown there with a symlink |
 
 Write them as `delete-limit = 100`. Times are a number and a unit: `30m`, `24h`, `7d`, `2w`.
@@ -85,7 +85,6 @@ Write them as `delete-limit = 100`. Times are a number and a unit: `30m`, `24h`,
 
 | Variable | Default | |
 |---|---|---|
-| `EZPROTON_DRIVE` | | `proton-drive` or `ezproton-drive`: the program to [reach Drive with](ezproton-drive.md) |
 | `EZPROTON_LIST_WORKERS` | `8` | How many Drive folders to list at once. With many more, Proton refuses requests |
 | `EZPROTON_RETRY_DELAY` | `2` | Seconds before a failed listing is tried again; each retry waits twice as long |
 | `EZPROTON_CALL_TIMEOUT` | `300` | Seconds before a call to Drive, other than a transfer, counts as hung |

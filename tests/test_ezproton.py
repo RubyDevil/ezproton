@@ -3,9 +3,9 @@
 
 Run from the repository root:  python3 -m unittest discover tests
 
-Every test runs the real `ezproton` program against a fake `proton-drive`. The fake lives at the
-bottom of this file: when this file is run as `test_ezproton.py --fake-proton-drive ...` it acts
-like Proton's CLI and keeps its "Drive" in a temporary folder. No test touches a real account.
+Every test runs the real `ezproton` program against a fake `ezproton-drive`. The fake is at the
+bottom of this file, which acts as that program when it's run with --fake-ezproton-drive. Its Drive
+is a temporary folder.
 """
 
 import contextlib
@@ -28,15 +28,13 @@ import threading
 import time
 import types
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 EZPROTON = HERE.parent / "ezproton"
 ROOT_NAME = "my-files"
-# EZPROTON_TEST_SDK=1 runs everything through a fake ezproton-drive instead of a fake proton-drive.
-THROUGH_SDK = bool(os.environ.get("EZPROTON_TEST_SDK"))
-only_through_cli = unittest.skipIf(THROUGH_SDK, "about something only proton-drive does")
 
 
 # --------------------------------------------------------------------------------------------
@@ -65,8 +63,9 @@ class EzTestCase(unittest.TestCase):
         self.drive_root.mkdir()
         bin_dir = self.tmp / "bin"
         bin_dir.mkdir()
-        for program in ("proton-drive", "ezproton-drive")[:1 + THROUGH_SDK]:
-            self.install_fake(program)
+        fake = bin_dir / "ezproton-drive"
+        fake.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{Path(__file__).resolve()}" --fake-ezproton-drive "$@"\n')
+        fake.chmod(0o755)
         self.env = {
             "HOME": str(self.home),
             "PATH": f"{bin_dir}:/usr/local/bin:/usr/bin:/bin",
@@ -74,16 +73,11 @@ class EzTestCase(unittest.TestCase):
             "XDG_STATE_HOME": str(self.home / ".local" / "state"),
             "XDG_CACHE_HOME": str(self.home / ".cache"),
             "XDG_DATA_HOME": str(self.home / ".local" / "share"),
-            "FAKE_PD_ROOT": str(self.drive_root),
+            "FAKE_ROOT": str(self.drive_root),
             "NO_COLOR": "1",
             "LANG": "C.UTF-8",
             "EZPROTON_KEEP_FREE": "0",
         }
-
-    def install_fake(self, program):
-        fake = self.tmp / "bin" / program
-        fake.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{Path(__file__).resolve()}" --fake-{program} "$@"\n')
-        fake.chmod(0o755)
 
     def tearDown(self):
         for path in self.tmp.rglob("*"):
@@ -220,7 +214,7 @@ class EzTestCase(unittest.TestCase):
         return [json.loads(line) for line in log.read_text().splitlines()]
 
     def calls_of(self, command):
-        return [c for c in self.calls() if c[1:2] == [command] or c[:2] == ["filesystem", command]]
+        return [c for c in self.calls() if c[0] == command]
 
     def listed_folders(self):
         """Names of the Drive folders ezproton listed (by name or by ID)."""
@@ -489,7 +483,7 @@ class UploadTests(EzTestCase):
     def test_upload_failure_is_partial_and_retried_next_run(self):
         self.mkfile("Documents/a.txt", "A")
         self.mkfile("Documents/bad.txt", "B")
-        result = self.run_ez("sync", env={"FAKE_PD_FAIL": "bad.txt"})
+        result = self.run_ez("sync", env={"FAKE_FAIL": "bad.txt"})
         self.assertEqual(result.returncode, 2)
         self.assertFalse(self.drive_exists(f"{self.root}/bad.txt"))
         self.ok("sync")
@@ -526,15 +520,15 @@ class UploadTests(EzTestCase):
 
     def test_offline_fails_before_doing_anything(self):
         self.mkfile("Documents/a.txt")
-        result = self.run_ez("sync", env={"FAKE_PD_OFFLINE": "1"})
+        result = self.run_ez("sync", env={"FAKE_OFFLINE": "1"})
         self.assertEqual(result.returncode, 1)
         self.assertFalse(self.drive_exists(f"{self.root}/a.txt"))
 
     def test_logged_out_mentions_how_to_log_in(self):
         self.mkfile("Documents/a.txt")
-        result = self.run_ez("sync", env={"FAKE_PD_LOGGED_OUT": "1"})
+        result = self.run_ez("sync", env={"FAKE_LOGGED_OUT": "/"})
         self.assertEqual(result.returncode, 1)
-        self.assertIn("proton-drive auth login", result.stderr)
+        self.assertIn("ezproton-drive login", result.stderr)
 
     def test_only_one_run_at_a_time(self):
         self.mkfile("Documents/a.txt")
@@ -748,14 +742,14 @@ class SyncTests(EzTestCase):
         self.assertFalse(self.drive_exists("/my-files/Music/a.mp3"))
 
     def test_file_changed_during_the_run_is_left_for_next_time(self):
-        # FAKE_PD_HOOK runs a shell command before every fake call, so a file can change
+        # FAKE_HOOK runs a shell command before every fake call, so a file can change
         # between ezproton's scan and its transfers.
         self.mkfile("Music/a.mp3", "v1")
         self.first_sync()
         self.mkfile("Music/a.mp3", "v2", mtime=time.time() + 5)
         target = self.home / "Music/a.mp3"
         hook = f"case \"$*\" in *upload*) printf v3 > '{target}'; touch -d '+60 seconds' '{target}';; esac"
-        result = self.run_ez("sync", env={"FAKE_PD_HOOK": hook})
+        result = self.run_ez("sync", env={"FAKE_HOOK": hook})
         self.assertIn(result.returncode, (0, 2))
         # The next run must settle on the newest content, without inventing a conflict.
         self.ok("sync")
@@ -775,21 +769,21 @@ class TimeoutTests(EzTestCase):
     def test_uploads_have_no_time_limit(self):
         self.sync("~/Documents : /my-files/Documents")
         self.mkfile("Documents/a.txt", "A")
-        self.ok("sync", env={"EZPROTON_CALL_TIMEOUT": "1", "FAKE_PD_SLOW": "upload=2.5"})
+        self.ok("sync", env={"EZPROTON_CALL_TIMEOUT": "1", "FAKE_SLOW": "upload=2.5"})
         self.assertEqual(self.drive_read("/my-files/Documents/a.txt"), "A")
 
     def test_downloads_have_no_time_limit(self):
         self.sync("~/Music : /my-files/Music")
         (self.home / "Music").mkdir()
         self.drive_put("/my-files/Music/a.mp3", "A")
-        self.ok("sync", env={"EZPROTON_CALL_TIMEOUT": "1", "FAKE_PD_SLOW": "download=2.5"})
+        self.ok("sync", env={"EZPROTON_CALL_TIMEOUT": "1", "FAKE_SLOW": "download=2.5"})
         self.assertEqual(self.read("Music/a.mp3"), "A")
 
     def test_a_hung_quick_call_times_out(self):
         self.sync("~/Documents : /my-files/Documents")
         self.mkfile("Documents/a.txt")
         started = time.time()
-        result = self.run_ez("sync", env={"EZPROTON_CALL_TIMEOUT": "1", "FAKE_PD_SLOW": "info=5"})
+        result = self.run_ez("sync", env={"EZPROTON_CALL_TIMEOUT": "1", "FAKE_SLOW": "info=5"})
         self.assertEqual(result.returncode, 1)
         self.assertIn("timed out", result.stderr)
         self.assertLess(time.time() - started, 4.5)
@@ -821,7 +815,7 @@ class InspectionTests(EzTestCase):
         self.assertNotIn("not created yet", out)
         self.assertNotIn("~/Documents", out)
         self.assertRegex(out, r"last sync: +success")
-        result = self.run_ez("check", env={"FAKE_PD_OFFLINE": "1"})
+        result = self.run_ez("check", env={"FAKE_OFFLINE": "1"})
         self.assertEqual(result.returncode, 1)
         self.assertIn("can't reach Proton Drive", result.stdout)
         self.assertRegex(result.stdout, r"on Drive: +unknown")
@@ -878,7 +872,7 @@ class InspectionTests(EzTestCase):
 
     def test_last_reports_a_partial_run_and_its_log(self):
         self.mkfile("Documents/bad.txt")
-        self.run_ez("sync", env={"FAKE_PD_FAIL": "bad.txt"})
+        self.run_ez("sync", env={"FAKE_FAIL": "bad.txt"})
         out = self.ok("last").stdout
         self.assertIn("partial", out.lower())
         self.assertIn("bad.txt", out)
@@ -987,50 +981,6 @@ class UndoTests(EzTestCase):
         self.ok("sync")
         self.assertTrue(self.drive_exists("/my-files/Documents/a.txt"))
 
-    def _trash_with_a_same_named_blocker(self):
-        """Trash essay.txt through a sync, with an older same-named item ahead of it in the trash."""
-        self.sync("~/Documents : /my-files/Documents")
-        self.drive_put("/my-files/Elsewhere/essay.txt", "someone else's")
-        self.drive_trash("/my-files/Elsewhere/essay.txt")
-        self.mkfile("Documents/essay.txt", "mine")
-        self.ok("sync")
-        (self.home / "Documents/essay.txt").unlink()
-        self.ok("sync")
-        self.assertEqual(self.drive_trash_names(), ["essay.txt", "essay.txt"])
-
-    @only_through_cli
-    def test_undo_with_a_same_named_item_ahead_defaults_to_manual(self):
-        self._trash_with_a_same_named_blocker()
-        result = self.run_ez("undo", "--yes")
-        self.assertEqual(result.returncode, 2)
-        self.assertIn("drive.proton.me", result.stdout)
-        self.assertFalse(self.drive_exists("/my-files/Documents/essay.txt"))
-        self.assertEqual(self.drive_trash_names(), ["essay.txt", "essay.txt"])
-
-    def test_undo_can_move_same_named_items_aside(self):
-        self._trash_with_a_same_named_blocker()
-        code, out = self.run_tty("undo", "--yes", answers=["s"])
-        self.assertEqual(code, 0, out)
-        self.assertEqual(self.drive_read("/my-files/Documents/essay.txt"), "mine")
-        self.assertEqual(self.drive_trash_names(), ["essay.txt"])
-        self.assertFalse(self.drive_exists("/my-files/Elsewhere/essay.txt"))
-
-    @only_through_cli
-    def test_undo_can_permanently_delete_same_named_items_after_typing_delete(self):
-        self._trash_with_a_same_named_blocker()
-        code, out = self.run_tty("undo", "--yes", answers=["d", "delete"])
-        self.assertEqual(code, 0, out)
-        self.assertEqual(self.drive_read("/my-files/Documents/essay.txt"), "mine")
-        self.assertEqual(self.drive_trash_names(), [])
-
-    @only_through_cli
-    def test_permanent_delete_needs_the_word_delete(self):
-        self._trash_with_a_same_named_blocker()
-        code, out = self.run_tty("undo", "--yes", answers=["d", "yes"])
-        self.assertEqual(code, 2, out)
-        self.assertEqual(self.drive_trash_names(), ["essay.txt", "essay.txt"])
-
-
 # --------------------------------------------------------------------------------------------
 # edit
 # --------------------------------------------------------------------------------------------
@@ -1097,8 +1047,8 @@ class EditTests(EzTestCase):
 
 
 def signal_on(command, signal_name):
-    """A FAKE_PD_HOOK that signals ezproton when it calls `proton-drive filesystem <command>`."""
-    return f'case " $* " in *" {command} "*) kill -{signal_name} "$FAKE_PD_PARENT"; sleep 3;; esac'
+    """A FAKE_HOOK that signals ezproton when it asks ezproton-drive for `command`."""
+    return f'case " $* " in *" {command} "*) kill -{signal_name} "$FAKE_PARENT"; sleep 3;; esac'
 
 
 class InterruptTests(EzTestCase):
@@ -1114,25 +1064,25 @@ class InterruptTests(EzTestCase):
         (self.home / "Documents/b.txt").unlink()
 
     def test_interrupted_sync_is_recorded_as_interrupted(self):
-        result = self.run_ez("sync", env={"FAKE_PD_HOOK": signal_on("trash", "TERM")})
+        result = self.run_ez("sync", env={"FAKE_HOOK": signal_on("trash", "TERM")})
         self.assertEqual(result.returncode, 130, result.stdout + result.stderr)
         self.assertIn("interrupted", (result.stdout + result.stderr).lower())
         self.assertIn("interrupted", self.ok("last").stdout.lower())
 
     def test_ctrl_c_is_handled_the_same_way(self):
-        result = self.run_ez("sync", env={"FAKE_PD_HOOK": signal_on("trash", "INT")})
+        result = self.run_ez("sync", env={"FAKE_HOOK": signal_on("trash", "INT")})
         self.assertEqual(result.returncode, 130)
         self.assertIn("interrupted", self.ok("last").stdout.lower())
 
     def test_undo_reverses_the_finished_part_of_an_interrupted_run(self):
-        self.run_ez("sync", env={"FAKE_PD_HOOK": signal_on("trash", "TERM")})
+        self.run_ez("sync", env={"FAKE_HOOK": signal_on("trash", "TERM")})
         self.assertEqual(self.drive_read(f"{self.root}/c.txt"), "C")
         self.ok("undo", "--yes")
         self.assertFalse(self.drive_exists(f"{self.root}/c.txt"))
         self.assertTrue(self.drive_exists(f"{self.root}/b.txt"))
 
     def test_next_run_finishes_without_redoing_the_finished_part(self):
-        self.run_ez("sync", env={"FAKE_PD_HOOK": signal_on("trash", "TERM")})
+        self.run_ez("sync", env={"FAKE_HOOK": signal_on("trash", "TERM")})
         self.clear_calls()
         self.ok("sync")
         self.assertEqual(self.calls_of("upload"), [])
@@ -1141,7 +1091,7 @@ class InterruptTests(EzTestCase):
 
     def test_a_killed_run_can_still_be_undone(self):
         # SIGKILL can't be caught: what was done must already be on disk.
-        result = self.run_ez("sync", env={"FAKE_PD_HOOK": signal_on("trash", "KILL")})
+        result = self.run_ez("sync", env={"FAKE_HOOK": signal_on("trash", "KILL")})
         self.assertEqual(result.returncode, -9)
         self.assertIn("didn't finish", self.ok("last").stdout)
         self.ok("undo", "--yes")
@@ -1154,7 +1104,7 @@ class InterruptTests(EzTestCase):
         self.ok("sync")
         self.mkfile("Music/a.mp3", "a2 laptop", mtime=time.time() + 5)
         self.drive_put("/my-files/Music/b.mp3", "b2 drive")
-        result = self.run_ez("sync", env={"FAKE_PD_HOOK": signal_on("download", "TERM")})
+        result = self.run_ez("sync", env={"FAKE_HOOK": signal_on("download", "TERM")})
         self.assertEqual(result.returncode, 130)
         self.assertEqual(self.drive_read("/my-files/Music/a.mp3"), "a2 laptop")
         self.assertFalse((self.home / "Music" / ".ezproton-tmp").exists())
@@ -1301,7 +1251,7 @@ class ListingProgressTests(EzTestCase):
         return lines
 
     def test_listing_says_found_so_far_and_never_guesses_time_left(self):
-        code, out = self.run_tty("sync", env={"COLUMNS": "120", "FAKE_PD_SLOW": "list=0.6"})
+        code, out = self.run_tty("sync", env={"COLUMNS": "120", "FAKE_SLOW": "list=0.6"})
         self.assertEqual(code, 0, out)
         lines = self.listing_lines(out)
         live = [l for l in lines if "found so far" in l]
@@ -1329,27 +1279,27 @@ class ListingSpeedTests(EzTestCase):
             self.drive_put(f"/my-files/Music/album{n}/song.mp3", f"s{n}")
 
     def peak(self):
-        path = self.drive_root / "peak.count"
+        path = self.drive_root / "listing.peak"
         return int(path.read_text()) if path.exists() else 0
 
     def test_many_folders_are_listed_at_the_same_time(self):
-        self.ok("sync", env={"FAKE_PD_LIST_DELAY": "2"})
+        self.ok("sync", env={"FAKE_LIST_DELAY": "2"})
         self.assertEqual(self.peak(), 8)
 
     def test_the_number_listed_at_once_can_be_set(self):
-        self.ok("sync", env={"FAKE_PD_LIST_DELAY": "0.2", "EZPROTON_LIST_WORKERS": "2"})
+        self.ok("sync", env={"FAKE_LIST_DELAY": "0.2", "EZPROTON_LIST_WORKERS": "2"})
         self.assertLessEqual(self.peak(), 2)
         self.assertEqual(self.read("Music/album11/song.mp3"), "s11")
 
     def test_throttled_listings_are_retried(self):
-        result = self.run_ez("sync", env={"FAKE_PD_THROTTLE": "4", "EZPROTON_RETRY_DELAY": "0.05"})
+        result = self.run_ez("sync", env={"FAKE_THROTTLE": "4", "EZPROTON_RETRY_DELAY": "0.05"})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         for n in range(12):
             self.assertEqual(self.read(f"Music/album{n}/song.mp3"), f"s{n}")
 
     def test_throttling_that_never_stops_fails_cleanly(self):
         started = time.time()
-        result = self.run_ez("sync", env={"FAKE_PD_THROTTLE": "100000", "EZPROTON_RETRY_DELAY": "0.05"})
+        result = self.run_ez("sync", env={"FAKE_THROTTLE": "100000", "EZPROTON_RETRY_DELAY": "0.05"})
         self.assertEqual(result.returncode, 1)
         self.assertIn("too many requests", result.stderr.lower())
         self.assertLess(time.time() - started, 30)
@@ -1403,8 +1353,8 @@ class StuckWalkTests(EzTestCase):
 
     def test_the_first_real_failure_stops_the_walk(self):
         started = time.time()
-        result = self.run_ez("sync", env={"EZPROTON_LIST_WORKERS": "4", "FAKE_PD_LIST_FAIL_AFTER": "15",
-                                          "FAKE_PD_LIST_DELAY": "0.05", "EZPROTON_RETRY_DELAY": "0.05"})
+        result = self.run_ez("sync", env={"EZPROTON_LIST_WORKERS": "4", "FAKE_LIST_FAIL_AFTER": "15",
+                                          "FAKE_LIST_DELAY": "0.05", "EZPROTON_RETRY_DELAY": "0.05"})
         self.assertEqual(result.returncode, 1)
         self.assertIn("Internal server error", result.stderr)
         # An unfamiliar error is tried 3 times per folder; the 4 busy workers stop with it, and the
@@ -1415,10 +1365,10 @@ class StuckWalkTests(EzTestCase):
     def test_ctrl_c_stops_the_walk_quickly(self):
         flag = self.drive_root / "signalled"
         hook = (f'n=$(grep -c \'"list"\' {self.drive_root}/calls.log); '
-                f'if [ "$n" -ge 12 ] && mkdir {flag} 2>/dev/null; then kill -INT "$FAKE_PD_PARENT"; fi; true')
+                f'if [ "$n" -ge 12 ] && mkdir {flag} 2>/dev/null; then kill -INT "$FAKE_PARENT"; fi; true')
         started = time.time()
-        result = self.run_ez("sync", env={"EZPROTON_LIST_WORKERS": "4", "FAKE_PD_LIST_DELAY": "0.2",
-                                          "FAKE_PD_HOOK": hook})
+        result = self.run_ez("sync", env={"EZPROTON_LIST_WORKERS": "4", "FAKE_LIST_DELAY": "0.2",
+                                          "FAKE_HOOK": hook})
         self.assertEqual(result.returncode, 130, result.stderr)
         self.assertLessEqual(len(self.calls_of("list")), 12 + 4 + 2)
         self.assertLess(time.time() - started, 15)
@@ -1455,9 +1405,9 @@ class StuckWalkTests(EzTestCase):
         self.assertEqual((ez.Pool.open, len(signals)), ([], 3))
 
     def test_retries_are_shown_while_they_happen(self):
-        env = {"FAKE_PD_THROTTLE": "2", "EZPROTON_RETRY_DELAY": "0.8", "EZPROTON_LIST_WORKERS": "4"}
+        env = {"FAKE_THROTTLE": "2", "EZPROTON_RETRY_DELAY": "0.8", "EZPROTON_LIST_WORKERS": "4"}
         self.assertIn("retrying", self.ok("sync", env=env).stderr)
-        (self.drive_root / "throttled.count").unlink()
+        (self.drive_root / "throttle.count").unlink()
         shutil.rmtree(self.state)
         code, out = self.run_tty("sync", env=dict(env, COLUMNS="140"))
         self.assertEqual(code, 0, out)
@@ -1465,157 +1415,26 @@ class StuckWalkTests(EzTestCase):
 
     def test_throttling_halves_the_number_of_listings_at_once(self):
         # The first listings are refused; afterwards fewer run at once, then it ramps back up.
-        self.ok("sync", env={"FAKE_PD_THROTTLE": "4", "EZPROTON_RETRY_DELAY": "0.3",
-                             "EZPROTON_LIST_WORKERS": "8", "FAKE_PD_LIST_DELAY": "0.1"})
+        self.ok("sync", env={"FAKE_THROTTLE": "4", "EZPROTON_RETRY_DELAY": "0.3",
+                             "EZPROTON_LIST_WORKERS": "8", "FAKE_LIST_DELAY": "0.1"})
         levels = [int(x) for x in (self.drive_root / "concurrency.log").read_text().split()]
         self.assertLessEqual(max(levels[:4]), 4, levels[:12])
 
     def test_preview_keeps_a_log_of_the_error(self):
-        result = self.run_ez("preview", env={"FAKE_PD_LIST_FAIL_AFTER": "0"})
+        result = self.run_ez("preview", env={"FAKE_LIST_FAIL_AFTER": "0"})
         self.assertEqual(result.returncode, 1)
         self.assertIn("preview.log", result.stderr)
         self.assertIn("Internal server error", (self.state / "preview.log").read_text())
 
 
 # --------------------------------------------------------------------------------------------
-# Lookups through a proton-drive that stays open (issue #21)
+# ezproton-drive itself: starting, ending, and not answering (issue #23)
 # --------------------------------------------------------------------------------------------
 
 
-@only_through_cli
-class ShellTests(EzTestCase):
+class ProgramTests(EzTestCase):
     def setUp(self):
         super().setUp()
-        self.env["EZPROTON_RETRY_DELAY"] = "0.01"
-        self.sync("~/Big : /my-files/Big")
-        (self.home / "Big").mkdir()
-        for n in range(40):
-            self.drive_put(f"/my-files/Big/f{n}/{n}.txt", str(n))
-
-    def shells(self):
-        return (self.drive_root / "shells.log").read_text().split()
-
-    def assert_synced(self, **more):
-        """The laptop has exactly what's on Drive, in the right folders."""
-        here = {str(p.relative_to(self.home / "Big")): p.read_text() for p in (self.home / "Big").rglob("*") if p.is_file()}
-        self.assertEqual(here, {**{f"f{n}/{n}.txt": str(n) for n in range(40)}, **more})
-
-    def test_a_few_shells_do_all_the_lookups(self):
-        self.ok("sync", env={"EZPROTON_LIST_WORKERS": "4"})
-        self.assert_synced()
-        self.assertGreater(len(self.calls_of("list")), 40)
-        self.assertLessEqual(len(self.shells()), 4)
-
-    def test_no_shell_outlives_ezproton(self):
-        for signal_name, code in (("TERM", 130), ("KILL", -9)):
-            (self.drive_root / "calls.log").write_text("")
-            result = self.run_ez("sync", env={"FAKE_PD_HOOK": signal_on("list", signal_name)})
-            self.assertEqual(result.returncode, code, result.stderr)
-            deadline = time.time() + 10
-            while any(os.path.exists(f"/proc/{pid}") for pid in self.shells()):
-                self.assertLess(time.time(), deadline, "a shell is still there")
-                time.sleep(0.05)
-
-    def test_shells_that_arent_needed_are_closed_during_a_run(self):
-        # An old shell would refresh the login with what it knew when it started.
-        self.mkfile("Big/new.txt", "N")
-        alive = self.tmp / "alive"
-        hook = (f'case " $* " in *" upload "*) sleep 2; for p in $(cat {self.drive_root}/shells.log); do '
-                f'if kill -0 $p 2>/dev/null; then echo $p; fi; done > {alive};; esac')
-        self.ok("sync", env={"FAKE_PD_HOOK": hook, "EZPROTON_SHELL_IDLE": "0.5"})
-        self.assertEqual(alive.read_text(), "")
-        self.assertEqual(self.drive_read("/my-files/Big/new.txt"), "N")
-
-    def test_a_folder_that_disappears_before_its_upload(self):
-        self.ok("sync")
-        self.mkfile("Big/f1/new.txt")
-        hook = f'case " $* " in *" list "*) rm -rf {self.home}/Big/f1;; esac'
-        result = self.run_ez("sync", env={"FAKE_PD_HOOK": hook})
-        self.assertNotIn("Traceback", result.stderr)
-        self.assertNotIn("not installed", result.stdout + result.stderr)
-        self.assertEqual(self.drive_read("/my-files/Big/f1/1.txt"), "1")
-
-    def test_a_shell_that_ends_by_itself_is_replaced(self):
-        self.ok("sync", env={"FAKE_PD_SHELL_ENDS": "1"})
-        self.assert_synced()
-        shutil.rmtree(self.home / "Big/f1")
-        self.mkfile("Big/f2/2.txt", "two")
-        self.ok("sync", env={"FAKE_PD_SHELL_ENDS": "3"})
-        self.assertFalse(self.drive_exists("/my-files/Big/f1"))
-        self.assertEqual(self.drive_read("/my-files/Big/f2/2.txt"), "two")
-
-    def test_shells_that_never_start_are_an_error(self):
-        result = self.run_ez("sync", env={"FAKE_PD_SHELL_ENDS": "0"})
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("can't reach Proton Drive", result.stderr)
-
-    def test_proton_drive_must_be_installed(self):
-        (self.tmp / "empty").mkdir()
-        result = self.run_ez("sync", env={"PATH": str(self.tmp / "empty")})
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("proton-drive is not installed", result.stderr)
-
-    def test_a_hanging_shell_is_given_up(self):
-        result = self.run_ez("sync", env={"FAKE_PD_SLOW": "info=60", "EZPROTON_CALL_TIMEOUT": "1"})
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("proton-drive filesystem info timed out after 1 s", result.stderr)
-
-    def test_a_listing_that_breaks_off_is_asked_again(self):
-        self.ok("sync", env={"FAKE_PD_BREAKS_OFF": "2", "EZPROTON_LIST_WORKERS": "1"})
-        self.assert_synced()
-        self.assertEqual(len(self.shells()), 3)   # a shell isn't trusted after that
-
-    def test_a_listing_that_keeps_breaking_off_changes_nothing(self):
-        self.ok("sync")
-        result = self.run_ez("sync", "--full", env={"FAKE_PD_BREAKS_OFF": "1000"})
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("Some items could not be loaded", result.stderr)
-        self.assert_synced()
-
-    def test_no_answer_isnt_an_empty_folder(self):
-        self.ok("sync")
-        result = self.run_ez("sync", "--full", env={"FAKE_PD_SILENT": "1"})
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("unreadable answer", result.stderr)
-        self.assert_synced()
-
-    def test_a_name_that_looks_like_the_prompt(self):
-        self.drive_put("/my-files/Big/proton-drive> ", "tricky")
-        self.ok("sync", env={"EZPROTON_LIST_WORKERS": "1"})
-        self.assert_synced(**{"proton-drive> ": "tricky"})
-        # The shell isn't trusted after that: its next answer could be about another folder.
-        self.assertEqual(len(self.shells()), 2)
-        self.assertEqual(len(self.calls_of("list")), 1 + 41)
-
-    def test_a_message_from_proton_isnt_an_error(self):
-        self.ok("sync", env={"FAKE_PD_NOTICE": "1"})
-        self.assert_synced()
-        self.ok("sync", "--full", env={"FAKE_PD_NOTICE": "1"})
-        self.assert_synced()
-
-    def test_names_that_are_hard_to_type(self):
-        names = ["it's", 'a "b" c', "back\\slash", " spaces ", "tab\tbed", "$HOME `x` *?", "é 日本 🎉",
-                 "line\nbreak", "car\rriage", "line\u2028separator", "'", '"']
-        for name in names:
-            self.mkfile(f"Big/{name}/in/a.txt", name)
-        self.ok("sync")
-        for name in names:                                  # so the folder is looked up by its name
-            self.mkfile(f"Big/{name}/in/b.txt", name * 2)
-        self.ok("sync")
-        for name in names:
-            self.assertEqual(self.drive_read(f"/my-files/Big/{name}/in/a.txt"), name)
-            self.assertEqual(self.drive_read(f"/my-files/Big/{name}/in/b.txt"), name * 2)
-
-
-# --------------------------------------------------------------------------------------------
-# ezproton-drive, the optional program built on Proton's SDK (issue #23)
-# --------------------------------------------------------------------------------------------
-
-
-class SdkTests(EzTestCase):
-    def setUp(self):
-        super().setUp()
-        self.install_fake("ezproton-drive")
         self.sync("~/Music : /my-files/Music")
         self.mkfile("Music/here", "H")
         self.drive_put("/my-files/Music/dir/there", "T")
@@ -1625,7 +1444,7 @@ class SdkTests(EzTestCase):
         return len(log.read_text().split()) if log.exists() else 0
 
     def fail_again(self):
-        (self.drive_root / "fails.count").unlink(missing_ok=True)
+        (self.drive_root / "breaks.count").unlink(missing_ok=True)
 
     def assert_synced(self):
         self.assertEqual(self.read("Music/dir/there"), "T")
@@ -1635,45 +1454,46 @@ class SdkTests(EzTestCase):
         self.ok("sync")
         self.assert_synced()
         self.assertEqual(self.helpers(), 1)
-        self.assertFalse((self.drive_root / "shells.log").exists())
-        self.assertIn("through ezproton-drive", self.ok("check").stdout)
+        self.assertIn("Proton Drive: logged in", self.ok("check").stdout)
         self.assertIn('$ ezproton-drive upload {"files": ["', self.ok("last", "--log").stdout)
 
-    def test_without_it_proton_drive_is_used(self):
-        (self.tmp / "bin/ezproton-drive").unlink()
-        result = self.ok("check")
-        self.assertIn("through proton-drive", result.stdout)
-        self.assertNotIn("ezproton-drive", result.stdout + result.stderr)
-
-    def test_proton_drive_is_used_when_it_isnt_signed_in(self):
-        result = self.ok("sync", env={"FAKE_EZ_LOGGED_OUT": "/"})
-        self.assertIn("You need to login first", result.stderr)
-        self.assert_synced()
-
-    def test_proton_drive_is_used_when_it_doesnt_start(self):
-        (self.tmp / "bin/ezproton-drive").write_text("#!/nowhere\n")
-        result = self.ok("sync")
-        self.assertIn("ezproton-drive can't be started: No such file", result.stderr)
-        self.assert_synced()
-
-    def test_the_choice_can_be_made_by_hand(self):
-        self.assertIn("through proton-drive", self.ok("check", env={"EZPROTON_DRIVE": "proton-drive"}).stdout)
-        self.assertEqual(self.helpers(), 0)
-        chosen = {"EZPROTON_DRIVE": "ezproton-drive"}
-        self.assertIn("through ezproton-drive", self.ok("check", env=chosen).stdout)
-        result = self.run_ez("sync", env=dict(chosen, FAKE_EZ_LOGGED_OUT="/"))
+    def test_it_must_be_installed_and_signed_in(self):
+        result = self.run_ez("sync", env={"FAKE_LOGGED_OUT": "/"})
         self.assertEqual(result.returncode, 1)
         self.assertIn('Log in with "ezproton-drive login"', result.stderr)
-        result = self.run_ez("sync", env={"EZPROTON_DRIVE": "rclone"})
+        program = self.tmp / "bin/ezproton-drive"
+        program.chmod(0o644)
+        self.assertIn("ezproton-drive can't be started: Permission denied", self.run_ez("sync").stderr)
+        program.unlink()
+        result = self.run_ez("sync")
         self.assertEqual(result.returncode, 1)
-        self.assertIn('EZPROTON_DRIVE is "rclone"', result.stderr)
+        self.assertIn("ezproton-drive isn't installed", result.stderr)
+
+    def test_it_never_outlives_ezproton(self):
+        for signal_name, code in (("TERM", 130), ("KILL", -9)):
+            result = self.run_ez("sync", env={"FAKE_HOOK": signal_on("list", signal_name)})
+            self.assertEqual(result.returncode, code, result.stderr)
+            deadline = time.time() + 10
+            while any(os.path.exists(f"/proc/{pid}") for pid in (self.drive_root / "helpers.log").read_text().split()):
+                self.assertLess(time.time(), deadline, "it's still there")
+                time.sleep(0.05)
+
+    def test_names_that_are_hard_to_pass_on(self):
+        names = ["it's", 'a "b" c', "back\\slash", " spaces ", "tab\tbed", "$HOME `x` *?", "é 日本 🎉",
+                 "line\nbreak", "car\rriage", "line\u2028separator", "'", '"']
+        for content in ("1", "22"):   # the second time, the folder is looked up by its name
+            for name in names:
+                self.mkfile(f"Music/{name}/in/{content}", name)
+            self.ok("sync")
+            for name in names:
+                self.assertEqual(self.drive_read(f"/my-files/Music/{name}/in/{content}"), name)
 
     def test_listing_goes_on_with_a_new_one_when_it_ends(self):
         for how in ("dies", "vanishes", "babbles"):
             with self.subTest(how):
                 self.fail_again()
                 before = self.helpers()
-                self.ok("sync", env={"FAKE_EZ_FAILS": f"list={how}", "EZPROTON_RETRY_DELAY": "0.05"})
+                self.ok("sync", env={"FAKE_BREAKS": f"list={how}", "EZPROTON_RETRY_DELAY": "0.05"})
                 self.assertEqual(self.helpers(), before + 2)
                 self.assert_synced()
 
@@ -1682,8 +1502,9 @@ class SdkTests(EzTestCase):
                          ("babbles", "unreadable answer")):
             with self.subTest(how):
                 self.fail_again()
-                result = self.ok("sync", env={"FAKE_EZ_FAILS": f"info={how}"})
-                self.assertIn(f"ezproton-drive doesn't work: ezproton-drive stopped: {why}", result.stderr)
+                result = self.run_ez("sync", env={"FAKE_BREAKS": f"info={how}"})
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(f"ezproton-drive stopped: {why}", result.stderr)
 
     def test_a_change_it_didnt_finish_is_left_for_the_next_run(self):
         self.ok("sync")
@@ -1694,10 +1515,9 @@ class SdkTests(EzTestCase):
                 change()
                 self.fail_again()
                 self.clear_calls()
-                result = self.run_ez("sync", env={"FAKE_EZ_FAILS": f"{what}=dies"})
+                result = self.run_ez("sync", env={"FAKE_BREAKS": f"{what}=dies"})
                 self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-                self.assertEqual(self.calls_of(what), [])   # not tried again, and not by proton-drive
-                self.assertFalse((self.drive_root / "shells.log").exists())
+                self.assertEqual(self.calls_of(what), [])   # not tried again
                 self.ok("sync")
         self.assertEqual(self.drive_read("/my-files/Music/new"), "N")
         self.assertFalse(self.drive_exists("/my-files/Music/here"))
@@ -1710,7 +1530,7 @@ class SdkTests(EzTestCase):
                          ("dies", "can't create /my-files/New on Drive: ezproton-drive stopped")):
             with self.subTest(how):
                 self.fail_again()
-                result = self.run_ez("sync", env={"FAKE_EZ_FAILS": f"create={how}", "EZPROTON_CALL_TIMEOUT": "4",
+                result = self.run_ez("sync", env={"FAKE_BREAKS": f"create={how}", "EZPROTON_CALL_TIMEOUT": "4",
                                                   "EZPROTON_CANCEL_TIMEOUT": "0.5"})
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(why, result.stdout + result.stderr)
@@ -1720,15 +1540,11 @@ class SdkTests(EzTestCase):
     def test_a_folder_that_someone_else_creates_at_the_same_moment(self):
         self.mkfile("Other/file", "O")
         self.sync("~/Other : /my-files/New/Other")
-        hook = 'case "$2" in create-folder) FAKE_PD_HOOK= proton-drive "$@" >/dev/null;; esac'
-        for program in ("ezproton-drive", "proton-drive"):
-            with self.subTest(program):
-                self.ok("sync", env={"EZPROTON_DRIVE": program, "FAKE_PD_HOOK": hook})
-                self.assertEqual(self.drive_read("/my-files/New/Other/file"), "O")
-                self.sync("~/Other : /my-files/Newer/Other")
+        self.ok("sync", env={"FAKE_BEATEN": "1"})
+        self.assertEqual(self.drive_read("/my-files/New/Other/file"), "O")
 
     def test_a_download_that_cant_be_stopped_is_stopped_the_hard_way(self):
-        self.ok("sync", env={"FAKE_EZ_FAILS": "download=hangs", "EZPROTON_STALL_TIMEOUT": "2",
+        self.ok("sync", env={"FAKE_BREAKS": "download=hangs", "EZPROTON_STALL_TIMEOUT": "2",
                              "EZPROTON_CANCEL_TIMEOUT": "0.5"})
         self.assertEqual(self.helpers(), 2)
         self.assert_synced()
@@ -1747,38 +1563,64 @@ class SdkTests(EzTestCase):
 
 
 class InstallTests(EzTestCase):
-    """install.sh, with stand-ins for systemctl and for everything it downloads."""
+    """install.sh and sdk/build.sh, with stand-ins for systemctl and everything that downloads or builds."""
 
     SYSTEMCTL = """#!/bin/sh
 echo "$*" >>"$HOME/systemctl-calls"
 [ ! -e "$HOME/no-systemd" ]
 """
-    CURL = """#!/bin/sh
-for url; do case "$url" in http*) break;; esac; done
-while [ "$1" != -o ]; do shift; done
-echo "$url" >>"$HOME/downloads"
-cp "$HOME/web/$(basename "$url")" "$2" 2>/dev/null
+    GIT = """#!/bin/sh
+echo "git $*" >>"$HOME/built"
+case "$1" in
+    init) mkdir -p "$3/cli/src" ;;
+    clone) for folder; do :; done; mkdir "$folder"; cp -r "$REPO/ezproton" "$REPO/ezproton.service" "$REPO/sdk" "$folder" ;;
+esac
 """
-    PROTON_DRIVE = "#!/bin/sh\necho 'Proton Drive CLI cli-drive@%s'\n"
+    BUN = """#!/bin/sh
+[ "$1" != --version ] || { echo %s; exit; }
+echo "bun $1" >>"$HOME/built"
+[ ! -e "$HOME/fail-$(basename "$1")" ] || { echo "error: $1 failed" >&2; exit 1; }
+[ "$1" = install ] && mkdir node_modules && exit
+# The SDK's source is in a folder next to this one.
+[ -d ../node_modules/ ] && [ -f src/ezproton/serve.ts ] && mkdir release && cat >release/ezproton-drive <<END && chmod +x release/ezproton-drive
+#!/bin/sh
+echo "\\$1" >>"$HOME/ran"
+case "\\$1" in
+    version) echo "$CLI_APP_VERSION_NAME@$CLI_VERSION js@$JS_VERSION"; [ ! -e "$HOME/broken" ] ;;
+    logout) [ ! -e "$HOME/offline" ] ;;
+esac
+END
+"""
+    CURL = """#!/bin/sh
+echo "curl $*" >>"$HOME/built"
+while [ "$1" != -o ]; do shift; done
+cp "$HOME/bun.zip" "$2" 2>/dev/null
+"""
 
     def setUp(self):
         super().setUp()
-        for name, script in (("systemctl", self.SYSTEMCTL), ("curl", self.CURL), ("uname", "#!/bin/sh\necho x86_64\n")):
-            self.program(self.tmp / "bin" / name, script)
+        self.bun_version = re.search(r"(?m)^bun_version=(\S+)", (HERE.parent / "sdk/build.sh").read_text())[1]
+        for name, script in (("systemctl", self.SYSTEMCTL), ("git", self.GIT), ("bun", self.BUN % self.bun_version),
+                             ("curl", self.CURL)):
+            self.program(name, script)
         self.bin = self.home / ".local/bin"
         self.unit = self.home / ".local/share/systemd/user/ezproton.service"
-        self.web = self.home / "web"
-        self.web.mkdir()
-        self.env["PATH"] = f"{self.bin}:{self.env['PATH']}"
+        (self.tmp / "work").mkdir()
+        self.env.update(TMPDIR=str(self.tmp / "work"), REPO=str(HERE.parent))
 
-    def program(self, path, text):
-        path.unlink(missing_ok=True)
+    def tearDown(self):
+        self.assertEqual(list((self.tmp / "work").iterdir()), [])
+        super().tearDown()
+
+    def program(self, name, text):
+        path = self.tmp / "bin" / name
         path.write_text(text)
         path.chmod(0o755)
 
     def install(self, *args, code=0, piped=False):
         script = HERE.parent / "install.sh"
         (self.home / "systemctl-calls").write_text("")
+        (self.home / "built").write_text("")
         result = subprocess.run(["bash", "-s", "--", *args] if piped else [str(script), *args], env=self.env, cwd=self.tmp,
                                 input=script.read_text() if piped else "", capture_output=True, text=True)
         self.assertEqual(result.returncode, code, result.stdout + result.stderr)
@@ -1788,156 +1630,100 @@ cp "$HOME/web/$(basename "$url")" "$2" 2>/dev/null
         return "--user enable --now ezproton.service" in (self.home / "systemctl-calls").read_text()
 
     def test_the_service_is_installed_and_turned_on(self):
-        out = self.install("--user", "--no-proton-drive")
+        out = self.install("--user")
         self.assertIn("The service is on", out)
+        self.assertIn("ezproton-drive login", out)
         self.assertIn("unofficial", out)
         self.assertTrue(self.turned_on())
         self.assertIn(f"ExecStart={self.bin}/ezproton service\n", self.unit.read_text())
         self.assertEqual((self.bin / "ezproton").read_text(), EZPROTON.read_text())
+        self.assertEqual(sorted(os.listdir(self.bin)), ["ezproton", "ezproton-drive"])
         # An update leaves it as it is now, which may be off.
-        self.install("--user", "--no-proton-drive")
+        self.install("--user")
         self.assertFalse(self.turned_on())
         self.assertIn("--user try-restart ezproton.service", (self.home / "systemctl-calls").read_text())
 
     def test_without_the_service(self):
-        self.install("--user", "--no-proton-drive", "--no-service")
+        self.install("--user", "--no-service")
         self.assertTrue((self.bin / "ezproton").exists())
         self.assertFalse(self.unit.exists())
         self.assertFalse(self.turned_on())
-        self.install("--user", "--no-proton-drive")
+        self.install("--user")
         self.assertTrue(self.turned_on())
 
     def test_without_systemd(self):
         (self.home / "no-systemd").touch()
-        self.assertIn("needs systemd", self.install("--user", "--no-proton-drive"))
+        self.assertIn("needs systemd", self.install("--user"))
         self.assertTrue((self.bin / "ezproton").exists())
 
     def test_uninstalling(self):
-        self.install("--user", "--no-proton-drive")
+        self.install("--user")
+        (self.home / "ran").unlink()
         self.assertIn("Removed", self.install("--user", "--uninstall"))
         self.assertIn("--user disable --now ezproton.service", (self.home / "systemctl-calls").read_text())
-        self.assertFalse(self.unit.exists() or (self.bin / "ezproton").exists())
+        self.assertEqual((self.unit.exists(), os.listdir(self.bin)), (False, []))
+        self.assertEqual(self.read("ran"), "logout\n")
         self.assertIn("isn't installed", self.install("--user", "--uninstall"))
-
-    def test_without_a_clone(self):
-        for name in ("ezproton", "ezproton.service"):
-            shutil.copy(HERE.parent / name, self.web)
-        self.install("--user", "--no-proton-drive", piped=True)
-        self.assertTrue(self.turned_on())
-        (self.web / "ezproton").write_text("<html>")
-        self.assertIn("not a valid Python file", self.install("--user", "--no-proton-drive", piped=True, code=1))
-        self.assertEqual((self.bin / "ezproton").read_text(), EZPROTON.read_text())
-
-    def offer(self, version, sha512=None, category="Stable"):
-        """Have Proton's list of releases offer this one."""
-        program = self.PROTON_DRIVE % version
-        (self.web / "proton-drive").write_text(program)
-        release = {"CategoryName": category, "Version": version, "Files": [
-            {"Platform": platform, "Url": "https://proton.me/download/drive/cli/x/proton-drive",
-             "Sha512CheckSum": sha512 or hashlib.sha512(program.encode()).hexdigest()}
-            for platform in ("linux/x64", "linux/x64-musl")]}
-        (self.web / "version.json").write_text(json.dumps({"Releases": [release]}))
-
-    def test_proton_drive_is_installed_and_updated(self):
-        self.program(self.tmp / "bin/proton-drive", self.PROTON_DRIVE % "0.1.0")
-        self.offer("5.0.0")
-        self.assertIn("Installed proton-drive 5.0.0", self.install("--user", "--no-service"))
-        self.assertIn("5.0.0 is already installed", self.install("--user", "--no-service"))
-        self.offer("5.10.0")
-        self.assertIn("Installed proton-drive 5.10.0", self.install("--user", "--no-service"))
-        self.assertIn("5.10.0", (self.bin / "proton-drive").read_text())
-
-    def test_a_proton_drive_with_the_wrong_checksum_is_refused(self):
-        self.program(self.tmp / "bin/proton-drive", self.PROTON_DRIVE % "0.1.0")
-        self.offer("5.0.0", sha512="0" * 128)
-        out = self.install("--user", "--no-service")
-        self.assertEqual(out.count("failed its SHA-512 check"), 2)   # the pinned one is a stand-in too
-        self.assertIn("keeping 0.1.0", out)
-        self.assertFalse((self.bin / "proton-drive").exists())
-
-    def test_wrong_options(self):
-        self.assertIn("unknown option: --usr", self.install("--usr", code=1))
-        self.assertIn("--no-service", self.install("--help"))
-
-
-class SdkInstallTests(EzTestCase):
-    """sdk/install.sh, with stand-ins for git and bun."""
-
-    GIT = """#!/bin/sh
-echo "git $*" >>"$HOME/built"
-case "$1" in init) mkdir -p "$3/cli/src";; esac
-"""
-    BUN = """#!/bin/sh
-echo "bun $* as $CLI_APP_VERSION_NAME@$CLI_VERSION" >>"$HOME/built"
-[ "$1" != "$BUN_FAILS" ] || { echo "error: $1 failed" >&2; exit 1; }
-[ "$1" = install ] && mkdir node_modules && exit
-# The SDK's source is in a folder next to this one.
-[ -d ../node_modules/ ] && [ -f src/ezproton/serve.ts ] && mkdir release && cp "$HOME/program" "release/$(basename "$2" .ts)"
-"""
-    PROGRAM = """#!/bin/sh
-echo "$1" >>"$HOME/ran"
-[ "$1" != "$PROGRAM_FAILS" ]
-"""
-
-    def setUp(self):
-        super().setUp()
-        for name, script in (("bin/git", self.GIT), ("bin/bun", self.BUN), ("home/program", self.PROGRAM)):
-            path = self.tmp / name
-            path.write_text(script)
-            path.chmod(0o755)
-        (self.tmp / "work").mkdir()
-        self.env["TMPDIR"] = str(self.tmp / "work")
-        self.env["XDG_BIN_HOME"] = str(self.home / "my bin")
-        self.installed = self.home / "my bin/ezproton-drive"
-
-    def install(self, *args, **env):
-        result = subprocess.run([str(HERE.parent / "sdk/install.sh"), *args], env=dict(self.env, **env),
-                                capture_output=True, text=True)
-        self.assertEqual(list((self.tmp / "work").iterdir()), [])
-        return result
-
-    def test_install_update_and_uninstall(self):
-        for _ in range(2):
-            result = self.install("--user")
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn("ezproton-drive login", result.stdout)
-            self.assertEqual(self.installed.read_text(), self.PROGRAM)
-            self.assertEqual(os.listdir(self.installed.parent), ["ezproton-drive"])
-        version = re.search(r'(?m)^VERSION = "(.*)"$', EZPROTON.read_text())[1]
-        built = self.read("built")
-        self.assertIn(f"as external-drive-ezproton@{version}-beta\n", built)
-        self.assertRegex(built, r"fetch -q --depth 1 https://github.com/ProtonDriveApps/sdk [0-9a-f]{40}\n")
-        self.assertIn(f"apply {HERE.parent}/sdk/proton.patch\n", built)
-
-        result = self.install("--uninstall", "--user")
-        self.assertEqual((result.returncode, result.stderr), (0, ""))
-        self.assertFalse(self.installed.exists())
-        self.assertEqual(self.read("ran").split(), ["version", "version", "logout"])
-        result = self.install("--uninstall", "--user")
-        self.assertEqual(result.returncode, 0)
-        self.assertIn("isn't installed", result.stdout)
 
     def test_uninstalling_offline_says_that_the_session_stays(self):
         self.install("--user")
-        result = self.install("--uninstall", "--user", PROGRAM_FAILS="logout")
-        self.assertEqual(result.returncode, 0)
-        self.assertIn("Couldn't sign out", result.stderr)
-        self.assertFalse(self.installed.exists())
+        (self.home / "offline").touch()
+        self.assertIn("Couldn't sign out", self.install("--user", "--uninstall"))
+        self.assertEqual(os.listdir(self.bin), [])
+
+    def test_without_a_clone(self):
+        self.install("--user", piped=True)
+        self.assertIn("--branch main https://github.com/RubyDevil/ezproton ", self.read("built"))
+        self.assertTrue(self.turned_on())
+        self.assertEqual((self.bin / "ezproton").read_text(), EZPROTON.read_text())
+
+    def test_ezproton_drive_is_built_when_it_changed(self):
+        self.install("--user")
+        built = self.read("built")
+        self.assertRegex(built, r"fetch -q --depth 1 https://github.com/ProtonDriveApps/sdk [0-9a-f]{40}\n")
+        self.assertIn(f"apply {HERE.parent}/sdk/proton.patch\n", built)
+        self.assertNotIn("curl", built)   # Bun is already there
+        says = subprocess.run([str(self.bin / "ezproton-drive"), "version"], env=self.env, capture_output=True, text=True).stdout
+        self.assertRegex(says, rf"^external-drive-ezproton@{re.escape(load_ezproton().VERSION)}-stable\+[0-9a-f]{{8}} js@[0-9.]+\n$")
+        self.install("--user")
+        self.assertEqual(self.read("built"), "")
+        (self.bin / "ezproton-drive").write_text("#!/bin/sh\necho another version\n")
+        self.install("--user")
+        self.assertIn("bun install", self.read("built"))
 
     def test_a_failed_build_changes_nothing(self):
+        for step in ("fail-install", "fail-build-cli.mjs", "broken"):
+            (self.home / step).touch()
+            self.assertIn("The build failed.\nNothing was installed.", self.install("--user", code=1))
+            (self.home / step).unlink()
+        self.assertFalse(self.bin.exists())
+
+    def test_bun_is_downloaded_and_checked(self):
+        self.program("bun", "#!/bin/sh\necho 1.0.0\n")
+        self.program("uname", "#!/bin/sh\necho aarch64\n")
+        self.assertIn("Couldn't download Bun", self.install("--user", code=1))
+        self.assertIn(f"/bun-v{self.bun_version}/bun-linux-aarch64", self.read("built"))
+        (self.home / "bun.zip").write_text("something else")
+        self.assertIn("failed its SHA-256 check", self.install("--user", code=1))
+        self.assertFalse(self.bin.exists())
+        # As if the right one was downloaded.
+        for platform in ("aarch64", "aarch64-musl"):
+            with zipfile.ZipFile(self.home / "bun.zip", "a" if platform != "aarch64" else "w") as archive:
+                archive.writestr(f"bun-linux-{platform}/bun", self.BUN % self.bun_version)
+        self.program("sha256sum", '#!/bin/sh\ncat >/dev/null\n[ "$1" = -c ] || echo 0123456789\n')
         self.install("--user")
-        self.installed.write_text("the old one")
-        for step in ("install", "scripts/build-cli.mjs"):
-            result = self.install("--user", BUN_FAILS=step)
-            self.assertEqual(result.returncode, 1)
-            self.assertEqual(result.stderr, f"error: {step} failed\nThe build failed; nothing was installed.\n")
-        self.assertNotEqual(self.install("--user", PROGRAM_FAILS="version").returncode, 0)
-        self.assertEqual(self.installed.read_text(), "the old one")
+        self.assertTrue((self.bin / "ezproton-drive").exists())
+        self.program("uname", "#!/bin/sh\necho riscv64\n")
+        (self.bin / "ezproton-drive").unlink()
+        self.assertIn("can't be built for riscv64", self.install("--user", code=1))
 
     def test_options(self):
-        self.assertIn("sdk/install.sh --user", self.install("--help").stdout)
-        result = self.install("--usr")
-        self.assertEqual((result.returncode, result.stderr), (1, "sdk/install.sh: unknown option: --usr\n"))
+        self.assertIn("unknown option: --usr", self.install("--usr", code=1))
+        self.assertIn("--no-service", self.install("--help"))
+        for args in ((), ("--help",)):
+            result = subprocess.run([str(HERE.parent / "sdk/build.sh"), *args], env=self.env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("sdk/build.sh FILE", result.stderr)
 
 
 # --------------------------------------------------------------------------------------------
@@ -1956,7 +1742,7 @@ class RefusalTests(EzTestCase):
     def test_what_drive_refuses_to_trash_isnt_counted_as_trashed(self):
         for name in "abc":
             (self.home / f"Music/{name}.mp3").unlink()
-        result = self.run_ez("sync", env={"FAKE_PD_REFUSES": "b.mp3"})
+        result = self.run_ez("sync", env={"FAKE_REFUSES": "b.mp3"})
         self.assertEqual(result.returncode, 2, result.stdout)
         self.assertIn("b.mp3", result.stdout + result.stderr)
         self.assertEqual(sorted(self.drive_trash_names()), ["a.mp3", "c.mp3"])
@@ -1971,32 +1757,6 @@ class RefusalTests(EzTestCase):
         result = self.run_ez("undo", "--yes")
         self.assertEqual(result.returncode, 2, result.stdout)
         self.assertIn("already exists", result.stdout + result.stderr)
-
-
-# --------------------------------------------------------------------------------------------
-# A locked proton-drive cache (issue #11)
-# --------------------------------------------------------------------------------------------
-
-
-class LockedCacheTests(EzTestCase):
-    def setUp(self):
-        super().setUp()
-        self.sync("~/Documents : /my-files/Documents", "~/Music : /my-files/Music")
-        self.mkfile("Documents/a.txt", "A")
-        (self.home / "Music").mkdir()
-        self.drive_put("/my-files/Music/album/song.mp3", "S")
-
-    def test_a_locked_cache_is_retried_for_any_command(self):
-        env = {"FAKE_PD_LOCKED": "3", "EZPROTON_RETRY_DELAY": "0.05"}
-        self.ok("sync", env=env)
-        self.assertEqual(self.drive_read("/my-files/Documents/a.txt"), "A")
-        self.assertEqual(self.read("Music/album/song.mp3"), "S")
-
-    def test_errors_show_the_meaningful_line(self):
-        result = self.run_ez("sync", env={"FAKE_PD_LOCKED": "100000", "EZPROTON_RETRY_DELAY": "0.01"})
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("database is locked", result.stderr)
-        self.assertNotIn("=====", result.stderr)
 
 
 # --------------------------------------------------------------------------------------------
@@ -2062,20 +1822,19 @@ class PlanningFailureTests(EzTestCase):
         self.drive_put("/my-files/Music/album/song.mp3", "S")
 
     def test_a_failure_while_listing_is_logged_and_the_log_named(self):
-        result = self.run_ez("sync", env={"FAKE_PD_LIST_FAIL_AFTER": "0"})
+        result = self.run_ez("sync", env={"FAKE_LIST_FAIL_AFTER": "0"})
         self.assertEqual(result.returncode, 1)
         self.assertIn("sync.log", result.stderr)
         self.assertIn("Internal server error", (self.state / "sync.log").read_text())
 
-    def test_the_real_message_is_quoted_not_error_details(self):
-        result = self.run_ez("sync", env={"FAKE_PD_FLAKY": "1000", "EZPROTON_RETRY_DELAY": "0.01"})
+    def test_the_real_message_is_quoted(self):
+        result = self.run_ez("sync", env={"FAKE_FLAKY": "1000", "EZPROTON_RETRY_DELAY": "0.01"})
         self.assertEqual(result.returncode, 1)
         self.assertIn("socket connection was closed unexpectedly", result.stderr)
         self.assertIn("ECONNRESET", result.stderr)
-        self.assertNotIn("Error details:", result.stderr)
 
     def test_an_unfamiliar_listing_error_is_retried(self):
-        self.ok("sync", env={"FAKE_PD_FLAKY": "2", "EZPROTON_RETRY_DELAY": "0.01"})
+        self.ok("sync", env={"FAKE_FLAKY": "2", "EZPROTON_RETRY_DELAY": "0.01"})
         self.assertEqual(self.read("Music/album/song.mp3"), "S")
 
 
@@ -2122,7 +1881,7 @@ class ReadOnlyTests(EzTestCase):
         # After the 3 listings of planning, Drive listings come back malformed, so the run fails
         # in a way ezproton can't plan for, partway through.
         (self.home / "Music/locked").chmod(0o755)
-        result = self.run_ez("sync", env={"FAKE_PD_MALFORMED_AFTER": "3"})
+        result = self.run_ez("sync", env={"FAKE_MALFORMED_AFTER": "3"})
         self.assertEqual(result.returncode, 1)
         self.assertNotIn("Traceback", result.stderr)
         self.assertIn("sync.log", result.stderr)
@@ -2145,30 +1904,30 @@ class DownloadTests(EzTestCase):
             self.drive_put(f"/my-files/Music/album{n}/other.mp3", f"o{n}")
 
     def peak(self):
-        path = self.drive_root / "download-peak.count"
+        path = self.drive_root / "downloading.peak"
         return int(path.read_text()) if path.exists() else 0
 
     def test_several_folders_download_at_once(self):
-        self.ok("sync", env={"FAKE_PD_DOWNLOAD_DELAY": "0.5"})
+        self.ok("sync", env={"FAKE_DOWNLOAD_DELAY": "0.5"})
         self.assertGreaterEqual(self.peak(), 3)
         for n in range(8):
             self.assertEqual(self.read(f"Music/album{n}/song.mp3"), f"s{n}")
 
     def test_a_stalled_download_is_stopped_and_retried(self):
         started = time.time()
-        self.ok("sync", env={"FAKE_PD_DOWNLOAD_HANG": "2", "EZPROTON_STALL_TIMEOUT": "1"})
+        self.ok("sync", env={"FAKE_DOWNLOAD_HANG": "2", "EZPROTON_STALL_TIMEOUT": "1"})
         self.assertLess(time.time() - started, 30)
         for n in range(8):
             self.assertEqual(self.read(f"Music/album{n}/other.mp3"), f"o{n}")
 
     def test_a_download_that_keeps_stalling_is_reported(self):
-        result = self.run_ez("sync", env={"FAKE_PD_DOWNLOAD_HANG": "1000", "EZPROTON_STALL_TIMEOUT": "1"})
+        result = self.run_ez("sync", env={"FAKE_DOWNLOAD_HANG": "1000", "EZPROTON_STALL_TIMEOUT": "1"})
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertIn("stalled", result.stdout)
 
     def test_progress_moves_while_a_big_file_arrives(self):
         self.drive_put("/my-files/Music/big/film.mkv", "x" * (2 * 1024 * 1024))
-        code, out = self.run_tty("sync", env={"COLUMNS": "140", "FAKE_PD_CHUNK_DELAY": "0.6"})
+        code, out = self.run_tty("sync", env={"COLUMNS": "140", "FAKE_CHUNK_DELAY": "0.6"})
         self.assertEqual(code, 0, out)
         self.assertRegex(out, r"Downloading.*\b(0\.[5-9]|1\.[0-9]) MiB / 2\.0 MiB")
 
@@ -2183,20 +1942,9 @@ class BadListingTests(EzTestCase):
         self.mkfile("Music/b", "2")
         self.ok("sync")
 
-    @only_through_cli
-    def test_an_unreadable_listing_is_tried_again_and_kept_in_the_log(self):
-        (self.home / "break-listings").write_text("1")
-        self.ok("sync")
-        self.assertIn("since it couldn't be read", (self.state / "sync.log").read_text())
-        (self.home / "break-listings").write_text("99")
-        result = self.run_ez("sync")
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("unreadable answer", result.stderr)
-        self.assertEqual((self.read("Music/a/one"), self.read("Music/b")), ("1", "2"))
-
     def test_something_left_out_of_a_listing_is_not_trashed_here(self):
         for name in ("a", "b"):
-            result = self.run_ez("sync", env={"FAKE_PD_LIST_OMITS": name})
+            result = self.run_ez("sync", env={"FAKE_LIST_OMITS": name})
             self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
             self.assertIn("still on Drive", result.stdout)
             self.assertEqual((self.read("Music/a/one"), self.read("Music/b")), ("1", "2"))
@@ -2207,13 +1955,6 @@ class BadListingTests(EzTestCase):
 class FollowTests(EzTestCase):
     """Any run can be followed from outside, also while one big upload is under way."""
 
-    SS = """#!/bin/sh
-# "ss", as far as ezproton reads it: a connection that has sent more each time, and someone else's.
-n=$(( $(cat "$HOME/ss-calls" 2>/dev/null || echo 0) + 1 )); echo $n >"$HOME/ss-calls"
-echo "ESTAB 0 0 10.0.0.1:5$((n / 3)) 1.2.3.4:443 users:((\\"proton-drive\\",pid=$(cat "$HOME/upload-pid"),fd=9)) bbr bytes_acked:$((n * 1000)) x"
-echo "ESTAB 0 0 10.0.0.1:99 1.2.3.4:443 users:((\\"other\\",pid=1,fd=9)) bbr bytes_acked:99999999 x"
-"""
-
     def progress(self):
         try:
             return json.loads((self.state / "progress.json").read_text())
@@ -2221,10 +1962,7 @@ echo "ESTAB 0 0 10.0.0.1:99 1.2.3.4:443 users:((\\"other\\",pid=1,fd=9)) bbr byt
             return {}
 
     def follow(self, what):
-        fake = self.tmp / "bin" / "ss"
-        fake.write_text(self.SS)
-        fake.chmod(0o755)
-        env = dict(self.env, FAKE_PD_UPLOAD_WAIT="4", EZPROTON_SENT_EVERY="0.3")
+        env = dict(self.env, FAKE_UPLOAD_WAIT="4")
         process = subprocess.Popen([str(EZPROTON), what], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         seen, status = [], None
         while process.poll() is None:
@@ -2284,7 +2022,7 @@ class TimeLeftTests(unittest.TestCase):
 
 
 class OddNameTests(EzTestCase):
-    """proton-drive reads the local paths it uploads as patterns."""
+    """Names with characters that mean something to a shell, or on other systems."""
 
     NAMES = ("a[1].txt", "a1.txt", "b{c,d}.txt", "bc.txt", "s*r.txt", "star.txt", "q?.txt", "qq.txt", "back\\s.txt",
              "!bang", "(p|q)", "@(a)", "-dash", "[", "]", "**", "é[ö]", "a^b[^c]")
@@ -2318,21 +2056,7 @@ class OddNameTests(EzTestCase):
         self.assertEqual(self.drive_revisions("/my-files/Music/qq"), 1)
         self.assertEqual(self.drive_read("/my-files/Music/q?"), "22")
 
-    @only_through_cli
-    def test_a_name_that_cannot_be_told_apart_is_reported_and_the_rest_goes_on(self):
-        self.sync("~/Music : /my-files/Music")
-        self.mkfile("Music/keep", "K")
-        self.ok("sync")
-        for name in ("x{1", "x-1", "other"):
-            self.mkfile(f"Music/{name}", name)
-        result = self.run_ez("sync")
-        self.assertEqual(result.returncode, 2)
-        self.assertIn("x{1", result.stdout)
-        self.assertEqual(self.drive_read("/my-files/Music/other"), "other")
-        self.assertEqual(self.drive_read("/my-files/Music/x-1"), "x-1")
-        self.assertFalse(self.drive_exists("/my-files/Music/x{1"))
-
-    def test_names_proton_drive_changes_arrive_unchanged(self):
+    def test_such_names_on_drive_arrive_unchanged(self):
         self.sync("~/Music : /my-files/Music")
         self.mkfile("Music/first", "F")
         self.ok("sync")
@@ -2345,16 +2069,6 @@ class OddNameTests(EzTestCase):
                 for p in (self.home / "Music").rglob("*") if p.is_file()}
         self.assertEqual(here, {"first": "F", **files})
         self.assertIn("nothing to do", self.ok("preview").stdout)
-
-    def test_folders_without_such_names_still_arrive_in_one_download(self):
-        self.sync("~/Music : /my-files/Music")
-        self.mkfile("Music/first", "F")
-        self.ok("sync")
-        for name in ("new/a", "new/b", "odd:/in/a", "odd:/in/b"):
-            self.drive_put(f"/my-files/Music/{name}", name)
-        self.ok("sync")
-        self.assertEqual(self.read("Music/odd:/in/b"), "odd:/in/b")
-        self.assertEqual(len(self.calls_of("download")), 2)
 
     def test_a_pair_with_brackets_in_its_name(self):
         self.sync("~/Docs [2026] : /my-files/Docs [2026]")
@@ -2371,7 +2085,7 @@ class UploadCheckTests(EzTestCase):
         self.mkfile("Music/a.txt", "v1")
         self.ok("sync")
         self.mkfile("Music/a.txt", "version two")
-        self.assertEqual(self.run_ez("sync", env={"FAKE_PD_FAIL": "a.txt"}).returncode, 2)
+        self.assertEqual(self.run_ez("sync", env={"FAKE_FAIL": "a.txt"}).returncode, 2)
         self.ok("sync")
         self.assertEqual(self.drive_read("/my-files/Music/a.txt"), "version two")
 
@@ -2386,33 +2100,6 @@ class UploadCheckTests(EzTestCase):
         self.clear_calls()
         self.ok("sync")
         self.assertEqual(self.calls_of("upload"), [])
-
-
-# --------------------------------------------------------------------------------------------
-# Thumbnails that can't be made (issue #17)
-# --------------------------------------------------------------------------------------------
-
-
-class ThumbnailTests(EzTestCase):
-    def test_sync_uploads_files_proton_cant_make_a_thumbnail_for(self):
-        self.sync("~/Pics : /my-files/Pics")
-        self.mkfile("Pics/real.jpg", "jpg")
-        self.mkfile("Pics/odd.png", "not really a png")
-        self.mkfile("Pics/sub/odd2.png", "nope")
-        self.drive_put("/my-files/Pics/placeholder.txt", "p")
-        result = self.run_ez("sync", env={"FAKE_PD_THUMB_FAIL": "*.png"})
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.drive_read("/my-files/Pics/odd.png"), "not really a png")
-        self.assertEqual(self.drive_read("/my-files/Pics/sub/odd2.png"), "nope")
-
-    @only_through_cli
-    def test_other_files_keep_their_thumbnails(self):
-        self.sync("~/Pics : /my-files/Pics")
-        self.mkfile("Pics/fine.jpg", "j")
-        self.ok("sync")
-        uploads = self.calls_of("upload")
-        self.assertTrue(uploads)
-        self.assertFalse(any("--skip-thumbnails" in call for call in uploads))
 
 
 # --------------------------------------------------------------------------------------------
@@ -2461,7 +2148,7 @@ class SkippedSummaryTests(EzTestCase):
         for n in range(20):
             self.mkfile(f"Documents/f{n:02}.bad", "x")
         self.mkfile("Documents/good.txt", "g")
-        result = self.run_ez("sync", env={"FAKE_PD_FAIL": "*.bad"})
+        result = self.run_ez("sync", env={"FAKE_FAIL": "*.bad"})
         self.assertEqual(result.returncode, 2)
         self.assertLess(len(result.stdout.splitlines()), 12, result.stdout)
         self.assertRegex(result.stdout, r"20 files .*upload failed")
@@ -2710,7 +2397,7 @@ class SyncMoveTests(MoveTestCase):
         os.rename(self.home / "Music/old", self.home / "Music/new")
         self.mkfile("Music/new/3.mp3", "3")
         self.clear_calls()
-        result = self.run_ez("sync", env={"FAKE_PD_MOVE_FAIL": "1"})
+        result = self.run_ez("sync", env={"FAKE_MOVE_FAIL": "1"})
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertIn("new", result.stdout)
         self.assertEqual(self.calls_of("upload"), [])
@@ -2792,7 +2479,7 @@ class SyncMoveTests(MoveTestCase):
         self.ok("sync")
         os.rename(self.home / "Music/old", self.home / "Music/new")
         self.drive_move(f"{self.remote}/x.mp3", self.remote, "y.mp3")
-        result = self.run_ez("sync", env={"FAKE_PD_HOOK": signal_on("rename", "TERM")})
+        result = self.run_ez("sync", env={"FAKE_HOOK": signal_on("rename", "TERM")})
         self.assertEqual(result.returncode, 130, result.stdout + result.stderr)
         self.clear_calls()
         self.ok("sync")
@@ -2879,7 +2566,7 @@ class UndoLaterTests(MoveTestCase):
     def test_an_upload_that_drive_wont_trash(self):
         self.mkfile("Music/a", "A")
         self.ok("sync")
-        self.undo("/my-files/Music/a on Drive couldn't be moved to the trash", FAKE_PD_REFUSES="a")
+        self.undo("/my-files/Music/a on Drive couldn't be moved to the trash", FAKE_REFUSES="a")
 
     def test_folders_made_by_the_sync(self):
         """They go again if they're empty by then."""
@@ -2899,7 +2586,7 @@ class UndoLaterTests(MoveTestCase):
                 (self.home / "Music/a").unlink()
                 self.ok("sync")
                 with self.drive() as d:
-                    node = d.resolve_trash("/trash/a")
+                    node = next(n for n in d.trashed_top() if n["name"] == "a")
                     if restored:
                         node.update(trashed=None, trash_seq=None)
                     else:
@@ -3001,7 +2688,7 @@ class UndoLaterTests(MoveTestCase):
         for fails, left in (("move", "on Drive couldn't be moved back: "), ("rename", "couldn't get its old name song back: ")):
             with self.subTest(fails=fails):
                 self.moved_on_drive()
-                self.undo(left, FAKE_PD_MOVE_FAIL=fails)
+                self.undo(left, FAKE_MOVE_FAIL=fails)
                 self.assertEqual(self.read("Music/b/tune"), "S")
             self.tearDown()
             self.setUp()
@@ -3057,14 +2744,14 @@ class MeanwhileTests(MeanwhileTestCase):
 
     CHANGED = "changed during the run; left for next time"
 
-    def sync_while(self, change, *said, when="create-folder"):
+    def sync_while(self, change, *said, when="create"):
         """Sync, with a shell command run as soon as Drive is asked for `when`. Returns the files here
         afterwards. Then it syncs again, which has to settle everything."""
-        if when == "create-folder":   # this folder is made first
+        if when == "create":   # this folder is made first
             (self.home / "Music/first").mkdir()
             os.symlink("nowhere", self.home / "Music/first/link")
         result = self.run_ez("sync", env={
-            "FAKE_PD_HOOK": f'cd "{self.home}/Music"; case " $* " in *" {when} "*) {change};; esac'})
+            "FAKE_HOOK": f'cd "{self.home}/Music"; case " $* " in *" {when} "*) {change};; esac'})
         self.assertEqual(result.returncode, 2 if said else 0, result.stdout + result.stderr)
         for text in said:
             self.assertIn(text, result.stdout)
@@ -3143,9 +2830,9 @@ class MeanwhileTests(MeanwhileTestCase):
                 self.ok("sync")
                 os.rename(self.home / "Music/a", self.home / "Music/b/new name")
                 for fails in ("move", "rename"):
-                    result = self.run_ez("sync", env={"FAKE_PD_MOVE_FAIL": fails})
+                    result = self.run_ez("sync", env={"FAKE_MOVE_FAIL": fails})
                     self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-                    self.assertIn("not moved on Drive: Error: simulated", result.stdout)
+                    self.assertIn("not moved on Drive: simulated", result.stdout)
                     self.assertEqual(self.there()["a"], "a")
                 self.ok("sync")
                 self.assertEqual(self.there(), self.here())
@@ -3158,7 +2845,7 @@ class MeanwhileTests(MeanwhileTestCase):
         self.ok("sync")
         os.rename(self.home / "Music/b", self.home / "Music/B")
         os.rename(self.home / "Music/B/sub/x", self.home / "Music/B/sub/y")
-        self.assertIn("a move it depends on failed", self.run_ez("sync", env={"FAKE_PD_MOVE_FAIL": "1"}).stdout)
+        self.assertIn("a move it depends on failed", self.run_ez("sync", env={"FAKE_MOVE_FAIL": "1"}).stdout)
         self.ok("sync")
         self.assertEqual(self.there(), {"a": "a", "B/c": "b/c", "B/sub/y": "X"})
 
@@ -4106,7 +3793,7 @@ class OffloadTests(RuleTestCase):
 
     def test_a_file_whose_upload_fails_stays(self):
         self.mkfile("School/Old/new.txt", "NEW")
-        result = self.run_ez("offload", "School/Old", "--now", env={"FAKE_PD_FAIL": "new.txt"})
+        result = self.run_ez("offload", "School/Old", "--now", env={"FAKE_FAIL": "new.txt"})
         self.assertEqual(result.returncode, 2)
         self.assertEqual(self.read("School/Old/new.txt"), "NEW")
 
@@ -4265,11 +3952,11 @@ class OffloadTests(RuleTestCase):
 
     def test_a_file_deleted_on_drive_just_before_stays(self):
         # The Drive copy goes away after planning: the hook trashes it on the second listing of Old.
-        hook = (f'[ "$2" = list ] || exit 0; n=$(cat "{self.tmp}/n" 2>/dev/null || echo 0); n=$((n+1)); echo $n >"{self.tmp}/n"; '
+        hook = (f'[ "$1" = list ] || exit 0; n=$(cat "{self.tmp}/n" 2>/dev/null || echo 0); n=$((n+1)); echo $n >"{self.tmp}/n"; '
                 f'[ $n = 4 ] && {sys.executable} - <<"END"\nimport sys; sys.path.insert(0, "{HERE}")\n'
                 f'from test_ezproton import FakeDrive\nwith FakeDrive("{self.drive_root}") as d:\n'
                 f'    d.trash(d.resolve_live("{self.remote}/Old/a.txt"))\nEND\ntrue')
-        result = self.run_ez("offload", "School/Old/a.txt", "--now", env={"FAKE_PD_HOOK": hook.replace("= 4", "= 3")})
+        result = self.run_ez("offload", "School/Old/a.txt", "--now", env={"FAKE_HOOK": hook.replace("= 4", "= 3")})
         self.assertEqual(self.read("School/Old/a.txt"), "AAA", result.stdout + result.stderr)
         self.assertEqual(result.returncode, 2)
 
@@ -4838,7 +4525,7 @@ fi
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         self.wait(lambda: progress().get("step") == step, step)
         if step == "Uploading":
-            self.wait(lambda: (self.home / "upload-pid").exists(), "the upload to start")
+            self.wait(lambda: (self.drive_root / "upload-started").exists(), "the upload to start")
         started = time.time()
         self.ok("pause")
         self.wait(lambda: self.service_state()["state"] == "paused", "the pause")
@@ -4848,16 +4535,14 @@ fi
         for n in range(20):
             self.drive_put(f"/my-files/School/many/{n}/f", "x")
         # All of it would take over 20 s.
-        self.assertLess(self.pause_during("Listing Drive", FAKE_PD_LIST_DELAY="1", EZPROTON_LIST_WORKERS="1"), 8)
+        self.assertLess(self.pause_during("Listing Drive", FAKE_LIST_DELAY="1", EZPROTON_LIST_WORKERS="1"), 8)
         self.assertFalse((self.home / "School/many").exists())
 
     def test_a_pause_stops_an_upload(self):
         self.mkfile("School/big", "B" * 1000)
         self.mkfile("School/a/big", "C" * 1000)
-        self.assertLess(self.pause_during("Uploading", FAKE_PD_UPLOAD_WAIT="60", EZPROTON_SENT_EVERY="0.3"), 10)
-        pid = int((self.home / "upload-pid").read_text())
-        with self.assertRaises(ProcessLookupError):
-            os.kill(pid, 0)
+        self.assertLess(self.pause_during("Uploading", FAKE_UPLOAD_WAIT="60"), 10)
+        self.assertIn("upload", (self.drive_root / "cancelled.log").read_text())
         self.assertFalse(self.drive_exists("/my-files/School/big"))
         self.stop()
         self.ok("resume")
@@ -4905,7 +4590,7 @@ fi
         self.start()
         self.assertEqual(self.service_state()["state"], "idle")
         self.stop()
-        self.env["FAKE_PD_FAIL"] = "bad"
+        self.env["FAKE_FAIL"] = "bad"
         self.mkfile("School/bad", "B")
         self.start()
         self.wait(lambda: self.service_state()["state"] == "attention", "the warning")
@@ -4981,7 +4666,7 @@ fi
         self.ok("offload", "School/Old", "--now")
         self.ok("sync")
         self.service = subprocess.Popen([sys.executable, str(EZPROTON), "service"],
-                                        env=dict(self.env, FAKE_PD_LIST_DELAY="2", EZPROTON_LIST_WORKERS="1"),
+                                        env=dict(self.env, FAKE_LIST_DELAY="2", EZPROTON_LIST_WORKERS="1"),
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         self.wait(lambda: json.loads((self.state / "progress.json").read_text()).get("step"), "the check to start")
         self.ok("restore", "School/Old")
@@ -4992,7 +4677,7 @@ fi
         self.start()
         self.assertIn("already running", self.run_ez("service").stderr)
         self.stop()
-        self.service = subprocess.Popen([sys.executable, str(EZPROTON), "service"], env=dict(self.env, FAKE_PD_OFFLINE="1"),
+        self.service = subprocess.Popen([sys.executable, str(EZPROTON), "service"], env=dict(self.env, FAKE_OFFLINE="1"),
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         self.wait(lambda: self.service_state()["state"] == "attention", "the problem to show")
         self.clear_calls()
@@ -5010,12 +4695,11 @@ class UnitTests(unittest.TestCase):
 
 
 class DriveReportsTests(ServiceTestCase):
-    """The service with ezproton-drive, which tells it what changed on Drive (issue #24)."""
+    """ezproton-drive tells the service what changed on Drive (issue #24)."""
 
     def setUp(self):
         super().setUp()
-        self.install_fake("ezproton-drive")
-        self.env.update(EZPROTON_SETTLE="0.2", EZPROTON_ASK_EVERY="0.3", FAKE_EZ_FORGETS=str(self.tmp / "forget"))
+        self.env.update(EZPROTON_SETTLE="0.2", EZPROTON_ASK_EVERY="0.3", FAKE_FORGETS=str(self.tmp / "forget"))
         for name in ("a/f", "a/g", "b/sub/deep", "c/other"):
             self.mkfile(f"School/{name}", name)
         self.ok("sync")
@@ -5266,12 +4950,16 @@ class DriveReportsTests(ServiceTestCase):
         self.assertEqual(self.calls(), [])
 
     def test_signing_in_later_is_noticed(self):
-        self.env["FAKE_EZ_LOGGED_OUT"] = str(self.tmp / "signed-out")
+        self.env["FAKE_LOGGED_OUT"] = str(self.tmp / "signed-out")
         (self.tmp / "signed-out").touch()
-        self.start(EZPROTON_ASK_EVERY="0.1")
-        self.assertEqual(self.asked(), [])
+        self.drive_put(f"{self.remote}/a/new", "N")
+        self.service = subprocess.Popen([sys.executable, str(EZPROTON), "service"], env=dict(self.env, EZPROTON_ASK_EVERY="0.1"),
+                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.wait(lambda: (self.service_state() or {}).get("state") == "attention", "the warning")
+        self.assertIn("ezproton-drive login", self.service_state()["message"])
+        time.sleep(2)   # it has asked again by now
         (self.tmp / "signed-out").unlink()
-        self.wait(self.asked, "the first question")
+        self.wait(lambda: self.read("School/a/new") == "N", "the sync", timeout=20)   # not after a minute
 
 
 class LookAnywayTests(unittest.TestCase):
@@ -5285,7 +4973,8 @@ class LookAnywayTests(unittest.TestCase):
         self.ez.time = types.SimpleNamespace(time=lambda: self.now)
         self.service = service = object.__new__(self.ez.Service)
         service.config = types.SimpleNamespace(drive_check=1800, pairs=[])
-        service.asked, service.save_place = True, lambda: None
+        service.asked = service.reached = True
+        service.save_place = lambda: None
         service.child, service.changed, service.looked = None, {}, {"pair": self.now}
         service.event, service.event_since, service.next_full = "1", self.now - 1, {"pair": self.now + 1800}
 
@@ -5433,7 +5122,7 @@ class FolioTests(RuleTestCase):
         path = self.home / "School/Old"
         self.assertIn("isn't offloaded", self.folio("act", path, target="restore")["error"][1])
         self.mkfile("School/Old/new", "N")
-        self.env["FAKE_PD_FAIL"] = "new"
+        self.env["FAKE_FAIL"] = "new"
         self.assertIn("upload failed", self.folio("act", path, target="offload-now")["error"][1])
 
 
@@ -5487,13 +5176,8 @@ class DocumentationTests(EzTestCase):
     def test_the_changelog_has_this_version(self):
         self.assertIn(f"\n## [{load_ezproton().VERSION}] - ", (self.ROOT / "CHANGELOG.md").read_text())
 
-    def test_the_tested_proton_drive_version_is_the_one_installed(self):
-        version = re.search(r"^pinned_version=(.+)$", (self.ROOT / "install.sh").read_text(), re.M)[1]
-        self.assertIn(f"tested with `proton-drive` {version}", (self.ROOT / "README.md").read_text())
-
-
 # --------------------------------------------------------------------------------------------
-# The fake proton-drive
+# The fake Drive
 # --------------------------------------------------------------------------------------------
 
 
@@ -5582,7 +5266,7 @@ class FakeDrive:
         return [part.replace("\\/", "/") for part in re.split(r"(?<!\\)/", path) if part]
 
     def resolve_live(self, path, allow_trashed=False):
-        """Resolve /my-files/... by names. Like proton-drive 0.9.0, a node UID works as a path
+        """Resolve /my-files/... by names. Like in Proton's CLI, a node UID works as a path
         segment at any depth (it finds that node wherever it is, even in the trash)."""
         parts = self.split(path)
         if not parts or parts[0] != ROOT_NAME:
@@ -5599,12 +5283,6 @@ class FakeDrive:
         if not allow_trashed and not self.is_live(node):
             return None
         return node
-
-    def resolve_trash(self, path):
-        parts = self.split(path)
-        if len(parts) != 2 or parts[0] != "trash":
-            return None
-        return next((n for n in self.trashed_top() if n["name"] == parts[1]), None)
 
     def path_of(self, node):
         names = []
@@ -5649,7 +5327,7 @@ class FakeDrive:
         node["trashed"] = time.time()
         node["trash_seq"] = self.next_seq()
 
-    # JSON output, shaped like proton-drive 0.9.0 ------------------------------------------
+    # JSON output, shaped like the SDK's ----------------------------------------------------
 
     def to_json(self, node):
         out = {
@@ -5676,559 +5354,57 @@ class FakeDrive:
         return out
 
 
-OPTION_KEYS = {"-f": "f", "--file-conflict-strategy": "f", "-d": "d", "--folder-conflict-strategy": "d",
-               "-t": "t", "--type": "t"}
-
-
-class FakeCrash(Exception):
-    """An error that ends proton-drive, also when it's a shell. After any other, a shell goes on."""
-
-
-def fake_split(line):
-    """The words of a line typed into the shell of proton-drive 0.9.0 (its splitQuotedLine)."""
-    words, word, quote, i = [], "", None, 0
-    while i < len(line):
-        c = line[i]
-        if quote == '"' and c == "\\" and line[i + 1:i + 2] in ('"', "\\"):
-            word += line[i + 1]
-            i += 1
-        elif c == quote:
-            quote = None
-        elif quote:
-            word += c
-        elif c in "'\"":
-            quote = c
-        elif c in " \t":
-            words.append(word)
-            word = ""
-        else:
-            word += c
-        i += 1
-    if quote:
-        raise ValueError("Unclosed quote in command line")
-    return words + [word]
-
-
-def fake_shell():
-    """proton-drive without arguments: one command a line, a prompt when it's ready for the next.
-    FAKE_PD_SHELL_ENDS makes a shell end by itself after that many commands, while it waits."""
-    root = os.environ["FAKE_PD_ROOT"]
-    with open(Path(root) / "shells.log", "a") as log:
-        log.write(f"{os.getpid()}\n")
-    commands = 0
-    while True:
-        print("proton-drive> ", end="", flush=True)
-        if str(commands) == os.environ.get("FAKE_PD_SHELL_ENDS"):
-            return 1
-        typed = sys.stdin.buffer.readline()
-        if not typed:
-            return 2
-        if commands == 0 and os.environ.get("FAKE_PD_NOTICE"):
-            print("Update recommended: suggested SDK version 9.9.9 or newer (Node not found)", file=sys.stderr, flush=True)
-        commands += 1
-        try:
-            line = re.split("[\r\u2028\u2029]", typed.decode().rstrip("\n"))[0]
-            fake_main(fake_split(line.strip()))
-        except ValueError as error:
-            print(error, file=sys.stderr, flush=True)
-        except FakeCrash:
-            return 1
-        sys.stdout.flush()
-
-
-def fake_main(argv):
-    root = os.environ["FAKE_PD_ROOT"]
-    with open(Path(root) / "calls.log", "a") as log:
-        log.write(json.dumps(argv) + "\n")
-    hook = os.environ.get("FAKE_PD_HOOK")
-    if hook:
-        # FAKE_PD_PARENT is ezproton's process ID, so a hook can signal it.
-        parent = os.environ.get("FAKE_PD_PARENT") or str(os.getppid())
-        subprocess.run(["sh", "-c", hook, "hook", *argv], env=dict(os.environ, FAKE_PD_PARENT=parent))
-    for rule in filter(None, os.environ.get("FAKE_PD_SLOW", "").split(",")):
-        command, _, seconds = rule.partition("=")
-        if argv[1:2] == [command] or argv[:1] == [command]:
-            time.sleep(float(seconds))
-    locked = int(os.environ.get("FAKE_PD_LOCKED") or 0)
-    if locked and argv[:1] != ["version"] and fake_counter(root, "locked", 1) <= locked:
-        # What proton-drive 0.9.0 prints when its local cache is locked by another call.
-        print('SQLiteError: database is locked\n      errno: 5,\n       code: "SQLITE_BUSY"\n'
-              "      at setEntity (src/cache/sqliteCache.ts:26:15)\n"
-              "Error details:\n{ code: 'SQLITE_BUSY', errno: 5, byteOffset: -1 }")
-        print("=" * 47, file=sys.stderr)
-        raise FakeCrash
-    if argv[1:2] == ["list"]:
-        return fake_tracked_list(root, argv)
-    if argv[1:2] == ["download"]:
-        return fake_tracked_download(root, argv)
-    if os.environ.get("FAKE_PD_OFFLINE"):
-        print("Error: fetch failed (network unreachable)", file=sys.stderr)
-        return 1
-    if argv[:1] == ["version"]:
-        print("Proton Drive CLI cli-drive@0.9.0+fake")
-        return 0
-    if os.environ.get("FAKE_PD_LOGGED_OUT"):
-        print("You are not logged in. Run: proton-drive auth login", file=sys.stderr)
-        return 1
-    if len(argv) < 2 or argv[0] not in ("filesystem", "fs"):
-        print(f"Command not found: {' '.join(argv)}", file=sys.stderr)
-        return 1
-
-    command, rest = argv[1], argv[2:]
-    as_json = False
-    options, args = {}, []
-    i = 0
-    while i < len(rest):
-        arg = rest[i]
-        if arg in ("-j", "--json"):
-            as_json = True
-        elif arg in OPTION_KEYS:
-            options[OPTION_KEYS[arg]] = rest[i + 1]
-            i += 1
-        elif arg == "--skip-thumbnails":
-            options["skip_thumbnails"] = True
-        else:
-            args.append(arg)
-        i += 1
-
-    with FakeDrive(root) as d:
-        return FAKE_COMMANDS[command](d, args, options, as_json)
-
-
-def fake_counter(root, name, change):
-    """A small shared counter file, for counting calls across fake processes."""
-    path = Path(root) / f"{name}.count"
-    with open(Path(root) / "counter.lock", "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        value = int(path.read_text()) if path.exists() else 0
-        value += change
-        path.write_text(str(value))
-        if name == "running":
-            peak = Path(root) / "peak.count"
-            if value > (int(peak.read_text()) if peak.exists() else 0):
-                peak.write_text(str(value))
-        return value
-
-
-def fake_tracked_list(root, argv):
-    """list, with FAKE_PD_THROTTLE (refuse the first N listings) and a record of how many
-    listings ran at the same time (peak.count)."""
-    throttle = int(os.environ.get("FAKE_PD_THROTTLE") or 0)
-    if throttle and fake_counter(root, "throttled", 1) <= throttle:
-        print("Error: Too many requests (429). Please slow down.", file=sys.stderr)
-        return 1
-    flaky = int(os.environ.get("FAKE_PD_FLAKY") or 0)
-    if flaky and fake_counter(root, "flaky", 1) <= flaky:
-        # An unfamiliar error, printed the way proton-drive 0.9.0 prints errors.
-        print("SocketClosedUnexpectedly: The socket connection was closed unexpectedly\n"
-              "      at fetch (unknown:1:1)\nError details:\n{ code: 'ECONNRESET', errno: 0 }")
-        print("=" * 47, file=sys.stderr)
-        raise FakeCrash
-    fail_after = os.environ.get("FAKE_PD_LIST_FAIL_AFTER")
-    if fail_after is not None and fake_counter(root, "listed", 1) > int(fail_after):
-        print("Error: Internal server error", file=sys.stderr)
-        return 1
-    running = fake_counter(root, "running", 1)
-    with open(Path(root) / "concurrency.log", "a") as log:
-        log.write(f"{running}\n")
-    try:
-        time.sleep(float(os.environ.get("FAKE_PD_LIST_DELAY") or 0))
-        if os.environ.get("FAKE_PD_OFFLINE"):
-            print("Error: fetch failed (network unreachable)", file=sys.stderr)
-            return 1
-        rest = argv[2:]
-        as_json = "--json" in rest or "-j" in rest
-        args = [a for a in rest if a not in ("--json", "-j")]
-        with FakeDrive(root) as d:
-            return fake_list(d, args, {}, as_json)
-    finally:
-        fake_counter(root, "running", -1)
-
-
-def fake_tracked_download(root, argv):
-    """download, without holding the fake Drive's lock while "transferring", so several can run at
-    once. FAKE_PD_DOWNLOAD_DELAY slows each call, FAKE_PD_DOWNLOAD_HANG makes the first N calls
-    hang without writing anything, FAKE_PD_CHUNK_DELAY writes files in 4 slow chunks."""
-    rest, options, args = argv[2:], {}, []
-    i = 0
-    while i < len(rest):
-        if rest[i] in OPTION_KEYS:
-            options[OPTION_KEYS[rest[i]]] = rest[i + 1]
-            i += 2
-            continue
-        args.append(rest[i])
-        i += 1
-    *sources, target = args
-    files = []
-    with FakeDrive(root) as d:
-        def collect(node, folder):
-            # Like proton-drive 0.9.0, which changes these also where they're allowed.
-            dest = os.path.join(folder, node["name"] if os.environ.get("FAKE_PD_EXACT") else
-                                re.sub(r'[\x00-\x1f\x7f<>:"|?*\\]', "_", node["name"]))
-            if node["type"] == "folder":
-                files.append((dest, None))
-                for kid in d.children(node):
-                    collect(kid, dest)
-            else:
-                files.append((dest, d.content(node)))
-        for source in sources:
-            node = d.resolve_live(source)
-            if node is None:
-                print(f"Node not found: {source}", file=sys.stderr)
-                return 1
-            collect(node, target)
-    hang = int(os.environ.get("FAKE_PD_DOWNLOAD_HANG") or 0)
-    if hang and fake_counter(root, "hung", 1) <= hang:
-        time.sleep(3600)
-    fake_counter(root, "downloading", 1)
-    try:
-        peak = Path(root) / "download-peak.count"
-        with open(Path(root) / "counter.lock", "w") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            now = int((Path(root) / "downloading.count").read_text())
-            if now > (int(peak.read_text()) if peak.exists() else 0):
-                peak.write_text(str(now))
-        time.sleep(float(os.environ.get("FAKE_PD_DOWNLOAD_DELAY") or 0))
-        chunk_delay = float(os.environ.get("FAKE_PD_CHUNK_DELAY") or 0)
-        count = 0
-        for dest, data in files:
-            if data is None:
-                os.makedirs(dest, exist_ok=True)
-                continue
-            with open(dest, "wb") as handle:
-                if chunk_delay:
-                    step = max(1, len(data) // 4)
-                    for start in range(0, len(data), step):
-                        handle.write(data[start:start + step])
-                        handle.flush()
-                        time.sleep(chunk_delay)
-                else:
-                    handle.write(data)
-            count += 1
-        print(f"Transfer summary:\n  Downloaded: {count} items")
-        return 0
-    finally:
-        fake_counter(root, "downloading", -1)
-
-
-def fake_info(d, args, options, as_json):
-    path = args[0]
-    node = d.resolve_trash(path) if path.startswith("/trash/") else d.resolve_live(path, allow_trashed=True)
-    if node is None:
-        print("Trashed node not found" if path.startswith("/trash/") else f"Node not found: {path}", file=sys.stderr)
-        return 1
-    print(json.dumps(d.to_json(node)) if as_json else f"{node['type']} {node['name']}")
-    return 0
-
-
-def fake_list(d, args, options, as_json):
-    path = args[0]
-    if path.rstrip("/") == "/trash":
-        items = d.trashed_top()
-    else:
-        node = d.resolve_live(path)
-        if node is None or node["type"] != "folder":
-            print(f"Node not found: {path}", file=sys.stderr)
-            return 1
-        items = d.children(node)
-    # A listing that's cut off, isn't what it should be, or silently leaves something out.
-    broken = Path.home() / "break-listings"
-    if broken.exists() and int(broken.read_text()) > 0:
-        broken.write_text(str(int(broken.read_text()) - 1))
-        print(json.dumps([d.to_json(n) for n in items])[:-5])
-        return 0
-    if os.environ.get("FAKE_PD_SILENT"):
-        return 0
-    good = os.environ.get("FAKE_PD_MALFORMED_AFTER")
-    if good and fake_counter(d.root, "good", 1) > int(good):
-        print('[{"name": 5}]')
-        return 0
-    items = [n for n in items if n["name"] != os.environ.get("FAKE_PD_LIST_OMITS")]
-    if as_json:
-        text = "[\n" + ",\n".join(json.dumps(d.to_json(n)) for n in items) + "\n]"
-        if items and fake_counter(d.root, "broken-off", 1) <= int(os.environ.get("FAKE_PD_BREAKS_OFF") or 0):
-            # An error halfway: no line break before the message, or before a shell's next prompt.
-            print(text[:text.index("\n", 2)].rstrip(","), end="")
-            print("Some items could not be loaded", file=sys.stderr)
-            return 1
-        prompt = text.find("proton-drive> ") + len("proton-drive> ")
-        if prompt >= len("proton-drive> ") and fake_counter(d.root, "split", 1) == 1:
-            print(text[:prompt], end="", flush=True)   # the rest comes later
-            time.sleep(1)
-            text = text[prompt:]
-        print(text)
-    else:
-        for n in items:
-            print(f"{'🗂️ ' if n['type'] == 'folder' else '📄 '} {n['name']}")
-    return 0
-
-
-def fake_create_folder(d, args, options, as_json):
-    parent = d.resolve_live(args[0])
-    if parent is None:
-        print(f"Node not found: {args[0]}", file=sys.stderr)
-        return 1
-    if any(k["name"] == args[1] for k in d.children(parent)):
-        print("A file or folder with that name already exists", file=sys.stderr)
-        return 1
-    print(json.dumps(d.to_json(d.new_node(parent, args[1], "folder")), indent=2))
-    return 0
-
-
-def fake_glob(pattern):
-    """What a local path given to upload matches, as in proton-drive 0.9.0 (Bun's fs.glob)."""
-    braces = re.search(r"\{([^{}]*,[^{}]*)\}", pattern)
-    if braces:
-        return [p for part in braces[1].split(",") for p in fake_glob(pattern[:braces.start()] + part + pattern[braces.end():])]
-    if "\\" in pattern:
-        return []
-    found = ["/"] if pattern.startswith("/") else ["."]
-    for part in pattern.strip("/").split("/"):
-        if part != ".":
-            found = [os.path.join(f, n) for f in found if os.path.isdir(f) for n in sorted(os.listdir(f))
-                     if fnmatch.fnmatchcase(n, part)]
-    return found
-
-
-def fake_upload(d, args, options, as_json):
-    if os.environ.get("FAKE_PD_UPLOAD_WAIT"):
-        (Path.home() / "upload-pid").write_text(str(os.getpid()))
-        time.sleep(float(os.environ["FAKE_PD_UPLOAD_WAIT"]))
-    *patterns, target = args
-    sources = []
-    for pattern in patterns:
-        matches = [pattern] if os.environ.get("FAKE_PD_EXACT") else fake_glob(pattern)
-        if not matches:
-            print("Transfer summary:\n  Uploaded: 0 items (0 B)")
-            print(f"No paths matched: {pattern}", file=sys.stderr)
-            return 1
-        sources += matches
-    parent = d.resolve_live(target)
-    if parent is None:
-        print(f"Node not found: {target}", file=sys.stderr)
-        return 1
-    strategy = options.get("f")
-    fail_pattern = os.environ.get("FAKE_PD_FAIL")
-    stats = {"uploaded": 0, "bytes": 0, "skipped": 0, "failed": []}
-
-    thumb_fail = os.environ.get("FAKE_PD_THUMB_FAIL")
-
-    def upload_file(folder, path):
-        name = os.path.basename(path)
-        if fail_pattern and fnmatch.fnmatch(name, fail_pattern):
-            stats["failed"].append(f"{name}: Error: simulated upload failure")
-            return
-        if thumb_fail and fnmatch.fnmatch(name, thumb_fail) and not options.get("skip_thumbnails"):
-            stats["failed"].append(f"{name}: ValidationError: Failed to generate thumbnails (use --skip-thumbnails "
-                                   "to upload without thumbnails): Image: unrecognised format")
-            return
-        try:
-            data = Path(path).read_bytes()
-        except OSError as error:
-            stats["failed"].append(f"{name}: Error: EACCES: permission denied, open '{path}' ({error.strerror})")
-            return
-        mtime = os.stat(path).st_mtime
-        existing = next((k for k in d.children(folder) if k["name"] == name), None)
-        if existing is not None and existing["type"] == "file":
-            if existing["revisions"] and existing["revisions"][-1]["sha1"] == hashlib.sha1(data).hexdigest():
-                stats["skipped"] += 1
-                return
-            if strategy == "skip":
-                stats["skipped"] += 1
-                return
-            if strategy == "replace":
-                d.trash(existing)
-                existing = None
-            elif strategy != "create-new-revision":
-                stats["failed"].append(f"{name}: Error: conflict, no strategy")
-                return
-        node = existing or d.new_node(folder, name, "file")
-        d.add_revision(node, data, mtime)
-        stats["uploaded"] += 1
-        stats["bytes"] += len(data)
-        print(f"  - {name}")
-
-    def upload_dir(folder, path):
-        name = os.path.basename(path.rstrip("/"))
-        existing = next((k for k in d.children(folder) if k["name"] == name and k["type"] == "folder"), None)
-        if existing is None:
-            existing = d.new_node(folder, name, "folder")
-            stats["uploaded"] += 1
-        for entry in sorted(os.listdir(path)):
-            full = os.path.join(path, entry)
-            if os.path.islink(full):
-                continue
-            (upload_dir if os.path.isdir(full) else upload_file)(existing, full)
-
-    for source in sources:
-        if os.path.isdir(source) and not os.path.islink(source):
-            upload_dir(parent, source)
-        elif os.path.exists(source):
-            upload_file(parent, source)
-        else:
-            stats["failed"].append(f"{os.path.basename(source)}: Error: ENOENT: no such file or directory")
-
-    print("Transfer summary:")
-    print(f"  Uploaded: {stats['uploaded']} items ({stats['bytes']} B)")
-    if stats["skipped"]:
-        print(f"  Skipped: {stats['skipped']} items")
-    if stats["failed"]:
-        print(f"  Failed: {len(stats['failed'])} items")
-        for line in stats["failed"]:
-            print(f"  - {line}")
-        print(f"{len(stats['failed'])} item(s) failed to upload")
-        return 1
-    return 0
-
-
-def fake_trash(d, args, options, as_json):
-    nodes = []
-    for path in args:
-        node = d.resolve_live(path)
-        if node is None:
-            print(f"Node not found: {d.split(path)[-1]}", file=sys.stderr)
-            return 1
-        nodes.append(node)
-    for node in nodes:
-        if fake_refuses(node) or node["trashed"] is not None:
-            print(f"❌ {node['name']}: simulated refusal")
-            continue
-        d.trash(node)
-        print(f"✅ {node['name']}")
-    return 0
-
-
-def fake_refuses(node):
-    """Like proton-drive 0.9.0, the commands that use this print ❌, and their exit status is still 0."""
-    return fnmatch.fnmatch(node["name"], os.environ.get("FAKE_PD_REFUSES", ""))
-
-
-def fake_restore(d, args, options, as_json):
-    for path in args:
-        exact = os.environ.get("FAKE_PD_EXACT")
-        if not exact and not path.startswith("/trash/"):
-            print(f'Path "{path}" is not supported', file=sys.stderr)
-            return 1
-        node = d.resolve_live(path, allow_trashed=True) if exact else d.resolve_trash(path)
-        if node is None:
-            print("Trashed node not found", file=sys.stderr)
-            return 1
-        parent = d.db["nodes"].get(node["parent"])
-        if parent is None or not d.is_live(parent):
-            print(f"❌ {node['name']}: Parent folder not found")
-            continue
-        if any(k["name"] == node["name"] for k in d.children(parent)):
-            print(f"❌ {node['name']}: A file or folder with that name already exists")
-            continue
-        node["trashed"] = None
-        node["trash_seq"] = None
-        print(f"✅ {node['name']}")
-    return 0
-
-
-def fake_delete(d, args, options, as_json):
-    for path in args:
-        node = d.resolve_trash(path)
-        if node is None:
-            print("Trashed node not found", file=sys.stderr)
-            return 1
-        if fake_refuses(node):
-            print(f"❌ {node['name']}: simulated refusal")
-            continue
-        for n in [node] + d.descendants(node):
-            d.db["nodes"].pop(n["uid"], None)
-        print(f"✅ {node['name']}")
-    return 0
-
-
-def fake_move(d, args, options, as_json):
-    # Like proton-drive 0.9.0: every path is checked first ("Node not found", exit 1, nothing
-    # moved); then each item prints ✅ or ❌ (a name already taken), and the exit status is 0.
-    *sources, target = args
-    parent = d.resolve_live(target)
-    nodes = []
-    for path in sources:
-        node = d.resolve_live(path)
-        if node is None:
-            print(f"Node not found: {d.split(path)[-1]}", file=sys.stderr)
-            return 1
-        nodes.append(node)
-    if parent is None or parent["type"] != "folder":
-        print(f"Node not found: {d.split(target)[-1]}", file=sys.stderr)
-        return 1
-    for node in nodes:
-        if os.environ.get("FAKE_PD_MOVE_FAIL") in ("1", "move"):
-            print(f"❌ {node['name']}: Error: simulated move failure")
-        elif any(k["name"] == node["name"] and k["uid"] != node["uid"] for k in d.children(parent)):
-            print(f"❌ {node['name']}: An item with that name already exists in destination folder")
-        else:
-            node["parent"] = parent["uid"]
-            print(f"✅ {node['name']}")
-    return 0
-
-
-def fake_rename(d, args, options, as_json):
-    path, name = args
-    node = d.resolve_live(path)
-    if node is None:
-        print(f"Node not found: {d.split(path)[-1]}", file=sys.stderr)
-        return 1
-    if os.environ.get("FAKE_PD_MOVE_FAIL") in ("1", "rename"):
-        print("Error: simulated rename failure", file=sys.stderr)
-        return 1
-    parent = d.db["nodes"][node["parent"]]
-    if any(k["name"] == name and k["uid"] != node["uid"] for k in d.children(parent)):
-        print("A file or folder with that name already exists", file=sys.stderr)
-        return 1
-    node["name"] = name
-    print(f"{{\n  uid: '{node['uid']}',\n  name: {{ ok: true, value: '{name}' }}\n}}")
-    return 0
-
-
-FAKE_COMMANDS = {
-    "info": fake_info,
-    "list": fake_list,
-    "create-folder": fake_create_folder,
-    "upload": fake_upload,
-    "up": fake_upload,
-    "trash": fake_trash,
-    "restore": fake_restore,
-    "delete": fake_delete,
-    "move": fake_move,
-    "rename": fake_rename,
-}
-
-
 # --------------------------------------------------------------------------------------------
 # The fake ezproton-drive
 # --------------------------------------------------------------------------------------------
 
 
-class FakeHelper:
-    """Speaks the language of sdk/serve.ts, and has the fake proton-drive do the work. So both know the
-    same Drive and the same FAKE_PD_ switches. FAKE_PD_EXACT switches off what's odd about proton-drive."""
+def fake_counter(name, change=1):
+    """A counter that all fakes of a test share. Returns its new value, and keeps the highest one."""
+    root = Path(os.environ["FAKE_ROOT"])
+    with open(root / "counter.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        count, peak = root / f"{name}.count", root / f"{name}.peak"
+        value = (int(count.read_text()) if count.exists() else 0) + change
+        count.write_text(str(value))
+        if value > (int(peak.read_text()) if peak.exists() else 0):
+            peak.write_text(str(value))
+        return value
 
-    OPTIONS = {"info": ["--json"], "list": ["--json"],
-               "upload": ["--skip-thumbnails", "-f", "create-new-revision", "-d", "merge"], "download": ["-f", "remove"]}
+
+def fake_times(name):
+    """Whether this is one of the first times, as many as the variable FAKE_(name) says."""
+    most = int(os.environ.get(f"FAKE_{name}") or 0)
+    return most > 0 and fake_counter(name.lower()) <= most
+
+
+def fake_seconds(name):
+    return float(os.environ.get(f"FAKE_{name}") or 0)
+
+
+class FakeHelper:
+    """Speaks the language of sdk/serve.ts. FAKE_ variables make things go wrong."""
 
     def __init__(self):
-        with open(Path(os.environ["FAKE_PD_ROOT"]) / "helpers.log", "a") as log:
-            log.write(f"{os.getpid()}\n")
+        self.root = Path(os.environ["FAKE_ROOT"])
+        self.log("helpers", os.getpid())
         # Like the real one, it only looks for a login when it starts.
-        self.signed_out = os.path.exists(os.environ.get("FAKE_EZ_LOGGED_OUT", ""))
-        self.running = {}
-        self.lock = threading.Lock()
-        self.env = dict(os.environ, FAKE_PD_EXACT="1", FAKE_PD_PARENT=str(os.getppid()))
+        self.signed_out = os.path.exists(os.environ.get("FAKE_LOGGED_OUT", ""))
+        self.cancelled = {}
+        self.writing = threading.Lock()
+
+    def log(self, name, what):
+        with open(self.root / f"{name}.log", "a") as log:
+            log.write(f"{what}\n")
 
     def serve(self):
         for line in sys.stdin:
             request = json.loads(line)
-            # FAKE_EZ_FAILS is "what=how": how the first request of that kind goes wrong.
-            what, _, how = os.environ.get("FAKE_EZ_FAILS", "").partition("=")
-            if what and request.get("do") == what and fake_counter(os.environ["FAKE_PD_ROOT"], "fails", 1) == 1:
+            # FAKE_BREAKS is "what=how": how the first request of that kind ends the program.
+            what, _, how = os.environ.get("FAKE_BREAKS", "").partition("=")
+            if what and request.get("do") == what and fake_counter("breaks") == 1:
                 if how == "dies":
-                    print("TypeError: undefined is not a function", file=sys.stderr)
-                    sys.stderr.flush()
+                    print("TypeError: undefined is not a function", file=sys.stderr, flush=True)
                     os._exit(1)
                 if how == "vanishes":
                     os._exit(7)
@@ -6236,100 +5412,213 @@ class FakeHelper:
                     print("this is not JSON", flush=True)
                 continue   # "hangs": never answers, whatever it's told
             if "cancel" in request:
-                with self.lock:
-                    process = self.running.get(request["cancel"])
-                if process:
-                    process.kill()
-            else:
-                threading.Thread(target=self.answer, args=(request,)).start()
-        with self.lock:
-            for process in self.running.values():
-                process.kill()
+                if request["cancel"] in self.cancelled:
+                    self.cancelled[request["cancel"]].set()
+                continue
+            self.cancelled[request["id"]] = threading.Event()
+            threading.Thread(target=self.answer, args=(request,), daemon=True).start()
+        with FakeDrive(self.root):   # not while something is being written
+            os._exit(0)
 
-    def send(self, number, **what):
-        with self.lock, contextlib.suppress(BrokenPipeError):
-            print(json.dumps({"id": number, **what}), flush=True)
+    def send(self, request, **what):
+        with self.writing, contextlib.suppress(BrokenPipeError):
+            print(json.dumps({"id": request["id"], **what}), flush=True)
+
+    def wait(self, request, seconds):
+        if self.cancelled[request["id"]].wait(seconds):
+            self.log("cancelled", request["do"])
+            raise ValueError("This operation was aborted")
 
     def answer(self, request):
-        number, what = request["id"], request["do"]
-        if self.signed_out:
-            return self.send(number, error="You need to login first")
         try:
-            self.send(number, result=getattr(self, f"do_{what}", self.look_up)(request))
-        except Exception as error:
-            self.send(number, error=str(error))
+            self.send(request, result=self.work(request))
+        except ValueError as error:
+            self.send(request, error=str(error))
 
-    def call(self, request, command, *args):
-        """Everything the fake proton-drive printed. Raises ValueError with its message if it failed."""
-        with tempfile.TemporaryFile("w+") as out, tempfile.TemporaryFile("w+") as err:
-            process = subprocess.Popen(
-                [sys.executable, __file__, "--fake-proton-drive", "filesystem", command,
-                 *self.OPTIONS.get(command, []), *args], stdout=out, stderr=err, env=self.env)
-            with self.lock:
-                self.running[request["id"]] = process
-            arrived = 0
-            while process.poll() is None:
-                if command == "download":
-                    size = sum(p.stat().st_size for p in Path(request["folder"]).rglob("*") if p.is_file())
-                    if size != arrived:
-                        self.send(request["id"], progress=size - arrived)
-                        arrived = size
-                elif command == "upload" and os.environ.get("FAKE_PD_UPLOAD_WAIT"):
-                    self.send(request["id"], progress=100)
-                time.sleep(0.02)
-            with self.lock:
-                del self.running[request["id"]]
-            out.seek(0)
-            err.seek(0)
-            said, message = out.read(), err.read()
-        if process.returncode and "  Failed: " not in said:
-            lines = [line for line in (message + said).splitlines() if line.strip("= ")]
-            code = re.search(r"code: '(\w+)'", said)
-            raise ValueError((lines[0] if lines else "stopped") + (f" ({code[1]})" if code else ""))
-        return said
+    def work(self, request):
+        what = request["do"]
+        if self.signed_out:
+            raise ValueError("You need to login first")
+        if what == "changes":
+            return self.do_changes(request)
+        words = [what]
+        for key, value in request.items():
+            if key not in ("id", "do"):
+                words += value if isinstance(value, list) else [value]
+        self.log("calls", json.dumps(words))
+        if os.environ.get("FAKE_HOOK"):
+            # A shell command to run before every request. FAKE_PARENT is ezproton's process ID.
+            subprocess.run(["sh", "-c", os.environ["FAKE_HOOK"], "hook", *words], stdin=subprocess.DEVNULL,
+                           stdout=sys.stderr, env=dict(os.environ, FAKE_PARENT=str(os.getppid())))
+        slow, _, seconds = os.environ.get("FAKE_SLOW", "").partition("=")
+        self.wait(request, float(seconds) if slow == what else 0)
+        if os.environ.get("FAKE_OFFLINE"):
+            raise ValueError("fetch failed (network unreachable)")
+        return getattr(self, f"do_{what}")(request)
 
-    def look_up(self, request):
-        return json.loads(self.call(request, request["do"], request["path"]))
+    @staticmethod
+    def find(d, path, trashed=False):
+        node = d.resolve_live(path, trashed)
+        if node is None:
+            raise ValueError(f"Node not found: {path}")
+        return node
+
+    def do_info(self, request):
+        with FakeDrive(self.root) as d:
+            return d.to_json(self.find(d, request["path"], trashed=True))
+
+    def do_list(self, request):
+        if fake_times("THROTTLE"):
+            raise ValueError("Too many requests (429). Please slow down.")
+        if fake_times("FLAKY"):
+            raise ValueError("The socket connection was closed unexpectedly (ECONNRESET)")
+        if "FAKE_LIST_FAIL_AFTER" in os.environ and fake_counter("listed") > int(os.environ["FAKE_LIST_FAIL_AFTER"]):
+            raise ValueError("Internal server error")
+        self.log("concurrency", fake_counter("listing"))
+        try:
+            self.wait(request, fake_seconds("LIST_DELAY"))
+            with FakeDrive(self.root) as d:
+                items = [d.to_json(n) for n in d.children(self.find(d, request["path"]))]
+        finally:
+            fake_counter("listing", -1)
+        if "FAKE_MALFORMED_AFTER" in os.environ and fake_counter("good") > int(os.environ["FAKE_MALFORMED_AFTER"]):
+            return [{"name": 5}]
+        return [item for item in items if item["name"]["value"] != os.environ.get("FAKE_LIST_OMITS")]
 
     def do_create(self, request):
-        said = self.call(request, "create-folder", request["parent"], request["name"])
-        return re.search(r"""uid["']?: ["']([^"']+)""", said)[1]
+        with FakeDrive(self.root) as d:
+            parent = self.find(d, request["parent"])
+            if os.environ.get("FAKE_BEATEN"):   # someone else creates it at the same moment
+                d.new_node(parent, request["name"], "folder")
+        with FakeDrive(self.root) as d:
+            self.check_free(d, parent, request["name"])
+            return d.new_node(parent, request["name"], "folder")["uid"]
+
+    @staticmethod
+    def check_free(d, parent, name, node=None):
+        if any(k["name"] == name and (node is None or k["uid"] != node["uid"]) for k in d.children(parent)):
+            raise ValueError("A file or folder with that name already exists")
 
     def do_rename(self, request):
-        self.call(request, "rename", request["path"], request["name"])
+        with FakeDrive(self.root) as d:
+            node = self.find(d, request["path"])
+            if os.environ.get("FAKE_MOVE_FAIL") in ("1", "rename"):
+                raise ValueError("simulated rename failure")
+            self.check_free(d, d.db["nodes"][node["parent"]], request["name"], node)
+            node["name"] = request["name"]
 
-    def do_upload(self, request):
-        said = self.call(request, "upload", *request["files"], request["parent"])
-        return dict(re.findall(r"(?m)^  - (.*?): (.*)$", said.partition("  Failed: ")[2]))
-
-    def do_download(self, request):
-        try:
-            self.call(request, "download", *request["paths"], request["folder"])
-        except ValueError as error:
-            return {request["paths"][0]: str(error)}
-        return {}
-
-    def each(self, request):
-        with FakeDrive(os.environ["FAKE_PD_ROOT"]) as d:
-            known = [path for path in request["paths"] if d.resolve_live(path, request["do"] == "restore")]
-        reasons = dict.fromkeys(request["paths"], "Node not found")
-        if known:
-            said = self.call(request, request["do"], *known, *([request["parent"]] if "parent" in request else []))
-            for path, line in zip(known, said.splitlines()):
-                reasons[path] = None if line.startswith("✅") else line.partition(": ")[2]
+    def each(self, request, change, trashed=False):
+        """Why each item failed: None if it didn't."""
+        reasons = {}
+        with FakeDrive(self.root) as d:
+            for path in request["paths"]:
+                try:
+                    reasons[path] = change(d, self.find(d, path, trashed))
+                except ValueError as error:
+                    reasons[path] = str(error)
         return reasons
 
-    do_move = do_trash = do_restore = each
+    def do_move(self, request):
+        def move(d, node):
+            parent = self.find(d, request["parent"])
+            if os.environ.get("FAKE_MOVE_FAIL") in ("1", "move"):
+                raise ValueError("simulated move failure")
+            self.check_free(d, parent, node["name"], node)
+            node["parent"] = parent["uid"]
+        return self.each(request, move)
+
+    def do_trash(self, request):
+        def trash(d, node):
+            if fnmatch.fnmatch(node["name"], os.environ.get("FAKE_REFUSES", "")):
+                raise ValueError("simulated refusal")
+            d.trash(node)
+        return self.each(request, trash)
+
+    def do_restore(self, request):
+        def restore(d, node):
+            parent = d.db["nodes"].get(node["parent"])
+            if parent is None or not d.is_live(parent):
+                raise ValueError("Parent folder not found")
+            self.check_free(d, parent, node["name"], node)
+            node.update(trashed=None, trash_seq=None)
+        return self.each(request, restore, trashed=True)
+
+    def do_upload(self, request):
+        for _ in range(int(fake_seconds("UPLOAD_WAIT") * 10)):
+            (self.root / "upload-started").touch()
+            self.send(request, progress=500)
+            self.wait(request, 0.1)
+        failed = {}
+
+        def put(d, folder, path):
+            name = os.path.basename(path)
+            existing = next((k for k in d.children(folder) if k["name"] == name), None)
+            if os.path.isdir(path) and not os.path.islink(path):
+                existing = existing or d.new_node(folder, name, "folder")
+                for entry in sorted(os.listdir(path)):
+                    put(d, existing, os.path.join(path, entry))
+                return
+            try:
+                if os.path.islink(path):
+                    raise ValueError("not a file or folder")
+                if fnmatch.fnmatch(name, os.environ.get("FAKE_FAIL", "")):
+                    raise ValueError("simulated upload failure")
+                data = Path(path).read_bytes()
+            except (OSError, ValueError) as error:
+                failed[path] = str(error)
+                return
+            if not existing or existing["revisions"][-1]["sha1"] != hashlib.sha1(data).hexdigest():
+                d.add_revision(existing or d.new_node(folder, name, "file"), data, os.stat(path).st_mtime)
+
+        with FakeDrive(self.root) as d:
+            parent = self.find(d, request["parent"])
+            for path in request["files"]:
+                put(d, parent, path)
+        return failed
+
+    def do_download(self, request):
+        """Several can run at once: the fake Drive isn't locked while files are written."""
+        files, failed = [], {}
+
+        def collect(d, node, folder):
+            path = os.path.join(folder, node["name"])
+            files.append((path, d.content(node) if node["type"] == "file" else None))
+            for kid in d.children(node):
+                collect(d, kid, path)
+
+        with FakeDrive(self.root) as d:
+            for path in request["paths"]:
+                try:
+                    collect(d, self.find(d, path), request["folder"])
+                except ValueError as error:
+                    failed[path] = str(error)
+        if fake_times("DOWNLOAD_HANG"):
+            self.wait(request, 3600)
+        fake_counter("downloading")
+        try:
+            self.wait(request, fake_seconds("DOWNLOAD_DELAY"))
+            for path, data in files:
+                if data is None:
+                    os.mkdir(path)
+                    continue
+                with open(path, "wb") as handle:
+                    step = max(1, len(data) // 4)
+                    for start in range(0, len(data), step):
+                        handle.write(data[start:start + step])
+                        self.send(request, progress=len(data[start:start + step]))
+                        self.wait(request, fake_seconds("CHUNK_DELAY"))
+        finally:
+            fake_counter("downloading", -1)
+        return failed
 
     def do_changes(self, request):
-        """Three at a time, and event numbers for IDs. FAKE_EZ_FORGETS: the events don't go back."""
-        with open(Path(os.environ["FAKE_PD_ROOT"]) / "asked.log", "a") as log:
-            log.write(f"{request.get('since')}\n")
-        with FakeDrive(os.environ["FAKE_PD_ROOT"]) as d:
+        """Three at a time, and event numbers for IDs. FAKE_FORGETS: the events don't go back."""
+        self.log("asked", request.get("since"))
+        with FakeDrive(self.root) as d:
             events, nodes = d.db["events"], d.db["nodes"]
             since = int(request.get("since", len(events)))
-            if os.path.exists(os.environ.get("FAKE_EZ_FORGETS", "")):
-                os.unlink(os.environ["FAKE_EZ_FORGETS"])
+            if os.path.exists(os.environ.get("FAKE_FORGETS", "")):
+                os.unlink(os.environ["FAKE_FORGETS"])
                 return {"last": str(len(events)), "all": True, "more": False, "nodes": []}
             part = events[since:since + 3]
             return {"last": str(since + len(part)), "all": False, "more": since + len(part) < len(events),
@@ -6338,10 +5627,5 @@ class FakeHelper:
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--fake-ezproton-drive", "serve"]:
-        sys.exit(FakeHelper().serve())
-    if sys.argv[1:2] == ["--fake-proton-drive"]:
-        try:
-            sys.exit(fake_main(sys.argv[2:]) if sys.argv[2:] else fake_shell())
-        except FakeCrash:
-            sys.exit(1)
+        FakeHelper().serve()
     unittest.main()

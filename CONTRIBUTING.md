@@ -8,16 +8,15 @@ that we agree on what it should do before you build it.
 | Where | What |
 |---|---|
 | `ezproton` | The whole program: one Python file that uses only the standard library |
-| `sdk/` | [`ezproton-drive`](docs/ezproton-drive.md), in TypeScript |
+| `sdk/` | [`ezproton-drive`](docs/ezproton-drive.md), which reaches Drive, in TypeScript |
 | `integrations/` | The optional Folio menu and Omarchy widget |
 | `docs/how-it-works.md` | What ezproton promises to do. Change it together with the behavior |
 
 ## Tests
 
 ```sh
-python3 -m unittest discover tests                        # through proton-drive
-EZPROTON_TEST_SDK=1 python3 -m unittest discover tests    # through ezproton-drive
-node --test tests/sdk.test.ts                             # ezproton-drive itself (Node 24 or newer)
+python3 -m unittest discover tests     # ezproton and the installer
+node --test tests/sdk.test.ts          # ezproton-drive (Node 24 or newer)
 ```
 
 With `pytest` and `pytest-xdist` installed, `pytest -n auto tests` is a lot faster.
