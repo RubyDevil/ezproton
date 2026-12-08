@@ -4160,6 +4160,71 @@ class PartialSyncTests(RuleTestCase):
         self.assertEqual(self.drive_names(f"{self.remote}/a"), ["f"])
 
 
+class AbsentRuleTests(RuleTestCase):
+    """Rules for something that's not on this computer, when the folder around it is moved."""
+
+    def setUp(self):
+        super().setUp()
+        self.mkfile("School/b/in/p", "P")
+        self.mkfile("School/b/f", "F")
+        self.ok("sync")
+
+    def assertFollowed(self, *expected):
+        self.assertEqual([line.split(" : ")[:2] for line in self.rule_lines()], [list(pair) for pair in expected])
+        self.assertEqual(self.drive_trash_names(), [])
+        self.assertIn("nothing to do", self.ok("sync", "--full").stdout)
+
+    def test_an_offloaded_file_stays_offloaded(self):
+        self.ok("offload", "~/School/b/in/p", "--now")
+        os.rename(self.home / "School/b", self.home / "School/here")
+        self.ok("sync")
+        self.assertFollowed(("~/School/here/in/p", "offload"))
+        self.assertEqual(self.local_names("School/here/in"), ["p.offloaded"])
+        self.drive_move(f"{self.remote}/here", self.remote, "there")
+        self.ok("sync")
+        self.ok("sync")
+        self.assertFollowed(("~/School/there/in/p", "offload"))
+        self.assertEqual(self.local_names("School/there/in"), ["p.offloaded"])
+        self.assertEqual(self.drive_read(f"{self.remote}/there/in/p"), "P")
+
+    def test_deleted_here_before_the_folder_around_it_is_moved(self):
+        for nested in (False, True):
+            with self.subTest(nested=nested):
+                self.ok("mode", "~/School/b/in", "upload")
+                if nested:
+                    self.ok("offload", "~/School/b/in/p")
+                self.ok("sync")
+                shutil.rmtree(self.home / "School/b/in")
+                os.rename(self.home / "School/b", self.home / "School/c")
+                self.ok("sync", "--full")
+                self.assertEqual(self.drive_read(f"{self.remote}/c/in/p"), "P")
+                self.assertFollowed(("~/School/c/in", "upload"), *[("~/School/c/in/p", "offload")] * nested)
+            self.tearDown()
+            self.setUp()
+
+    def test_a_rule_that_cant_follow_doesnt_delete_anything(self):
+        self.ok("mode", "~/School/b/in", "upload")
+        self.ok("sync")
+        shutil.rmtree(self.home / "School/b/in")
+        os.rename(self.home / "School/b", self.home / "School/c")
+        self.rules("~/School/b/in : upload", "~/School/c/in : two-way")
+        self.ok("sync")
+        self.assertEqual(self.drive_read(f"{self.remote}/c/in/p"), "P")
+        self.assertEqual(self.drive_trash_names(), [])
+
+    def test_a_file_that_leaves_a_folder_inside_an_offloaded_one(self):
+        self.ok("offload", "~/School/b", "--now")
+        self.ok("restore", "~/School/b/in")
+        self.ok("sync", "--full")
+        self.assertEqual(self.local_names("School/b/in"), ["p"])
+        os.rename(self.home / "School/b/in/p", self.home / "School/p")
+        self.ok("sync")
+        self.assertEqual(self.drive_read(f"{self.remote}/p"), "P")
+        self.assertEqual(self.drive_names(f"{self.remote}/b/in"), [])
+        self.ok("undo", "--yes")
+        self.assertEqual(self.drive_read(f"{self.remote}/b/in/p"), "P")
+
+
 class RandomTests(RuleTestCase):
     """Random changes on both sides, random rules, random kinds of sync: whatever happens, no
     content may disappear. EZPROTON_RANDOM=50 tries more seeds."""

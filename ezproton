@@ -1796,6 +1796,12 @@ class Moves:
     local_map: object    # laptop path now -> path once the moves are done
     remote_map: object   # Drive path now -> path once the moves are done
 
+    def record_map(self, rel):
+        """Like `final`, also for a path that isn't in the record itself."""
+        if not rel or rel in self.final:
+            return self.final.get(rel, "")
+        return rel_child(self.record_map(parent_rel(rel)), rel_name(rel))
+
 
 class PairProblem(EzError):
     """One pair can't be synced. The others can."""
@@ -2176,12 +2182,13 @@ def differs(item, record):
 
 def follow_rules(entry, config, scan, memory, write):
     """Rules whose folder was moved or renamed on the laptop follow it: found by inode, and by
-    name or modification time, since an inode can be used again. Returns whether any did."""
+    name or modification time, since an inode can be used again. If it's not here, as with an
+    offloaded file, they follow the folder around it. Returns whether any did."""
     moved = {}
     by_ino = None
     for rule in config.rules:
         known = memory["rules"].get(rule.path, {})
-        if not is_under(rule.path, entry.local) or rule.path == entry.local or not known.get("ino"):
+        if not is_under(rule.path, entry.local) or rule.path == entry.local:
             continue
         if os.path.lexists(rule.path) or os.path.lexists(rule.path + SUFFIX):
             continue
@@ -2189,11 +2196,16 @@ def follow_rules(entry, config, scan, memory, write):
             by_ino = {}
             for rel, item in scan.entries.items():
                 by_ino.setdefault(item.ino, []).append(rel)
-        for rel in by_ino.get(known["ino"], []):
-            path = entry.path(rel)
-            if any(r.path == path for r in config.rules):
-                continue
-            if os.path.basename(path) == os.path.basename(rule.path) or os.lstat(path).st_mtime_ns == known.get("mtime_ns"):
+        found = [path for path in map(entry.path, by_ino.get(known.get("ino"), []))
+                 if os.path.basename(path) == os.path.basename(rule.path) or os.lstat(path).st_mtime_ns == known.get("mtime_ns")]
+        folder = rule.path
+        for ino in known.get("around", []):
+            folder = os.path.dirname(folder)
+            if found or os.path.lexists(folder):
+                break
+            found = [entry.path(rel) + rule.path[len(folder):] for rel in by_ino.get(ino, []) if scan.entries[rel].type == "dir"]
+        for path in found:
+            if not any(r.path == path for r in config.rules):
                 moved[rule.path] = path
     if not moved:
         return False
@@ -2230,11 +2242,15 @@ def note_rules(entry, config, memory, write):
                 if known.get("mode") != rule.mode:
                     known.clear()
                     known.update(mode=rule.mode, since=clock())
-                try:
+                with contextlib.suppress(OSError):
                     info = os.lstat(rule.path)
                     known.update(ino=info.st_ino, mtime_ns=info.st_mtime_ns)
-                except OSError:
-                    pass
+                with contextlib.suppress(OSError):
+                    around, folder = [], os.path.dirname(rule.path)
+                    while is_under(folder, entry.local) and folder != entry.local:
+                        around.append(os.lstat(folder).st_ino)
+                        folder = os.path.dirname(folder)
+                    known["around"] = around
 
     if any(is_under(rule.path, entry.local) for rule in config.rules):
         change_memory(change) if write else change(load_memory())
@@ -2438,7 +2454,6 @@ def plan_sync(entry, config, drive, kind="full", rels=(), look_everywhere=False,
             break
         banned |= wrong
     if moves:
-        original_remote = remote
         state, local, remote = moves.state, remap(local, moves.local_map), remap(remote, moves.remote_map)
         physical = {moves.local_map(rel): rel for rel in scan.entries}
         scan.entries = local
@@ -2450,11 +2465,12 @@ def plan_sync(entry, config, drive, kind="full", rels=(), look_everywhere=False,
         on_drive = {moves.remote_map(r) for r in on_drive}
         unopened = {moves.remote_map(r) for r in unopened}
         rules = rules.moved(moves.local_map, moves.remote_map)
+        seen = seen.moved(moves.record_map, moves.remote_map)
         root_uid = (root or {}).get("uid", "")
         for action in moves.actions:
             if action.op == "move_remote":
                 parent = parent_rel(action.source)
-                action.from_parent = original_remote[parent].uid if parent else root_uid
+                action.from_parent = everything[parent].uid if parent else root_uid
         plan.moves = moves
     plan.remote = remote
 

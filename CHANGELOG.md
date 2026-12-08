@@ -48,6 +48,9 @@ ezproton stops with a message if the settings file still has `backup-root` or `s
 - A file that was moved and renamed at once could fail to move on Drive, again in every sync.
 - A file that disappeared from a new folder just before its upload stopped the whole sync.
 - Ctrl-C could hang while Drive was being listed.
+- Renaming a folder around an offloaded file brought the file back, and one that was also deleted here could
+  end up in Drive's trash. Rules now follow the folder around them, also for what isn't on this computer.
+- A sync could stop with an error after a file was moved out of a folder inside an offloaded one.
 
 ## 0.2.0 - 2026-12-06
 
