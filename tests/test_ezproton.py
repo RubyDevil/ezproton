@@ -5478,6 +5478,12 @@ class DocumentationTests(EzTestCase):
                     if anchor:
                         self.assertIn(anchor, anchors(target))
 
+    def test_it_says_that_it_is_not_from_proton(self):
+        said = "This is a third-party application not officially supported by Proton."
+        for page in ("README.md", "docs/ezproton-drive.md", "sdk/ezproton-drive.ts"):
+            self.assertIn(said, (self.ROOT / page).read_text(), page)
+        self.assertIn("not made by or affiliated with Proton", self.ok("--help").stdout)
+
     def test_the_tested_proton_drive_version_is_the_one_installed(self):
         version = re.search(r"^pinned_version=(.+)$", (self.ROOT / "install.sh").read_text(), re.M)[1]
         self.assertIn(f"tested with `proton-drive` {version}", (self.ROOT / "README.md").read_text())

@@ -1,19 +1,35 @@
-# ezproton
+<div align="center">
 
-Sync folders on a Linux computer with Proton Drive.
+<img src="assets/banner.svg" alt="ezproton: unofficial folder sync between Linux and Proton Drive" width="100%">
+
+[![CI](https://img.shields.io/github/actions/workflow/status/RubyDevil/ezproton/ci.yml?branch=main&label=CI&color=2a9d7f)](https://github.com/RubyDevil/ezproton/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/RubyDevil/ezproton?color=f6ae2d)](https://github.com/RubyDevil/ezproton/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-12302b)](LICENSE)
+[![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-12302b?logo=python&logoColor=white)](#install)
+[![Platform: Linux](https://img.shields.io/badge/platform-Linux-12302b?logo=linux&logoColor=white)](#install)
+[![Conventional Commits](https://img.shields.io/badge/commits-conventional-12302b)](https://www.conventionalcommits.org)
+
+[Install](#install) · [Get started](#get-started) · [Commands](#commands) · [Documentation](#documentation) · [Contributing](CONTRIBUTING.md)
+
+</div>
+
+ezproton keeps folders on a Linux computer in sync with Proton Drive. Your files stay normal files on Drive,
+so Proton's website and apps can open them.
+
+> [!IMPORTANT]
+> This is a third-party application not officially supported by Proton. See the [disclaimer](#disclaimer).
+
+## Features
 
 - **Two-way sync** between any local folder and any Drive folder, also one inside another on Drive, and of
   single files.
+- **In the background:** a service syncs files as they change.
 - **A mode for every file or folder:** both ways, upload only, download only, or not at all.
 - **Offloading:** keep old files on Drive only and get the disk space back. They stay visible as small
   placeholders, and come back when you ask.
-- **A background service** that syncs as files change.
 - **Careful with your files:** deletions go to a trash, big ones need your approval, and the last sync can
   be undone.
-
-Your files stay normal files on Drive, so Proton's website and apps can open them.
-
-> Unofficial: not made by or affiliated with Proton.
+- **Small:** one Python file, without dependencies besides Proton's command-line tool.
 
 ## Install
 
@@ -25,10 +41,14 @@ cd ezproton
 ./install.sh --user     # into ~/.local/bin; without --user, into /usr/local/bin for everyone (uses sudo)
 ```
 
-This also installs Proton's command-line tool, [`proton-drive`](https://proton.me/support/drive-cli), after
-checking its SHA-512. Add `--no-proton-drive` to skip that. ezproton is tested with `proton-drive` 0.9.0.
+This also installs:
 
-Run the installer again to update. `./install.sh --uninstall --user` removes ezproton, and leaves your
+- **The background service,** a systemd user service, and turns it on. It does nothing until you choose
+  folders. `--no-service` leaves it out, and `ezproton service off` turns it off later.
+- **Proton's command-line tool,** [`proton-drive`](https://proton.me/support/drive-cli), after checking its
+  SHA-512. `--no-proton-drive` leaves it out. ezproton is tested with `proton-drive` 0.9.0.
+
+To update, run `git pull` and the installer again. `./install.sh --uninstall --user` removes ezproton, and leaves your
 settings and files alone.
 
 ## Get started
@@ -36,10 +56,12 @@ settings and files alone.
 ```sh
 proton-drive auth login     # sign in, in your browser
 ezproton edit sync          # choose the folders, such as  ~/Music : /my-files/Music
-ezproton preview            # see what would happen
-ezproton sync               # do it
-ezproton service on         # from now on, sync by itself
+ezproton status             # see how it's going
 ```
+
+The service starts syncing when you save. To see what would happen first, run `ezproton pause` before
+`edit`, then `ezproton preview`, and `ezproton resume` when you're happy with it. Without the service,
+`ezproton sync` syncs once.
 
 The first sync only merges both sides: nothing is deleted.
 
@@ -96,7 +118,7 @@ programs expect them:
 Optional, and installed separately. Both only use the `ezproton` command.
 
 ```sh
-integrations/install.sh folio       # a Proton Drive menu in the Folio file manager
+integrations/install.sh folio       # an ezproton menu in the Folio file manager
 integrations/install.sh omarchy     # the sync status on the Omarchy bar
 integrations/install.sh --uninstall folio
 ```
@@ -110,15 +132,24 @@ Run the first one again after changing your pairs.
 - [ezproton-drive](docs/ezproton-drive.md): an experimental, faster way to hear about changes on Drive
 - [Changelog](CHANGELOG.md)
 
-## Development
+## Contributing
 
-ezproton is one Python file that uses only the standard library.
+Bug reports, ideas and pull requests are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md). Report
+vulnerabilities [privately](SECURITY.md).
 
-```sh
-python3 -m unittest discover tests                        # through proton-drive
-EZPROTON_TEST_SDK=1 python3 -m unittest discover tests    # through ezproton-drive
-node --test tests/sdk.test.ts                             # ezproton-drive itself
-```
+## Disclaimer
 
-The tests use stand-ins for Drive and never touch a real account. Some make random changes on both sides
-and check that no content is lost; `EZPROTON_RANDOM=50` tries more of them.
+**Not affiliated with Proton.** ezproton is an independent project. It's not made, endorsed, sponsored or
+supported by Proton AG. "Proton" and "Proton Drive" are trademarks of Proton AG, and are only used here to
+say what ezproton works with. For help with ezproton, open an issue here instead of asking Proton. Your use
+of Proton Drive is still subject to [Proton's terms](https://proton.me/legal/terms).
+
+**No responsibility for lost data.** Keeping your files safe comes first: hundreds of tests cover how
+ezproton syncs, fails and recovers, and random ones check that no content gets lost. Still, no software is
+free of bugs. ezproton comes as it is, without any warranty, and its authors are not responsible for lost or
+damaged data. Sync is not a backup: keep another copy of everything you can't afford to lose.
+
+## License
+
+[MIT](LICENSE). `ezproton-drive` is built with Proton's SDK, which has
+[its own MIT license](sdk/LICENSE.proton.md).

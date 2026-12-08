@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 677 128" width="677" height="128" role="img" aria-label="ezproton">
+<title>ezproton</title>
+<style>.a{stroke:#C77700}.b{stroke:#12302B}@media(prefers-color-scheme:dark){.a{stroke:#F6AE2D}.b{stroke:#FFF8E7}}</style>
+<rect width="128" height="128" rx="30" fill="#12302B"/><g transform="translate(-9.6 -9.6) scale(1.15)" fill="none" stroke-width="13" stroke-linecap="round" stroke-linejoin="round"><path stroke="#FFF8E7" d="M89 43 39 85"/><path stroke="#F6AE2D" d="M89 43H33M47 28 32 43 47 58"/><path stroke="#4FD1B0" d="M39 85H95M81 70 96 85 81 100"/></g>
+<g transform="translate(162 33) scale(1.12)" fill="none" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"><path class="a" d="M1 28H46M0.00 28.00A23 23 0 0 1 46.00 28.00M39.26 44.26A23 23 0 0 1 0.00 28.00M66 5H104L66 51H104"/><path class="b" d="M126 5V75M172.00 28.00A23 23 0 1 1 172.00 27.96M195 5V51M195 28A23 23 0 0 1 218 5M281.00 28.00A23 23 0 1 1 281.00 27.96M309 -13V39a12 12 0 0 0 12 12h4M298 5H325M388.00 28.00A23 23 0 1 1 388.00 27.96M411 5V51M411 27a20 22 0 0 1 40 0V51"/></g>
+</svg>

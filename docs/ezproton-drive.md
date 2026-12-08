@@ -20,6 +20,8 @@ ezproton-drive login        # it has its own login, next to that of proton-drive
 ezproton check              # says which program is used
 ```
 
+> This is a third-party application not officially supported by Proton.
+
 It's compiled on your computer, which needs `git` and [Bun](https://bun.sh) 1.4.2.
 `sdk/install.sh --uninstall --user` signs out and removes it.
 
@@ -29,7 +31,24 @@ halfway. Set `EZPROTON_DRIVE` to `proton-drive` or `ezproton-drive` to choose yo
 ## What it's made of
 
 The files in [`sdk/`](../sdk), and the source of Proton's own command-line tool at a fixed commit. Signing
-in, keys and the local cache are Proton's code, with the small changes in `sdk/proton.patch`. It
-identifies itself to Proton as ezproton, and sends no telemetry.
+in, keys and the local cache are Proton's code, with the small changes in `sdk/proton.patch`, under
+[Proton's MIT license](../sdk/LICENSE.proton.md). It sends no telemetry.
 
-Proton doesn't support it, and says the SDK isn't ready for use by others yet.
+## Proton's rules
+
+Proton has [guidelines](https://github.com/ProtonDriveApps/sdk#usage-guidelines-for-personal-projects) for
+programs that use the SDK:
+
+| Proton asks | Here |
+|---|---|
+| Only personal, non-commercial projects | ezproton is one. **Don't use `ezproton-drive` commercially** |
+| Use the SDK and the official addresses | Everything goes through the SDK, and its addresses aren't changed |
+| Say honestly which program it is | It identifies itself as `external-drive-ezproton`, with its version |
+| Follow Drive's events instead of looking through folders often | It asks for events every 30 seconds, and normally looks through everything once a day |
+| No Proton logos, trademarks or design | The logo, colors and design are ezproton's own, and it says everywhere that it's unofficial |
+| Say that it's not Proton's when signing in | `ezproton-drive login` starts with that |
+
+Proton says the SDK isn't ready for production use by others yet, and plans to change Drive's encryption
+around the end of 2026 or early 2027. From then on, `ezproton-drive` won't work until it's updated to an SDK
+that supports it. `EZPROTON_DRIVE=proton-drive` goes back to Proton's own tool, which needs its own update
+then.
