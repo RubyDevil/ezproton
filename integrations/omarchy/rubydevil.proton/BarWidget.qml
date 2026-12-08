@@ -66,7 +66,7 @@ BarWidget {
     if (row.offloaded_files) parts.push(strings.t("drive").arg(size(row.offloaded_bytes)))
     if (row.waiting_files) parts.push(strings.t("waiting").arg(size(row.waiting_bytes)))
     if (row.leaving_files) parts.push(strings.t("leaving").arg(size(row.leaving_bytes)))
-    return parts.join(" · ")
+    return parts.join("\n")
   }
   // Pairs, each followed by its folders that have a mode of their own.
   readonly property var rows: {
