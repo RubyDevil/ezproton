@@ -3,6 +3,13 @@
 The format follows [Keep a Changelog](https://keepachangelog.com), and versions follow
 [Semantic Versioning](https://semver.org).
 
+## [Unreleased]
+
+### Fixed
+- After a power cut or a system crash, files that weren't completely on the disk yet could look edited or
+  deleted here, and the next sync could copy that to Drive. Files are now on the disk before they count as
+  synced.
+
 ## [1.0.1] - 2026-12-08
 
 ### Fixed

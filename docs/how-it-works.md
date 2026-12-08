@@ -143,6 +143,8 @@ alone and reported.
   isn't synced.
 - **Interrupted syncs:** each finished step is saved at once, also when ezproton is killed. The next sync
   goes on from there, and `undo` can reverse it. A second Ctrl-C quits without waiting.
+- **Power cuts:** files are on the disk before they get their real names, and before ezproton records that
+  they're in sync. What's lost in a power cut isn't taken for something you edited or deleted.
 - **Files that change during a sync** are left for the next one. Files that can't be read or written are
   skipped and reported, and the rest goes on.
 - **One at a time:** a second sync refuses to start while one is running.

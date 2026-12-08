@@ -222,12 +222,33 @@ def is_under(rel, ancestor):
     return ancestor == "" or rel == ancestor or rel.startswith(ancestor + "/")
 
 
-def atomic_write(path, text):
+def atomic_write(path, text, lasting=True):
+    """Replace a file at once. lasting: a power cut leaves the old or the new one, and never an empty one.
+    That takes a moment, so it's not for logs and for what's written all the time."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = f"{path}.tmp{os.getpid()}"
     with open(tmp, "w") as handle:
         handle.write(text)
+        if lasting:
+            handle.flush()
+            os.fsync(handle.fileno())
     os.replace(tmp, path)
+
+
+def flush(folder):
+    """Wait until everything on this folder's file system is on the disk: content, names and times. For
+    many files that's a lot faster than one by one."""
+    try:
+        fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError:   # it's gone, or can't be read
+        os.sync()
+        return
+    try:
+        if ctypes.CDLL(None, use_errno=True).syncfs(fd) < 0:
+            number = ctypes.get_errno()
+            raise OSError(number, os.strerror(number))
+    finally:
+        os.close(fd)
 
 
 def read_json(path, default):
@@ -443,7 +464,7 @@ class Progress:
     @staticmethod
     def write(what):
         try:
-            atomic_write(os.path.join(STATE_DIR, "progress.json"), json.dumps(what))
+            atomic_write(os.path.join(STATE_DIR, "progress.json"), json.dumps(what), lasting=False)
         except OSError:
             pass
 
@@ -1559,8 +1580,21 @@ def load_state(entry):
     return read_json(state_path(entry), {}).get("items", None)
 
 
+class NotOnDisk(EzError):
+    """Files couldn't be written to the disk after all, so they mustn't be on record as synced."""
+
+
 def save_state(entry, items):
-    atomic_write(state_path(entry), json.dumps({"local": entry.local, "items": items}))
+    """The files go to the disk before the record that says they're in sync. After a power cut, a file
+    that's older than its record would look edited or deleted here, and Drive would follow."""
+    try:
+        flush(entry.base)
+    except OSError as error:
+        raise NotOnDisk(f"{show(entry.base)} couldn't be written to the disk ({error.strerror}), so this sync isn't on "
+                        "record. The next one compares both sides again.")
+    path = state_path(entry)
+    atomic_write(path, json.dumps({"local": entry.local, "items": items}))
+    flush(os.path.dirname(path))
 
 
 # What ezproton remembers about rules, in rules.json:
@@ -3271,7 +3305,13 @@ def run_sync(plan, drive, outcome):
                     streamed[staging] = streamed.get(staging, 0) + delta
                     downloading.advance(0, delta)
 
-                return drive.download(sources, staging, on_progress=arrived)
+                result = drive.download(sources, staging, on_progress=arrived)
+                try:
+                    flush(staging)   # before they get their real names
+                except OSError:
+                    shutil.rmtree(staging, ignore_errors=True)
+                    return False, False
+                return result
 
             pool = Pool(DOWNLOAD_WORKERS)
             try:
@@ -3407,6 +3447,8 @@ def run_sync(plan, drive, outcome):
                     drop_placeholder(lpath(rel))
             except OSError:
                 pass
+    except NotOnDisk:
+        raise
     except BaseException:
         # Moves that never happened mustn't be on record as done.
         undo_moves(plan, unsettled_moves(plan, settled), new_state, original)
@@ -3503,8 +3545,8 @@ def free_files(actions, drive, outcome, rpath, lpath, forget, save):
     """Remove laptop copies that Drive has. This is the one place where ezproton deletes without a
     trash, since the trash would still take the space. So each file is read in full and compared
     with a fresh listing of its Drive folder first. The placeholder comes before anything else and
-    the deletion last, with the record saved in between: stopped anywhere, nothing is lost, and a
-    file that's gone here is never taken for one you deleted."""
+    the deletion last, with the record saved in between, each on the disk before the next: stopped
+    anywhere, nothing is lost, and a file that's gone here is never taken for one you deleted."""
     phase = PROGRESS.phase("Freeing space", total=len(actions), total_bytes=sum(a.local.size for a in actions))
     folders = sorted({parent_rel(a.rel) for a in actions})
     with Pool(LIST_WORKERS) as pool:
@@ -3674,7 +3716,7 @@ def start_record(entry, started, outcome):
 
 def write_record(entry, result, started, outcome, drive, message=""):
     log_path = run_path(entry)[:-5] + ".log"
-    atomic_write(log_path, "\n".join(drive.log) if drive else message)
+    atomic_write(log_path, "\n".join(drive.log) if drive else message, lasting=False)
     record = {
         "local": entry.local,
         "remote": entry.remote,
@@ -3849,7 +3891,7 @@ def print_plan(plan, full=False):
 
 def save_plan_list(texts):
     path = os.path.join(STATE_DIR, "preview.txt")
-    atomic_write(path, "\n".join(texts))
+    atomic_write(path, "\n".join(texts), lasting=False)
     return path
 
 
@@ -3895,7 +3937,7 @@ def kept_log(name, log, run):
     finally:
         if log:
             with contextlib.suppress(OSError):
-                atomic_write(path, "\n".join(log))
+                atomic_write(path, "\n".join(log), lasting=False)
 
 
 def cmd_sync(paths, options):
@@ -4912,7 +4954,7 @@ class Service:
         command = [sys.executable, os.path.abspath(__file__), "sync", "--quiet"]
         env = dict(os.environ, EZPROTON_SERVICE="1", NO_COLOR="1")
         if what == "changed":
-            atomic_write(service_path("changed.json"), json.dumps(argument))
+            atomic_write(service_path("changed.json"), json.dumps(argument), lasting=False)
             env["EZPROTON_CHANGED"] = service_path("changed.json")
             self.changed = {}
         else:
@@ -4991,7 +5033,7 @@ class Service:
         self.pending = bool(self.changed)
         atomic_write(service_path("service.json"), json.dumps(
             {"pid": os.getpid(), "state": self.state, "message": self.message, "since": self.since,
-             "pending": self.pending and self.state != "off", "last_ok": self.last_ok}))
+             "pending": self.pending and self.state != "off", "last_ok": self.last_ok}), lasting=False)
 
     def run(self):
         self.say("idle")
@@ -5548,7 +5590,7 @@ def entry_point():
         import traceback
         path = os.path.join(STATE_DIR, "crash.log")
         try:
-            atomic_write(path, traceback.format_exc())
+            atomic_write(path, traceback.format_exc(), lasting=False)
         except OSError:
             path = None
         print(f"{RED}ezproton: unexpected error: {type(error).__name__}: {error}{RESET}", file=sys.stderr)

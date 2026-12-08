@@ -3093,6 +3093,122 @@ class ConfusingTests(MeanwhileTestCase):
         self.assertEqual((self.read("Music/b/c"), self.desktop_trash()), ("b/c", {}))
 
 
+class PowerCutTests(EzTestCase):
+    """What's on the disk first. A power cut can undo everything that came after the last flush."""
+
+    def watch(self, *args, broken=""):
+        """Run ezproton, and return what it did to files, in order: (what, path). broken: flushing a
+        folder that matches this fails."""
+        log, script = self.tmp / "order.log", self.tmp / "watched.py"
+        log.write_text("")
+        script.write_text(f"""
+import errno, os, sys
+source = open({str(EZPROTON)!r}).read()
+head, rest = source.rsplit("if __name__", 1)
+def note(what, path):
+    with open({str(log)!r}, "a") as handle:
+        handle.write(what + "\\t" + os.fspath(path) + "\\n")
+def watched(what, do, path_of):
+    def wrapper(*args, **kwargs):
+        result = do(*args, **kwargs)
+        note(what, path_of(*args))
+        return result
+    return wrapper
+os.fsync = watched("fsync", os.fsync, lambda fd: os.readlink(f"/proc/self/fd/{{fd}}"))
+os.replace = watched("name", os.replace, lambda source, target: target)
+os.rename = watched("name", os.rename, lambda source, target: target)
+os.unlink = watched("remove", os.unlink, lambda path, **_: path)
+sys.argv = ["ezproton", *{list(args)!r}]
+__file__ = {str(EZPROTON)!r}
+exec(head, globals())
+really_flush = flush
+def flush(folder):
+    if {broken!r} and re.search({broken!r}, folder):
+        raise OSError(errno.EIO, os.strerror(errno.EIO))
+    really_flush(folder)
+    note("flush", folder)
+exec("if __name__" + rest, globals())
+""")
+        result = subprocess.run([sys.executable, str(script)], env=self.env, capture_output=True, text=True, timeout=60)
+        steps = [tuple(line.split("\t")) for line in log.read_text().splitlines()]
+        return result, [(what, path.replace(str(self.home) + "/", "")) for what, path in steps]
+
+    def assertOrder(self, steps, *wanted):
+        """These steps are there, in this order. Each is (what, part of the path)."""
+        rest = iter(steps)
+        for what, part in wanted:
+            self.assertTrue(any(did == what and part in path for did, path in rest), f"{what} {part}\n{steps}")
+
+    def setUp(self):
+        super().setUp()
+        self.sync("~/Music : /my-files/Music")
+        self.mkfile("Music/a", "A")
+        self.ok("sync")
+        self.record = next((self.state / "sync").glob("*.json"))
+        self.recorded = f"ezproton/sync/{self.record.name}"
+
+    def test_a_download(self):
+        self.drive_put("/my-files/Music/a", "changed")
+        self.drive_put("/my-files/Music/new/b", "B")
+        result, steps = self.watch("sync")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for path in ("Music/a", "Music/new"):
+            self.assertOrder(steps, ("flush", "Music/.ezproton-tmp/"), ("name", path), ("flush", "Music"),
+                             ("fsync", self.recorded), ("name", self.recorded), ("flush", "ezproton/sync"))
+        named = max(i for i, step in enumerate(steps) if step in (("name", "Music/a"), ("name", "Music/new")))
+        recorded = next(i for i, (what, path) in enumerate(steps) if what == "name" and path.endswith(self.recorded))
+        self.assertIn(("flush", "Music"), steps[named:recorded])
+
+    def test_an_upload(self):
+        """What was saved just before may not be on the disk yet either."""
+        self.mkfile("Music/a", "edited")
+        _, steps = self.watch("sync")
+        self.assertOrder(steps, ("flush", "Music"), ("name", self.recorded))
+
+    def test_offloading(self):
+        self.write_config("rules", "~/Music/a : offload : 0m\n")
+        result, steps = self.watch("sync")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.home / "Music/a").exists())
+        self.assertOrder(steps, ("fsync", "Music/a.offloaded"), ("name", "Music/a.offloaded"), ("flush", "Music"),
+                         ("name", self.recorded), ("flush", "ezproton/sync"), ("remove", "Music/a"))
+        self.assertEqual([step for step in steps if step == ("remove", "Music/a")], [("remove", "Music/a")])
+
+    def test_rules(self):
+        _, steps = self.watch("mode", "~/Music/a", "upload")
+        self.assertOrder(steps, ("fsync", "ezproton/rules.tmp"), ("name", "ezproton/rules"))
+        self.assertOrder(steps, ("fsync", "ezproton/rules.json"), ("name", "ezproton/rules.json"))
+
+    def test_nothing_to_do_flushes_nothing(self):
+        self.ok("sync")
+        result, steps = self.watch("sync")
+        self.assertIn("nothing to do", result.stdout)
+        self.assertEqual([path for what, path in steps if what == "flush"], [])
+
+    def test_a_download_that_cant_be_written_to_the_disk(self):
+        self.drive_put("/my-files/Music/a", "changed")
+        self.drive_put("/my-files/Music/new/b", "B")
+        result, _ = self.watch("sync", broken="/.ezproton-tmp/")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("download failed", result.stdout)
+        self.assertEqual((self.read("Music/a"), self.read("Music/new/b")), ("A", None))
+        self.ok("sync")
+        self.assertEqual((self.read("Music/a"), self.read("Music/new/b")), ("changed", "B"))
+
+    def test_nothing_is_on_record_that_isnt_on_the_disk(self):
+        before = self.record.read_text()
+        self.drive_put("/my-files/Music/b", "B")
+        self.write_config("rules", "~/Music/a : offload : 0m\n")
+        result, _ = self.watch("sync", broken="/Music$")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(self.record.read_text(), before)
+        self.assertEqual(self.read("Music/a"), "A")   # not offloaded
+        self.assertIn("couldn't be written to the disk", result.stderr)
+        self.ok("sync")
+        self.assertEqual((self.read("Music/a"), self.read("Music/b")), (None, "B"))
+        self.assertEqual((self.drive_read("/my-files/Music/a"), self.desktop_trash(), self.drive_trash_names()), ("A", {}, []))
+
+
 class CrashTests(EzTestCase):
     """What ezproton says about its own mistakes."""
 
