@@ -33,7 +33,7 @@ import time
 import urllib.parse
 from dataclasses import dataclass, field, replace
 
-VERSION = "0.3.0"
+VERSION = "1.0.0"
 DRIVE_ROOT = "/my-files"
 TMP_NAME = ".ezproton-tmp"
 UPLOAD_WORKERS = 4

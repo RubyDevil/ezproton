@@ -5484,6 +5484,9 @@ class DocumentationTests(EzTestCase):
             self.assertIn(said, (self.ROOT / page).read_text(), page)
         self.assertIn("not made by or affiliated with Proton", self.ok("--help").stdout)
 
+    def test_the_changelog_has_this_version(self):
+        self.assertIn(f"\n## [{load_ezproton().VERSION}] - ", (self.ROOT / "CHANGELOG.md").read_text())
+
     def test_the_tested_proton_drive_version_is_the_one_installed(self):
         version = re.search(r"^pinned_version=(.+)$", (self.ROOT / "install.sh").read_text(), re.M)[1]
         self.assertIn(f"tested with `proton-drive` {version}", (self.ROOT / "README.md").read_text())

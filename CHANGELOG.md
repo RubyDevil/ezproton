@@ -1,6 +1,11 @@
 # Changelog
 
-## 0.3.0 (unreleased)
+The format follows [Keep a Changelog](https://keepachangelog.com), and versions follow
+[Semantic Versioning](https://semver.org).
+
+## [1.0.0] - 2026-12-07
+
+The first stable release.
 
 ### Removed
 - `ezproton backup`, with its `backup` file and the `backup-root` setting. A pair in `upload` mode
@@ -12,6 +17,11 @@
 ezproton stops with a message if the settings file still has `backup-root` or `separator`: delete those lines.
 
 ### Changed
+- The installer also installs the background service and turns it on. `--no-service` leaves it out, and an
+  update leaves it on or off, as it was.
+- The service looks through Drive every 6 hours instead of every 30 minutes (`drive-check`), as Proton asks
+  programs not to do that often. With `ezproton-drive` it still hears about changes within a minute.
+- The Folio menu, the Omarchy widget and notifications are called ezproton instead of Proton Drive.
 - `undo last` is now `undo`.
 - `ezproton COMMAND --help` explains that command, and `ezproton --help` is a short list.
 - `check` exits with 1 when it can't reach Drive.
@@ -34,8 +44,10 @@ ezproton stops with a message if the settings file still has `backup-root` or `s
 - A file that disappeared from a new folder just before its upload stopped the whole sync.
 - Ctrl-C could hang while Drive was being listed.
 
-## 0.2.0
+## 0.2.0 - 2026-12-06
 
 - Modes per file or folder: two-way, upload, download, offload or ignore.
 - Offloading: files on Drive only, with placeholders here.
 - The background service, `status`, and the optional Folio and Omarchy integrations.
+
+[1.0.0]: https://github.com/RubyDevil/ezproton/releases/tag/v1.0.0
