@@ -23,6 +23,7 @@ jobs:
       - name: Publish, with this version's part of the changelog
         run: |
           awk -v version="${GITHUB_REF_NAME#v}" '/^## /{on = index($0, "## [" version "]") == 1; next} /^\[/{next} on' CHANGELOG.md |
+            sed -zE 's/\n  +/ /g' |   # GitHub shows every line break in release notes
             sed -E "s#\]\(((docs/|README)[^)]*)\)#](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/\1)#g" >notes.md
           test -s notes.md
           gh release create "$GITHUB_REF_NAME" --verify-tag --title "ezproton ${GITHUB_REF_NAME#v}" --notes-file notes.md
