@@ -1462,6 +1462,7 @@ class ProgramTests(EzTestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn('Log in with "ezproton-drive login"', result.stderr)
         program = self.tmp / "bin/ezproton-drive"
+        self.env["PATH"] = str(program.parent)   # never a real one that's installed
         program.chmod(0o644)
         self.assertIn("ezproton-drive can't be started: Permission denied", self.run_ez("sync").stderr)
         program.unlink()
