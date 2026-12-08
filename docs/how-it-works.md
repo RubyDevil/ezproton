@@ -93,7 +93,8 @@ ezproton restore ~/School/2024                     # back for good
 
 ## The service
 
-`ezproton service on` starts a systemd user service that syncs by itself, now and at every login.
+A systemd user service that syncs by itself. The installer turns it on, and `ezproton service on` and `off`
+switch it, now and for every login. Until there are folders to sync, it only waits for them.
 
 - **Changes here** are synced a few seconds after they stop.
 - **Changes on Drive** are found by looking through it every `drive-check` (30 minutes), or less often
@@ -108,7 +109,7 @@ ezproton restore ~/School/2024                     # back for good
 - **`off` is refused** while something is still to be synced. `systemctl --user disable --now ezproton`
   stops it anyway; the next sync picks up what's left.
 
-Run `ezproton preview` before turning it on, and set big files that keep changing, such as virtual
+A new pair is synced as soon as it's saved. To run `ezproton preview` first, `pause` before adding it. Set big files that keep changing, such as virtual
 machines, to `ignore`: every change uploads the whole file again.
 
 ## Undo

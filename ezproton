@@ -5235,7 +5235,7 @@ class Service:
         """Take in what changed on Drive. Without ezproton-drive, only full syncs find out."""
         now = time.time()
         if self.reports is None:
-            if now >= self.ask_at and not self.config.problems and not self.busy() \
+            if now >= self.ask_at and self.config.pairs and not self.config.problems and not self.busy() \
                     and paused_until(load_memory()) is None \
                     and os.environ.get("EZPROTON_DRIVE") != CliDrive.PROGRAM and shutil.which(SdkDrive.PROGRAM):
                 self.reports = Reports(self.config.pairs, self.event)
@@ -5449,8 +5449,6 @@ def unfinished(memory):
 
 
 def switch_service(on):
-    if on and not config_or_die().pairs:
-        raise EzError(NO_PAIRS)
     command = ["systemctl", "--user", "enable" if on else "disable", "--now", "ezproton.service"]
     why = unfinished(load_memory()) if not on and service_is_running() else ""
     if why:
@@ -5465,6 +5463,8 @@ def switch_service(on):
     if not on and service_is_running():
         raise EzError("the service was started some other way, and is still running.")
     print("The service is on, now and at every login." if on else "The service is off. Nothing syncs by itself.")
+    if on and not load_config().pairs:
+        print(NO_PAIRS)
     return OK
 
 
@@ -5474,8 +5474,6 @@ def cmd_service(words, options):
     if words:
         raise UsageError("use: ezproton service [on|off]")
     config = config_or_die()
-    if not config.pairs:
-        raise EzError(NO_PAIRS)
     os.makedirs(STATE_DIR, exist_ok=True)
     with open(service_path("service.lock"), "w") as handle:
         try:
@@ -5483,7 +5481,7 @@ def cmd_service(words, options):
         except OSError:
             raise EzError("the service is already running.")
         service = Service()
-        print(f"Watching {', '.join(show(p.local) for p in config.pairs)}.", flush=True)
+        print(f"Watching {', '.join(show(p.local) for p in config.pairs)}." if config.pairs else NO_PAIRS, flush=True)
         try:
             service.run()
         except (Interrupted, KeyboardInterrupt):
@@ -5845,6 +5843,9 @@ def cmd_edit(names, options):
                 change_place(source, target, before.rules)
         if not config.problems:
             update_links(load_config())
+            if {p.key for p in config.pairs} - {p.key for p in before.pairs} and service_is_running() \
+                    and paused_until(load_memory()) is None:
+                print("The service starts syncing now. To look first: ezproton pause, then ezproton preview.")
         return OK
     finally:
         if os.path.exists(tmp):

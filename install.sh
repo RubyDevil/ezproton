@@ -3,6 +3,7 @@
 #
 #   ./install.sh                     install for everyone into /usr/local/bin (uses sudo)
 #   ./install.sh --user              install just for you into ~/.local/bin
+#   ./install.sh --no-service        don't install the background service
 #   ./install.sh --no-proton-drive   don't install or update Proton's proton-drive
 #   ./install.sh --uninstall [--user]
 #
@@ -25,14 +26,15 @@ declare -A pinned_sha512=(
 )
 
 usage() {
-    sed -n '2,9p' "${BASH_SOURCE[0]:-/dev/null}" 2>/dev/null | sed 's/^# \{0,1\}//' ||
-        echo "Usage: install.sh [--user] [--no-proton-drive] [--uninstall]"
+    sed -n '2,10p' "${BASH_SOURCE[0]:-/dev/null}" 2>/dev/null | sed 's/^# \{0,1\}//' ||
+        echo "Usage: install.sh [--user] [--no-service] [--no-proton-drive] [--uninstall]"
 }
 
-user=false proton=true uninstall=false
+user=false service=true proton=true uninstall=false
 for arg in "$@"; do
     case "$arg" in
         --user) user=true ;;
+        --no-service) service=false ;;
         --no-proton-drive) proton=false ;;
         --uninstall) uninstall=true ;;
         -h | --help) usage; exit 0 ;;
@@ -103,18 +105,6 @@ python3 -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' "$temporary/ez
 "${sudo[@]}" install -m 755 -- "$temporary/ezproton" "$bin_dir/ezproton.new"
 "${sudo[@]}" mv -f -- "$bin_dir/ezproton.new" "$bin_dir/ezproton"
 say "Installed $("$bin_dir/ezproton" --version) at $bin_dir/ezproton."
-sed -i "s|@BIN@|$bin_dir|g" "$temporary/ezproton.service"
-if $user; then
-    mkdir -p -- "$unit_dir"
-else
-    # With a strict umask, mkdir would make folders that only root can open.
-    "${sudo[@]}" install -d -m 755 -- "$(dirname -- "$unit_dir")" "$unit_dir"
-fi
-"${sudo[@]}" install -m 644 -- "$temporary/ezproton.service" "$unit_dir/ezproton.service"
-if command -v systemctl >/dev/null && systemctl --user daemon-reload 2>/dev/null; then
-    systemctl --user try-restart ezproton.service 2>/dev/null || true
-    say "To sync by itself in the background: ezproton service on"
-fi
 
 # --- proton-drive -----------------------------------------------------------------------
 
@@ -209,6 +199,34 @@ if $proton; then
     install_proton_drive || status=1
 fi
 
+# --- The service ------------------------------------------------------------------------
+
+install_service() {
+    local unit=$unit_dir/ezproton.service new=true
+    [[ ! -e "$unit" ]] || new=false
+    sed -i "s|@BIN@|$bin_dir|g" "$temporary/ezproton.service"
+    if $user; then
+        mkdir -p -- "$unit_dir"
+    else
+        # With a strict umask, mkdir would make folders that only root can open.
+        "${sudo[@]}" install -d -m 755 -- "$(dirname -- "$unit_dir")" "$unit_dir"
+    fi
+    "${sudo[@]}" install -m 644 -- "$temporary/ezproton.service" "$unit"
+    if ! $user && ((EUID == 0)); then
+        say "Installed the background service. Everyone turns on their own: ezproton service on"
+    elif ! systemctl --user daemon-reload 2>/dev/null; then
+        say "The background service needs systemd. Without it, run \"ezproton service\" yourself."
+    elif $new; then
+        "$bin_dir/ezproton" service on || true
+    fi
+}
+
+if $service; then
+    install_service
+fi
+# An update leaves the service on or off, as it was.
+systemctl --user try-restart ezproton.service 2>/dev/null || true
+
 case ":$PATH:" in
     *":$bin_dir:"*) ;;
     *)
@@ -222,5 +240,6 @@ esac
 if ((status == 0)); then
     say ""
     say "Next: proton-drive auth login, then ezproton edit sync."
+    say "ezproton is unofficial: not made by, affiliated with or supported by Proton."
 fi
 exit "$status"

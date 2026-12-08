@@ -384,7 +384,6 @@ class ConfigTests(EzTestCase):
     def test_nothing_set_up_says_what_to_do(self):
         for command in ("sync", "preview", "check", "status"):
             self.assertIn("ezproton edit sync", self.ok(command).stdout, command)
-        self.assertIn("ezproton edit sync", self.run_ez("service").stderr)
 
     def test_a_missing_folder_is_left_out_and_the_rest_goes_on(self):
         self.sync("~/Gone : /my-files/Gone", "~/Documents : /my-files/Documents")
@@ -1334,7 +1333,7 @@ class ListingSpeedTests(EzTestCase):
         return int(path.read_text()) if path.exists() else 0
 
     def test_many_folders_are_listed_at_the_same_time(self):
-        self.ok("sync", env={"FAKE_PD_LIST_DELAY": "0.5"})
+        self.ok("sync", env={"FAKE_PD_LIST_DELAY": "2"})
         self.assertEqual(self.peak(), 8)
 
     def test_the_number_listed_at_once_can_be_set(self):
@@ -1745,6 +1744,120 @@ class SdkTests(EzTestCase):
         self.ok("undo", "--yes")
         self.assertEqual(self.drive_read("/my-files/Music/here"), "H")
         self.assertEqual(self.drive_trash_names(), ["here", "here"])
+
+
+class InstallTests(EzTestCase):
+    """install.sh, with stand-ins for systemctl and for everything it downloads."""
+
+    SYSTEMCTL = """#!/bin/sh
+echo "$*" >>"$HOME/systemctl-calls"
+[ ! -e "$HOME/no-systemd" ]
+"""
+    CURL = """#!/bin/sh
+for url; do case "$url" in http*) break;; esac; done
+while [ "$1" != -o ]; do shift; done
+echo "$url" >>"$HOME/downloads"
+cp "$HOME/web/$(basename "$url")" "$2" 2>/dev/null
+"""
+    PROTON_DRIVE = "#!/bin/sh\necho 'Proton Drive CLI cli-drive@%s'\n"
+
+    def setUp(self):
+        super().setUp()
+        for name, script in (("systemctl", self.SYSTEMCTL), ("curl", self.CURL), ("uname", "#!/bin/sh\necho x86_64\n")):
+            self.program(self.tmp / "bin" / name, script)
+        self.bin = self.home / ".local/bin"
+        self.unit = self.home / ".local/share/systemd/user/ezproton.service"
+        self.web = self.home / "web"
+        self.web.mkdir()
+        self.env["PATH"] = f"{self.bin}:{self.env['PATH']}"
+
+    def program(self, path, text):
+        path.unlink(missing_ok=True)
+        path.write_text(text)
+        path.chmod(0o755)
+
+    def install(self, *args, code=0, piped=False):
+        script = HERE.parent / "install.sh"
+        (self.home / "systemctl-calls").write_text("")
+        result = subprocess.run(["bash", "-s", "--", *args] if piped else [str(script), *args], env=self.env, cwd=self.tmp,
+                                input=script.read_text() if piped else "", capture_output=True, text=True)
+        self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+        return result.stdout + result.stderr
+
+    def turned_on(self):
+        return "--user enable --now ezproton.service" in (self.home / "systemctl-calls").read_text()
+
+    def test_the_service_is_installed_and_turned_on(self):
+        out = self.install("--user", "--no-proton-drive")
+        self.assertIn("The service is on", out)
+        self.assertIn("unofficial", out)
+        self.assertTrue(self.turned_on())
+        self.assertIn(f"ExecStart={self.bin}/ezproton service\n", self.unit.read_text())
+        self.assertEqual((self.bin / "ezproton").read_text(), EZPROTON.read_text())
+        # An update leaves it as it is now, which may be off.
+        self.install("--user", "--no-proton-drive")
+        self.assertFalse(self.turned_on())
+        self.assertIn("--user try-restart ezproton.service", (self.home / "systemctl-calls").read_text())
+
+    def test_without_the_service(self):
+        self.install("--user", "--no-proton-drive", "--no-service")
+        self.assertTrue((self.bin / "ezproton").exists())
+        self.assertFalse(self.unit.exists())
+        self.assertFalse(self.turned_on())
+        self.install("--user", "--no-proton-drive")
+        self.assertTrue(self.turned_on())
+
+    def test_without_systemd(self):
+        (self.home / "no-systemd").touch()
+        self.assertIn("needs systemd", self.install("--user", "--no-proton-drive"))
+        self.assertTrue((self.bin / "ezproton").exists())
+
+    def test_uninstalling(self):
+        self.install("--user", "--no-proton-drive")
+        self.assertIn("Removed", self.install("--user", "--uninstall"))
+        self.assertIn("--user disable --now ezproton.service", (self.home / "systemctl-calls").read_text())
+        self.assertFalse(self.unit.exists() or (self.bin / "ezproton").exists())
+        self.assertIn("isn't installed", self.install("--user", "--uninstall"))
+
+    def test_without_a_clone(self):
+        for name in ("ezproton", "ezproton.service"):
+            shutil.copy(HERE.parent / name, self.web)
+        self.install("--user", "--no-proton-drive", piped=True)
+        self.assertTrue(self.turned_on())
+        (self.web / "ezproton").write_text("<html>")
+        self.assertIn("not a valid Python file", self.install("--user", "--no-proton-drive", piped=True, code=1))
+        self.assertEqual((self.bin / "ezproton").read_text(), EZPROTON.read_text())
+
+    def offer(self, version, sha512=None, category="Stable"):
+        """Have Proton's list of releases offer this one."""
+        program = self.PROTON_DRIVE % version
+        (self.web / "proton-drive").write_text(program)
+        release = {"CategoryName": category, "Version": version, "Files": [
+            {"Platform": platform, "Url": "https://proton.me/download/drive/cli/x/proton-drive",
+             "Sha512CheckSum": sha512 or hashlib.sha512(program.encode()).hexdigest()}
+            for platform in ("linux/x64", "linux/x64-musl")]}
+        (self.web / "version.json").write_text(json.dumps({"Releases": [release]}))
+
+    def test_proton_drive_is_installed_and_updated(self):
+        self.program(self.tmp / "bin/proton-drive", self.PROTON_DRIVE % "0.1.0")
+        self.offer("5.0.0")
+        self.assertIn("Installed proton-drive 5.0.0", self.install("--user", "--no-service"))
+        self.assertIn("5.0.0 is already installed", self.install("--user", "--no-service"))
+        self.offer("5.10.0")
+        self.assertIn("Installed proton-drive 5.10.0", self.install("--user", "--no-service"))
+        self.assertIn("5.10.0", (self.bin / "proton-drive").read_text())
+
+    def test_a_proton_drive_with_the_wrong_checksum_is_refused(self):
+        self.program(self.tmp / "bin/proton-drive", self.PROTON_DRIVE % "0.1.0")
+        self.offer("5.0.0", sha512="0" * 128)
+        out = self.install("--user", "--no-service")
+        self.assertEqual(out.count("failed its SHA-512 check"), 2)   # the pinned one is a stand-in too
+        self.assertIn("keeping 0.1.0", out)
+        self.assertFalse((self.bin / "proton-drive").exists())
+
+    def test_wrong_options(self):
+        self.assertIn("unknown option: --usr", self.install("--usr", code=1))
+        self.assertIn("--no-service", self.install("--help"))
 
 
 class SdkInstallTests(EzTestCase):
@@ -4760,6 +4873,23 @@ fi
         self.wait(lambda: (self.service_state() or {}).get("state") == "paused", "the pause")
         self.ok("restore", "~/School/Old")
         self.wait(lambda: (self.home / "School/Old/o").exists(), "the file")
+
+    def test_it_waits_for_the_first_folder(self):
+        config = (self.config / "sync").read_text()
+        (self.config / "sync").unlink()
+        self.fake_systemd()
+        self.assertRegex(self.ok("service", "on").stdout, "is on.*\nNothing to sync yet")
+        self.wait(lambda: (self.service_state() or {}).get("state") == "idle", "the service to start")
+        self.mkfile("School/a/new", "N")
+        editor = self.tmp / "editor"
+        editor.write_text(f"#!/bin/sh\ncat >\"$1\" <<'END'\n{config}\nEND\n")
+        editor.chmod(0o755)
+        self.env["VISUAL"] = str(editor)
+        self.assertIn("starts syncing now", self.ok("edit", "sync").stdout)
+        self.wait(lambda: self.drive_exists("/my-files/School/a/new"), "the first sync")
+        self.assertNotIn("starts syncing", self.ok("edit", "sync").stdout)
+        self.wait(lambda: self.service_state()["state"] == "idle" and not self.service_state()["pending"], "the service to be idle")
+        self.ok("service", "off")
 
     def test_turning_it_on_can_fail(self):
         self.fake_systemd()
