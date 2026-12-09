@@ -1661,7 +1661,7 @@ class InstallTests(InstallTestCase):
         plugin.write_text("an older one")
         self.assertIn("Updated the Folio menu", self.install("--user"))
         self.assertEqual(plugin.read_text(), (HERE.parent / "integrations/folio/proton-drive/proton-drive").read_text())
-        self.install("--user", "--uninstall")
+        self.install("--user", "--uninstall", "--yes")
         self.assertFalse((self.home / ".local/share/ezproton").exists())
 
     def test_without_the_service(self):
@@ -1680,16 +1680,16 @@ class InstallTests(InstallTestCase):
     def test_uninstalling(self):
         self.install("--user")
         (self.home / "ran").unlink()
-        self.assertIn("Removed", self.install("--user", "--uninstall"))
+        self.assertIn("Removed", self.install("--user", "--uninstall", "--yes"))
         self.assertIn("--user disable --now ezproton.service", (self.home / "systemctl-calls").read_text())
         self.assertEqual((self.unit.exists(), os.listdir(self.bin)), (False, []))
         self.assertEqual(self.read("ran"), "logout\n")
-        self.assertIn("isn't installed", self.install("--user", "--uninstall"))
+        self.assertIn("isn't installed", self.install("--user", "--uninstall", "--yes"))
 
     def test_uninstalling_offline_says_that_the_session_stays(self):
         self.install("--user")
         (self.home / "offline").touch()
-        self.assertIn("Couldn't sign out", self.install("--user", "--uninstall"))
+        self.assertIn("Couldn't sign out", self.install("--user", "--uninstall", "--yes"))
         self.assertEqual(os.listdir(self.bin), [])
 
     def test_without_a_clone(self):
@@ -1925,6 +1925,110 @@ class UpdateTests(InstallTestCase):
         self.installed = EZPROTON
         self.serve()
         self.assertFalse((self.state / "update.json").exists())
+
+
+class UninstallTests(InstallTestCase):
+    """ezproton uninstall, as it was installed."""
+
+    def setUp(self):
+        super().setUp()
+        self.mkfile("School/a", "AAA")
+        self.mkfile("School/Old/b", "BBB")
+        self.sync("~/School : /my-files/School")
+        self.ok("sync")
+        self.install("--user")
+        self.installed = self.bin / "ezproton"
+
+    def uninstall(self, *args, code=0):
+        result = subprocess.run([str(self.installed), "uninstall", *args], env=self.env, cwd=self.home, input="",
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+        return result.stdout + result.stderr
+
+    def test_it_asks_and_keeps_files_settings_and_records(self):
+        self.assertIn("needs confirmation", self.uninstall(code=1))
+        for answer in ("", "n"):
+            self.assertIn("Nothing was changed", self.run_tty("uninstall", program=(str(self.installed),), answers=[answer])[1])
+        self.assertTrue(self.installed.exists() and self.unit.exists())
+        self.assertNotIn("disable", self.read("systemctl-calls"))
+        (self.home / "ran").unlink()
+        code, out = self.run_tty("uninstall", program=(str(self.installed),), answers=["y"])
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("offloaded", out)
+        self.assertEqual((os.listdir(self.bin), self.unit.exists()), ([], False))
+        self.assertFalse((self.home / ".local/share/ezproton").exists())
+        self.assertIn("--user disable --now ezproton.service", self.read("systemctl-calls"))
+        self.assertEqual(self.read("ran"), "logout\n")
+        self.assertEqual((self.read("School/a"), self.drive_read("/my-files/School/a")), ("AAA", "AAA"))
+        self.assertTrue((self.config / "sync").exists() and list(self.state.glob("*.json")))
+
+    def test_purge(self):
+        self.assertIn("also removes your settings and records", self.uninstall("--purge", "--yes"))
+        self.assertFalse(self.config.exists() or self.state.exists())
+        self.assertEqual((self.read("School/a"), self.drive_read("/my-files/School/a")), ("AAA", "AAA"))
+
+    def test_it_warns_about_offloaded_files(self):
+        self.ok("offload", "--now", "School/Old")
+        self.assertFalse((self.home / "School/Old/b").exists())
+        code, out = self.run_tty("uninstall", program=(str(self.installed),), answers=["n"])
+        self.assertIn("1 file (3 B) is offloaded, so only on Drive", " ".join(out.split()))
+        self.assertIn("ezproton restore", out)
+        self.uninstall("--yes")
+        self.assertTrue((self.home / "School/Old/b.offloaded").exists())
+        self.assertEqual(self.drive_read("/my-files/School/Old/b"), "BBB")
+
+    def test_it_warns_about_files_that_arent_on_drive_yet(self):
+        self.assertNotIn("to be synced", self.run_tty("uninstall", program=(str(self.installed),), answers=["n"])[1])
+        self.mkfile("School/new", "NEW")
+        self.assertIn("1 file (3 B) still has to be synced", self.uninstall("--yes"))
+        self.assertEqual(self.read("School/new"), "NEW")
+
+    def test_integrations_and_symlinks_go_too(self):
+        self.program("folio", "#!/bin/sh\n")
+        self.mkfile("CEGEP/c", "CCC")
+        self.sync("~/School : /my-files/School", "~/CEGEP : /my-files/School/CEGEP")
+        self.ok("sync")
+        link = self.home / "School/CEGEP"
+        own = self.home / "School/own"
+        own.symlink_to(self.home / "CEGEP")
+        subprocess.run([str(self.installed), "integrations", "install", "folio"], env=self.env, check=True, capture_output=True)
+        plugin = self.home / ".local/share/folio/plugins/proton-drive"
+        self.assertTrue(link.is_symlink() and plugin.exists())
+        self.uninstall("--yes")
+        self.assertFalse(link.is_symlink() or plugin.exists())
+        self.assertTrue(own.is_symlink())
+        self.assertEqual(self.read("CEGEP/c"), "CCC")
+
+    def test_a_service_that_stays_on(self):
+        with open(self.state / "service.lock", "w") as lock:   # systemctl is only a stand-in here
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertIn("still running", self.uninstall("--yes", code=1))
+        self.assertTrue(self.installed.exists() and self.unit.exists())
+
+    def test_it_waits_for_a_sync(self):
+        with open(self.state / "lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            uninstalling = subprocess.Popen([str(self.installed), "uninstall", "--yes"], env=self.env, stdout=subprocess.PIPE,
+                                            stderr=subprocess.STDOUT, text=True)
+            time.sleep(2)
+            self.assertIsNone(uninstalling.poll())
+            self.assertTrue(self.installed.exists())
+        out, _ = uninstalling.communicate(timeout=60)
+        self.assertEqual((uninstalling.returncode, self.installed.exists()), (0, False), out)
+
+    def test_other_ways_to_install(self):
+        self.assertIn("./install.sh --uninstall", self.ok("uninstall", "--yes").stdout)
+        (self.home / ".local/share/ezproton/installed-in").unlink()
+        self.assertIn("as a package", self.uninstall("--yes"))
+        self.assertTrue(self.installed.exists())
+
+    def test_with_the_installer(self):
+        self.assertIn("only for --uninstall", self.install("--user", "--purge", code=1))
+        self.assertIn("needs confirmation", self.install("--user", "--uninstall", code=1))
+        # Also a version that can't do it itself, and without a clone.
+        self.installed.write_text("#!/bin/sh\nexit 1\n")
+        self.install("--user", "--uninstall", "--purge", "--yes", piped=True)
+        self.assertEqual((os.listdir(self.bin), self.unit.exists(), self.config.exists()), ([], False, False))
 
 
 # --------------------------------------------------------------------------------------------
