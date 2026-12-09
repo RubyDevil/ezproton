@@ -1574,7 +1574,7 @@ echo "$*" >>"$HOME/systemctl-calls"
 echo "git $*" >>"$HOME/built"
 case "$1" in
     init) mkdir -p "$3/cli/src" ;;
-    clone) for folder; do :; done; mkdir "$folder"; cp -r "$REPO/ezproton" "$REPO/ezproton.service" "$REPO/sdk" "$folder" ;;
+    clone) for folder; do :; done; mkdir "$folder"; cp -r "$REPO/ezproton" "$REPO/ezproton.service" "$REPO/install.sh" "$REPO/integrations" "$REPO/sdk" "$folder" ;;
 esac
 """
     BUN = """#!/bin/sh
@@ -1643,6 +1643,23 @@ cp "$HOME/bun.zip" "$2" 2>/dev/null
         self.assertNotIn("login", self.install("--user"))
         self.assertFalse(self.turned_on())
         self.assertIn("--user try-restart ezproton.service", (self.home / "systemctl-calls").read_text())
+
+    def test_the_integrations_come_along_and_are_updated(self):
+        self.program("folio", "#!/bin/sh\n")
+        self.sync("~/School : /my-files/School")
+        out = self.install("--user")
+        self.assertNotIn("Folio", out)
+        self.assertNotIn("pdate", out)
+        installed = [str(self.bin / "ezproton"), "integrations"]
+        subprocess.run([*installed, "install", "folio"], env=self.env, check=True, capture_output=True)
+        plugin = self.home / ".local/share/folio/plugins/proton-drive/proton-drive"
+        self.assertTrue(plugin.exists())
+        self.assertNotIn("Folio", self.install("--user"))
+        plugin.write_text("an older one")
+        self.assertIn("Updated the Folio menu", self.install("--user"))
+        self.assertEqual(plugin.read_text(), (HERE.parent / "integrations/folio/proton-drive/proton-drive").read_text())
+        self.install("--user", "--uninstall")
+        self.assertFalse((self.home / ".local/share/ezproton").exists())
 
     def test_without_the_service(self):
         self.install("--user", "--no-service")
@@ -5420,6 +5437,81 @@ class OmarchyTests(EzTestCase):
                                      capture_output=True, text=True).stdout
                 self.assertEqual("omarchy restart shell" in out, said)
                 self.assertEqual(widget.read_text(), (HERE.parent / "integrations/omarchy/rubydevil.proton/BarWidget.qml").read_text())
+
+
+class IntegrationsTests(EzTestCase):
+    """ezproton integrations, with stand-ins for Folio and Omarchy."""
+
+    def setUp(self):
+        super().setUp()
+        # Only what's needed: the real Folio or Omarchy may be installed.
+        for name in ("bash", "cat", "chmod", "cmp", "diff", "dirname", "env", "grep", "install", "python3", "rm", "sed", "sleep"):
+            (self.tmp / "bin" / name).symlink_to(shutil.which(name))
+        self.env["PATH"] = str(self.tmp / "bin")
+        self.sync("~/School : /my-files/School")
+        self.folio = self.home / ".local/share/folio/plugins/proton-drive"
+        self.omarchy = self.home / ".config/omarchy/plugins/rubydevil.proton"
+
+    def have(self, *names):
+        for name in names:
+            program = self.tmp / "bin" / name
+            program.write_text(f'#!/bin/sh\necho "{name} $*" >>"$HOME/ran"\necho "rubydevil.proton  enabled"\n'
+                               f'[ "$1 $2" != "plugin remove" ] || rm -r "{self.omarchy}"\n')
+            program.chmod(0o755)
+
+    def states(self):
+        return {line.split()[0]: line for line in self.ok("integrations").stdout.splitlines()}
+
+    def test_whats_here(self):
+        self.assertIn("Folio isn't installed here", self.states()["folio"])
+        self.assertIn("Omarchy isn't installed here", self.states()["omarchy"])
+        result = self.run_ez("integrations", "install", "folio")
+        self.assertEqual((result.returncode, self.folio.exists()), (1, False))
+        self.assertIn("Folio isn't installed here", result.stderr)
+        self.have("folio", "omarchy", "omarchy-shell")
+        self.assertIn("not installed", self.states()["folio"])
+        self.assertIn("isn't installed", self.run_ez("integrations", "uninstall", "folio").stderr)
+        self.assertIn("Nothing to update", self.ok("integrations", "update").stdout)
+
+    def test_installing_updating_and_uninstalling(self):
+        self.have("folio", "omarchy", "omarchy-shell")
+        self.ok("integrations", "install", "folio", "omarchy")
+        self.assertTrue(self.folio.exists() and self.omarchy.exists())
+        self.assertTrue(all(line.endswith(" installed") for line in self.states().values()), self.states())
+        (self.omarchy / "BarWidget.qml").write_text("old")
+        (self.home / "ran").unlink()
+        self.assertIn("outdated", self.states()["omarchy"])
+        out = self.ok("integrations", "update").stdout
+        self.assertIn("omarchy restart shell", out)
+        self.assertNotIn("Folio", out)
+        self.assertNotIn("bar put", self.read("ran"))   # it stays where it is on the bar
+        self.assertEqual(self.ok("integrations", "update", "--quiet").stdout, "")
+        self.ok("integrations", "uninstall", "folio", "omarchy")
+        self.assertFalse(self.folio.exists() or self.omarchy.exists())
+
+    def test_the_folio_menu_follows_the_pairs(self):
+        self.have("folio")
+        self.ok("integrations", "install", "folio")
+        (self.home / "Music").mkdir()
+        self.env["EDITOR"] = "sh -c 'echo \"~/Music : /my-files/Music\" >>\"$1\"' edit"
+        (self.tmp / "bin/sh").symlink_to(shutil.which("sh"))
+        self.ok("edit", "sync")
+        manifest = json.loads((self.folio / "manifest.json").read_text())
+        self.assertEqual(manifest["actions"][0]["under"], [f"{self.home}/School/", f"{self.home}/Music/"])
+        # Without any folder there's nothing to change it to.
+        self.sync()
+        self.assertTrue(self.states()["folio"].endswith(" installed"))
+
+    def test_without_any_folder(self):
+        self.have("folio")
+        self.sync()
+        result = self.run_ez("integrations", "install", "folio")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("No folders to sync yet", result.stderr)
+
+    def test_what_it_doesnt_know(self):
+        for words in (["remove"], ["install"], ["uninstall"], ["install", "nautilus"], ["list"]):
+            self.assertEqual(self.run_ez("integrations", *words).returncode, 1, words)
 
 
 class FolioTests(RuleTestCase):

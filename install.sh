@@ -31,10 +31,12 @@ done
 if $user; then
     bin_dir=${XDG_BIN_HOME:-$HOME/.local/bin}
     unit_dir=${XDG_DATA_HOME:-$HOME/.local/share}/systemd/user
+    share_dir=${XDG_DATA_HOME:-$HOME/.local/share}/ezproton
     sudo=()
 else
     bin_dir=/usr/local/bin
     unit_dir=/usr/local/lib/systemd/user
+    share_dir=/usr/local/share/ezproton
     sudo=()
     if ((EUID != 0)); then
         command -v sudo >/dev/null || { echo "sudo is needed to install into $bin_dir (or use --user)." >&2; exit 1; }
@@ -53,6 +55,7 @@ if $uninstall; then
                 echo "Couldn't sign out; you can still do that in your Proton account's list of sessions." >&2
         fi
         "${sudo[@]}" rm -f -- "$bin_dir/ezproton" "$bin_dir/ezproton-drive" "$unit_dir/ezproton.service"
+        "${sudo[@]}" rm -rf -- "$share_dir"
         say "Removed ezproton and ezproton-drive from $bin_dir."
     else
         say "ezproton isn't installed in $bin_dir."
@@ -99,6 +102,11 @@ if $new_drive; then
     put "$temporary/ezproton-drive" ezproton-drive
 fi
 put "$here/ezproton" ezproton
+# What "ezproton integrations" needs. With a strict umask, only root could read it without chmod.
+"${sudo[@]}" rm -rf -- "$share_dir"
+"${sudo[@]}" mkdir -p -- "$share_dir"
+"${sudo[@]}" cp -r -- "$here/integrations" "$share_dir/"
+"${sudo[@]}" chmod -R u=rwX,go=rX -- "$share_dir"
 say "Installed $("$bin_dir/ezproton" --version) in $bin_dir."
 
 # --- The service ------------------------------------------------------------------------
@@ -128,6 +136,10 @@ if $service; then
 fi
 # An update leaves the service on or off, as it was.
 systemctl --user try-restart ezproton.service 2>/dev/null || true
+
+if ((EUID != 0)) || $user; then
+    "$bin_dir/ezproton" integrations update --quiet || true
+fi
 
 case ":$PATH:" in
     *":$bin_dir:"*) ;;
