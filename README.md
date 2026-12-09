@@ -82,6 +82,7 @@ The first sync only merges both sides: nothing is deleted.
 | `ezproton pause`, `ezproton resume` | Make the service wait, until resumed or `--for` a time |
 | `ezproton check [PAIR...]` | Check the login and the configuration. Exits with 1 if there's a problem |
 | `ezproton edit [FILE]` | Edit the `sync`, `rules`, `exclude` or `settings` file |
+| `ezproton integrations [install\|uninstall NAME]` | Add ezproton to [other programs](#integrations). `update` replaces outdated ones, and with `--quiet` says nothing if there are none |
 
 A *pair* is a local folder and its Drive folder, or a file and its copy on Drive. `ezproton COMMAND --help` says more about each command.
 
@@ -119,12 +120,14 @@ programs expect them:
 Optional, and installed separately. Both only use the `ezproton` command.
 
 ```sh
-integrations/install.sh folio       # an ezproton menu in the Folio file manager
-integrations/install.sh omarchy     # the sync status on the Omarchy bar
-integrations/install.sh --uninstall folio
+ezproton integrations                      # which ones are installed
+ezproton integrations install folio        # an ezproton menu in the Folio file manager
+ezproton integrations install omarchy      # the sync status on the Omarchy bar
+ezproton integrations uninstall folio
 ```
 
-Run the first one again after changing your pairs.
+They're updated together with ezproton, and the Folio menu also when you change your pairs with
+`ezproton edit`. If you change them some other way, run `ezproton integrations update`.
 
 ## Documentation
 

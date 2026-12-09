@@ -5420,6 +5420,8 @@ def cmd_edit(names, options):
                 change_place(source, target, before.rules)
         if not config.problems:
             update_links(load_config())
+            if name == "sync" and {p.local for p in config.pairs} != {p.local for p in before.pairs}:
+                update_folio()
             if {p.key for p in config.pairs} - {p.key for p in before.pairs} and service_is_running() \
                     and paused_until(load_memory()) is None:
                 print("The service starts syncing now. To look first: ezproton pause, then ezproton preview.")
@@ -5427,6 +5429,83 @@ def cmd_edit(names, options):
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
+
+
+# integrations --------------------------------------------------------------------------------
+#
+# They only use the ezproton command, and all that's specific to one is in integrations/. This runs that.
+
+INTEGRATIONS = {"folio": ("Folio", "a menu in the Folio file manager"),
+                "omarchy": ("Omarchy", "the sync status on the Omarchy bar")}
+
+
+def installed_files(name):
+    """One of the files that are installed along with ezproton, or None. In a clone, they're next to it."""
+    here = os.path.dirname(os.path.realpath(__file__))
+    places = here, os.path.join(os.path.dirname(here), "share", "ezproton"), os.path.join(DATA_HOME, "ezproton")
+    return next((path for path in (os.path.join(place, name) for place in places) if os.path.exists(path)), None)
+
+
+def run_integrations(action, names, quiet=False):
+    """Run integrations/install.sh. Returns what it said, if quiet."""
+    script = installed_files("integrations/install.sh")
+    if script is None:
+        raise EzError("the files of the integrations are missing. Install ezproton again.")
+    folders = [pair.local for pair in load_config().pairs if not pair.file]
+    result = subprocess.run([script, *([f"--{action}"] if action != "install" else []), *names], text=True,
+                            env=dict(os.environ, EZPROTON_FOLDERS=json.dumps(folders)), stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE if quiet else None, stderr=subprocess.PIPE if quiet else None)
+    if result.returncode != 0:
+        reason = (result.stderr or "").strip()
+        raise EzError(f"couldn't {action} {' and '.join(INTEGRATIONS[name][0] for name in names)}" + (f": {reason}" if reason else "."))
+    return result.stdout
+
+
+def integration_states():
+    """{name: "unavailable" (that program isn't here), "absent", "current" or "outdated"}"""
+    return dict(zip(INTEGRATIONS, run_integrations("check", INTEGRATIONS, quiet=True).split()))
+
+
+def cmd_integrations(words, options):
+    action, *names = words or ["list"]
+    if action not in ("list", "install", "uninstall", "update") or (action == "list" and words) \
+            or (action in ("install", "uninstall") and not names):
+        raise UsageError("use: ezproton integrations [install NAME|uninstall NAME|update]")
+    for name in names:
+        if name not in INTEGRATIONS:
+            raise UsageError(f"there's no integration \"{name}\" (there's {' and '.join(INTEGRATIONS)})")
+    sys.stdout.flush()
+    states = integration_states()
+    if action == "list":
+        words = {"unavailable": f"{DIM}%s isn't installed here{RESET}", "absent": "not installed",
+                 "current": f"{GREEN}installed{RESET}", "outdated": f"{YELLOW}outdated: run \"ezproton integrations update\"{RESET}"}
+        for name, (title_, what) in INTEGRATIONS.items():
+            said = words[states[name]]
+            print(f"{name:<8} {what:<36} {said % title_ if '%s' in said else said}")
+        return OK
+    if action == "install":
+        for name in names:
+            if states[name] == "unavailable":
+                raise EzError(f"{INTEGRATIONS[name][0]} isn't installed here.")
+    elif action == "uninstall":
+        for name in names:
+            if states[name] in ("unavailable", "absent"):
+                raise EzError(f"the integration with {INTEGRATIONS[name][0]} isn't installed.")
+    else:
+        names = [name for name in names or INTEGRATIONS if states[name] == "outdated"]
+        if not names:
+            if "--quiet" not in options:
+                print("Nothing to update.")
+            return OK
+    run_integrations(action, names)
+    return OK
+
+
+def update_folio():
+    """Its menu only shows in the folders that are synced."""
+    with contextlib.suppress(EzError, OSError):
+        if run_integrations("check", ["folio"], quiet=True).strip() == "outdated":
+            run_integrations("update", ["folio"], quiet=True)
 
 
 # --------------------------------------------------------------------------------------------
@@ -5505,6 +5584,11 @@ COMMANDS = {
         "  rules       How files and folders inside them are synced (see ezproton mode)\n"
         "  exclude     Names to skip\n"
         "  settings    Everything else"),
+    "integrations": Command(
+        cmd_integrations, "[install NAME|uninstall NAME|update]", "Add ezproton to other programs",
+        "\n".join(f"  {name:<11} {what[0].upper()}{what[1:]}" for name, (_, what) in INTEGRATIONS.items())
+        + "\nWithout arguments, it shows which ones are installed.",
+        {"--quiet": "Say nothing if there's nothing to update"}),
 }
 
 
@@ -5513,7 +5597,7 @@ def show_help(name=None):
         print("Sync folders with Proton Drive. Unofficial: not made by or affiliated with Proton.\n\n"
               "Usage: ezproton COMMAND [ARGUMENTS] [OPTIONS]\n\nCommands:")
         for other, command in COMMANDS.items():
-            print(f"  {other:<10} {command.summary}")
+            print(f"  {other:<13} {command.summary}")
         print("\n\"ezproton COMMAND --help\" explains a command. \"ezproton --version\" shows the version.\n"
               "Documentation: https://github.com/RubyDevil/ezproton")
         return OK

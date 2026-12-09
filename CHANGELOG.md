@@ -3,6 +3,12 @@
 The format follows [Keep a Changelog](https://keepachangelog.com), and versions follow
 [Semantic Versioning](https://semver.org).
 
+## [Unreleased]
+
+### Added
+- `ezproton integrations` shows, installs, updates and uninstalls the Folio menu and the Omarchy widget,
+  without a clone. They're also updated together with ezproton, and the Folio menu when the pairs change.
+
 ## [1.0.2] - 2026-12-08
 
 ### Fixed
