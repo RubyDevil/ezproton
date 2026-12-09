@@ -5856,6 +5856,51 @@ class FolioTests(RuleTestCase):
 
 
 # --------------------------------------------------------------------------------------------
+# The weekly look at Proton's SDK
+# --------------------------------------------------------------------------------------------
+
+
+class WatchSdkTests(unittest.TestCase):
+    CHANGELOG = "# Changelog\n\n## js/v0.10.0 (2026-12-01)\n\n### Features\n- Ask @someone\n\n\n## js/v0.9.0 (2026-11-19)\n\n* No changes\n"
+    README = "# SDK\n\n## Current Status\n\nNew encryption: **early 2027**.\n\n## Usage\n\nOther things.\n"
+
+    def setUp(self):
+        self.watch = {"__name__": "watch", "__file__": str(HERE.parent / ".github/watch-sdk.py")}
+        exec((HERE.parent / ".github/watch-sdk.py").read_text(), self.watch)
+
+    def issue(self, body, *comments):
+        return {"body": body, "comments": [{"author": {"login": who}, "body": text} for who, text in comments]}
+
+    def test_each_thing_is_told_once(self):
+        news, last_seen = self.watch["news"], self.watch["last_seen"]
+        first = news(self.CHANGELOG, self.README, "0.9.0", None)
+        self.assertIn("New versions of the SDK: 0.10.0. ezproton uses 0.9.0.", first)
+        self.assertIn("early 2027", first)
+        self.assertIn("Nothing in there seems to be about the new encryption", first)
+        seen = last_seen(self.issue(first))
+        self.assertIsNone(news(self.CHANGELOG, self.README, "0.9.0", seen))
+        self.assertIsNone(news(self.CHANGELOG, self.README.replace("Other", "More"), "0.9.0", seen))
+        # Another date.
+        text = news(self.CHANGELOG, self.README.replace("early", "late"), "0.9.0", seen)
+        self.assertIn("Proton changed what it says", text)
+        self.assertNotIn("New versions", text)
+        # A new version, and a comment by someone else that looks like one of these.
+        text = news("## js/v1.0.0 (2027-01-01)\n- Support the new cryptographic model\n" + self.CHANGELOG, self.README, "0.9.0", seen)
+        self.assertIn("New versions of the SDK: 1.0.0.", text)
+        self.assertIn("**These lines may be about the new encryption:**\n\n```text\n- Support the new", text)
+        fake = ("someone", "<!-- seen: 99.0.0 0123 -->")
+        self.assertEqual(last_seen(self.issue(first, ("github-actions", text), fake))[0], "1.0.0")
+
+    def test_a_changed_layout_is_an_error(self):
+        for changelog, readme in (("", self.README), (self.CHANGELOG, "# SDK")):
+            with self.assertRaises(SystemExit):
+                self.watch["news"](changelog, readme, "0.9.0", None)
+
+    def test_quotes_cant_be_ended(self):
+        self.assertTrue(self.watch["quote"]("a\n````\n@someone").endswith("\n`````"))
+
+
+# --------------------------------------------------------------------------------------------
 # Documentation
 # --------------------------------------------------------------------------------------------
 
