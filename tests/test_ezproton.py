@@ -23,6 +23,7 @@ import select
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -109,13 +110,13 @@ class EzTestCase(unittest.TestCase):
         self.assertEqual(result.returncode, 0, f"ezproton {' '.join(args)} failed:\n{result.stdout}\n{result.stderr}")
         return result
 
-    def run_tty(self, *args, answers=(), env=None, timeout=60):
+    def run_tty(self, *args, answers=(), env=None, timeout=60, program=(sys.executable, str(EZPROTON))):
         """Run ezproton in a pseudo-terminal, sending each answer when output goes quiet."""
         full_env = dict(self.env, **(env or {}))
         pid, fd = pty.fork()
         if pid == 0:
             os.chdir(self.home)
-            os.execve(sys.executable, [sys.executable, str(EZPROTON), *args], full_env)
+            os.execve(program[0], [*program, *args], full_env)
         output = b""
         pending = list(answers)
         deadline = time.time() + timeout
@@ -1563,7 +1564,7 @@ class ProgramTests(EzTestCase):
         self.assertEqual(self.drive_trash_names(), ["here", "here"])
 
 
-class InstallTests(EzTestCase):
+class InstallTestCase(EzTestCase):
     """install.sh and sdk/build.sh, with stand-ins for systemctl and everything that downloads or builds."""
 
     SYSTEMCTL = """#!/bin/sh
@@ -1630,6 +1631,8 @@ cp "$HOME/bun.zip" "$2" 2>/dev/null
     def turned_on(self):
         return "--user enable --now ezproton.service" in (self.home / "systemctl-calls").read_text()
 
+
+class InstallTests(InstallTestCase):
     def test_the_service_is_installed_and_turned_on(self):
         out = self.install("--user")
         self.assertIn("The service is on", out)
@@ -1735,6 +1738,22 @@ cp "$HOME/bun.zip" "$2" 2>/dev/null
         (self.bin / "ezproton-drive").unlink()
         self.assertIn("can't be built for riscv64", self.install("--user", code=1))
 
+    def test_it_asks_once_about_new_versions(self):
+        for answer, setting in (("", "on"), ("n", "off")):
+            with self.subTest(answer=answer):
+                script = {"program": (str(HERE.parent / "install.sh"),), "answers": [answer]}
+                code, out = self.run_tty("--user", **script)
+                self.assertEqual(code, 0, out)
+                self.assertIn("encryption", out)
+                self.assertIn("Tell you about new versions? [Y/n]", out)
+                settings = self.config / "settings"
+                self.assertTrue(settings.read_text().endswith(f"\nupdate-check = {setting}\n"))
+                self.assertNotIn("Tell you", self.run_tty("--user", **script)[1])
+                settings.unlink()
+        # Without anyone to ask, the default stays.
+        self.install("--user")
+        self.assertFalse(settings.exists())
+
     def test_options(self):
         self.assertIn("unknown option: --usr", self.install("--usr", code=1))
         self.assertIn("--no-service", self.install("--help"))
@@ -1742,6 +1761,170 @@ cp "$HOME/bun.zip" "$2" 2>/dev/null
             result = subprocess.run([str(HERE.parent / "sdk/build.sh"), *args], env=self.env, capture_output=True, text=True)
             self.assertEqual(result.returncode, 1)
             self.assertIn("sdk/build.sh FILE", result.stderr)
+
+
+class UpdateTests(InstallTestCase):
+    """ezproton update, with releases in a folder instead of on GitHub."""
+
+    def setUp(self):
+        super().setUp()
+        self.installed = self.bin / "ezproton"
+        self.version = load_ezproton().VERSION
+        self.releases = self.tmp / "releases"
+        self.releases.mkdir()
+        self.env["EZPROTON_RELEASES"] = (self.releases / "list.json").as_uri()
+        self.publish()
+        self.install("--user")
+
+    def publish(self, *versions, **more):
+        """Make these the releases, next to the one that's installed."""
+        listed = []
+        for version in (self.version, *versions):
+            name = f"ezproton-{version}"
+            archive = self.releases / f"{name}.tar.gz"
+            with tarfile.open(archive, "w:gz") as files:
+                for part in ("install.sh", "ezproton.service", "integrations", "sdk"):
+                    files.add(HERE.parent / part, f"{name}/{part}", filter=lambda f: None if "node_modules" in f.name else f)
+                program = self.tmp / "program"
+                program.write_text(EZPROTON.read_text().replace(f'VERSION = "{self.version}"', f'VERSION = "{version}"'))
+                program.chmod(0o755)
+                files.add(program, f"{name}/ezproton")
+            checksum = self.releases / f"{name}.tar.gz.sha256"
+            checksum.write_text(f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n")
+            listed.append({"tag_name": f"v{version}", "draft": False, "prerelease": False, "html_url": "https://example.org",
+                           "body": f"### Added\n- News of {version}, see [the docs](https://example.org).\x1b[2J",
+                           "assets": [{"name": f.name, "browser_download_url": f.as_uri()} for f in (archive, checksum)], **more})
+        (self.releases / "list.json").write_text(json.dumps(listed))
+
+    def update(self, *args, code=0):
+        result = subprocess.run([str(self.installed), "update", *args], env=self.env, cwd=self.home, input="",
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+        return result.stdout + result.stderr
+
+    def installed_version(self):
+        return subprocess.run([str(self.installed), "--version"], env=self.env, capture_output=True, text=True).stdout.split()[1]
+
+    def test_updating(self):
+        self.assertIn("is the latest version", self.update())
+        self.publish("99.0.0", "100.0.0")
+        out = self.update("--check")
+        self.assertLess(out.index("News of 100.0.0, see the docs."), out.index("News of 99.0.0"))
+        self.assertNotIn("\x1b", out)
+        self.assertIn("needs confirmation", self.update(code=1))
+        code, out = self.run_tty("update", program=(str(self.installed),), answers=["n"])
+        self.assertIn("Nothing was changed", out)
+        self.assertEqual(self.installed_version(), self.version)
+        (self.home / "systemctl-calls").write_text("")
+        code, out = self.run_tty("update", program=(str(self.installed),), answers=[""])
+        self.assertEqual((code, self.installed_version()), (0, "100.0.0"), out)
+        self.assertNotIn("Tell you about", out)
+        self.assertIn("try-restart", self.read("systemctl-calls"))
+        self.assertFalse(self.turned_on())   # it stays on or off
+        self.assertIn("is the latest version", self.update())
+
+    def test_without_the_service(self):
+        self.unit.unlink()
+        self.publish("99.0.0")
+        self.update("--yes")
+        self.assertEqual((self.installed_version(), self.unit.exists()), ("99.0.0", False))
+
+    def test_drafts_and_test_versions_dont_count(self):
+        self.publish("99.0.0", prerelease=True)
+        self.assertIn("is the latest version", self.update())
+        self.publish("99.0.0-rc1", "0.9.0")
+        self.assertIn("is the latest version", self.update())
+
+    def test_what_goes_wrong_changes_nothing(self):
+        before = self.installed.read_bytes()
+        self.publish("99.0.0")
+        checksum = self.releases / "ezproton-99.0.0.tar.gz.sha256"
+        right = checksum.read_text()
+        for wrong in ("0" * 64, ""):
+            checksum.write_text(wrong)
+            self.assertIn("doesn't match its checksum", self.update("--yes", code=1))
+        checksum.write_text(right)
+        (self.home / "fail-install").touch()
+        self.assertIn("the update failed", self.update("--yes", code=1))
+        self.publish("99.0.0", assets=[])
+        self.assertIn("can't be downloaded this way", self.update("--yes", code=1))
+        for answer in ("<html>", "{}", '{"message": "rate limit"}', "[1]"):
+            (self.releases / "list.json").write_text(answer)
+            self.assertIn("doesn't understand", self.update("--yes", code=1))
+        (self.releases / "list.json").unlink()
+        self.assertIn("can't be reached", self.update("--yes", code=1))
+        self.assertEqual(self.installed.read_bytes(), before)
+
+    def test_it_waits_for_a_sync(self):
+        self.publish("99.0.0")
+        self.state.mkdir(parents=True, exist_ok=True)
+        with open(self.state / "lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            updating = subprocess.Popen([str(self.installed), "update", "--yes"], env=self.env, stdout=subprocess.PIPE,
+                                        stderr=subprocess.STDOUT, text=True)
+            time.sleep(2)
+            self.assertIsNone(updating.poll())
+            self.assertEqual(self.installed_version(), self.version)
+        out, _ = updating.communicate(timeout=60)
+        self.assertEqual((updating.returncode, self.installed_version()), (0, "99.0.0"), out)
+
+    def test_other_ways_to_install(self):
+        self.publish("99.0.0")
+        self.assertIn("git pull", self.ok("update", "--yes").stdout)
+        (self.home / ".local/share/ezproton/installed-in").unlink()
+        self.assertIn("as a package", self.update("--yes"))
+        self.assertEqual(self.installed_version(), self.version)
+
+    def test_notify_is_a_setting(self):
+        self.settings("delete-limit = 7\nupdate-check = on\n")
+        self.update("notify", "off")
+        self.assertEqual((self.config / "settings").read_text(), "delete-limit = 7\nupdate-check = off\n")
+        self.update("notify", "on")
+        self.assertEqual((self.config / "settings").read_text(), "delete-limit = 7\nupdate-check = on\n")
+        self.update("notify", code=1)
+        self.settings("update-check = maybe\n")
+        self.assertIn("update-check must be on or off", self.run_ez("check").stdout + self.run_ez("check").stderr)
+
+    def serve(self, until=lambda: False, seconds=3, **env):
+        """Run the installed service until something is true, or for some seconds."""
+        service = subprocess.Popen([str(self.installed), "service"], env=dict(self.env, **env), stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL)
+        end = time.time() + seconds
+        while time.time() < end and not until():
+            time.sleep(0.1)
+        time.sleep(0.3)
+        service.terminate()
+        self.assertEqual(service.wait(30), 0)
+
+    def test_the_service_tells_once_about_each_version(self):
+        self.program("notify-send", '#!/bin/sh\necho "$*" >>"$HOME/told"\n')
+        self.sync()
+        self.publish("99.0.0")
+        self.settings("update-check = off\n")
+        self.serve()
+        self.assertFalse((self.state / "update.json").exists())
+        self.settings("")
+        self.serve(lambda: self.read("told"), 20)
+        self.assertEqual(self.read("told").count("ezproton 99.0.0 is available"), 1)
+        self.assertIn("ezproton 99.0.0 is available", self.ok("status").stdout)
+        self.assertEqual(self.installed_version(), self.version)   # it only tells
+        # Not asked again on the same day, and not told again on the next.
+        self.publish("99.0.0", "100.0.0")
+        self.serve()
+        self.assertNotIn("100.0.0", self.read("told"))
+        self.publish("99.0.0")
+        self.serve(EZPROTON_CLOCK="90000")
+        self.assertEqual(self.read("told").count("\n"), 1)
+        self.publish("99.0.0", "100.0.0")
+        self.serve(lambda: "100.0.0" in self.read("told"), 20, EZPROTON_CLOCK="180000")
+        self.assertIn("100.0.0", self.read("told"))
+
+    def test_a_clone_doesnt_ask_github(self):
+        self.sync()
+        self.publish("99.0.0")
+        self.installed = EZPROTON
+        self.serve()
+        self.assertFalse((self.state / "update.json").exists())
 
 
 # --------------------------------------------------------------------------------------------

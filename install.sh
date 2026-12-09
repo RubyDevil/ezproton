@@ -106,8 +106,34 @@ put "$here/ezproton" ezproton
 "${sudo[@]}" rm -rf -- "$share_dir"
 "${sudo[@]}" mkdir -p -- "$share_dir"
 "${sudo[@]}" cp -r -- "$here/integrations" "$share_dir/"
+printf '%s\n' "$bin_dir" | "${sudo[@]}" tee -- "$share_dir/installed-in" >/dev/null   # for "ezproton update"
 "${sudo[@]}" chmod -R u=rwX,go=rX -- "$share_dir"
 say "Installed $("$bin_dir/ezproton" --version) in $bin_dir."
+
+# --- News about updates -----------------------------------------------------------------
+
+# Asked once, and before the service starts. Without a terminal to ask in, it's on.
+ask_about_updates() {
+    local answer
+    if grep -qsE '^[[:space:]]*update-check[[:space:]]*=' "${XDG_CONFIG_HOME:-$HOME/.config}/ezproton/settings" ||
+        [[ ! -t 1 ]] || ! { : </dev/tty; } 2>/dev/null; then
+        return
+    fi
+    say ""
+    say "Proton plans to change Drive's encryption around the end of 2026 or early 2027. Versions of"
+    say "ezproton from before that will stop working, so it's recommended to let it tell you about new"
+    say "ones. The service then asks GitHub once a day. It never installs anything by itself."
+    read -r -p "Tell you about new versions? [Y/n] " answer </dev/tty || answer=""
+    case "$answer" in
+        [nN]*) "$bin_dir/ezproton" update notify off ;;
+        *) "$bin_dir/ezproton" update notify on ;;
+    esac
+    say ""
+}
+
+if $service && [[ -z "${EZPROTON_UPDATING:-}" ]] && { ((EUID != 0)) || $user; }; then
+    ask_about_updates
+fi
 
 # --- The service ------------------------------------------------------------------------
 

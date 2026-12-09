@@ -6,6 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com), and versions 
 ## [Unreleased]
 
 ### Added
+- `ezproton update` shows what's new and installs the latest release. It checks the download against the
+  checksum published with the release.
+- The service asks GitHub once a day for a newer version, and notifies you. It's on by default because Proton
+  plans to change Drive's encryption around the end of 2026 or early 2027, and older versions stop working
+  then. The installer asks about it, and `ezproton update notify off` or the `update-check` setting turns it
+  off.
 - `ezproton integrations` shows, installs, updates and uninstalls the Folio menu and the Omarchy widget,
   without a clone. They're also updated together with ezproton, and the Folio menu when the pairs change.
 
