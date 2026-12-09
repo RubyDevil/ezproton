@@ -46,4 +46,5 @@ programs that use the SDK:
 
 Proton says the SDK isn't ready for production use by others yet, and plans to change Drive's encryption
 around the end of 2026 or early 2027. From then on, ezproton can't reach Drive until it's updated to an SDK
-that supports it. Your files stay where they are, here and on Drive.
+that supports it. Your files stay where they are, here and on Drive. That's why ezproton
+[tells you about new versions](../README.md#updates) by default.

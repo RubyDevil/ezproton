@@ -49,8 +49,18 @@ This also installs:
 - **[`ezproton-drive`](docs/ezproton-drive.md),** which gives ezproton access to Drive. It's compiled on your
   computer, with Proton's SDK, and takes up 90 MB.
 
-To update, run `git pull` and the installer again. `./install.sh --uninstall --user` signs out and removes
-ezproton, and leaves your settings and files alone.
+`./install.sh --uninstall --user` signs out and removes ezproton, and leaves your settings and files alone.
+
+### Updates
+
+`ezproton update` shows what's new, asks, and installs the latest release.
+
+The service also asks GitHub once a day whether there's a newer version, and notifies you. It never installs
+anything by itself. **This is on by default because of a breaking change at Proton:** around the end of 2026
+or early 2027, Proton plans to [change Drive's encryption](docs/ezproton-drive.md#protons-rules), and versions
+of ezproton from before that will stop working. GitHub sees your IP address when it's asked, and nothing about
+you or your files. The installer asks whether you want this, and `ezproton update notify off` turns it off
+later.
 
 ## Get started
 
@@ -82,6 +92,7 @@ The first sync only merges both sides: nothing is deleted.
 | `ezproton pause`, `ezproton resume` | Make the service wait, until resumed or `--for` a time |
 | `ezproton check [PAIR...]` | Check the login and the configuration. Exits with 1 if there's a problem |
 | `ezproton edit [FILE]` | Edit the `sync`, `rules`, `exclude` or `settings` file |
+| `ezproton update` | Update ezproton. `--check` only shows what's new, `--yes` doesn't ask first. `notify on` or `notify off` sets whether the service [tells you](#updates) about new versions |
 | `ezproton integrations [install\|uninstall NAME]` | Add ezproton to [other programs](#integrations). `update` replaces outdated ones, and with `--quiet` says nothing if there are none |
 
 A *pair* is a local folder and its Drive folder, or a file and its copy on Drive. `ezproton COMMAND --help` says more about each command.

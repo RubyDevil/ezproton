@@ -78,6 +78,7 @@ aren't opened either, so excluding big tool folders makes syncs much faster.
 | `offload-after` | `3d` | How long offloaded files stay on this computer first |
 | `drive-check` | `6h` | How soon [the service](how-it-works.md#the-service) looks through everything again after something was skipped, at least `1h` |
 | `autolink` | `on` | Whether a pair [inside another on Drive](#folders-inside-each-other-on-drive) is shown there with a symlink |
+| `update-check` | `on` | Whether the service asks GitHub once a day for a newer ezproton, and notifies you. It's on because older versions [stop working](ezproton-drive.md#protons-rules) when Proton changes Drive's encryption. `ezproton update notify off` turns it off |
 
 Write them as `delete-limit = 100`. Times are a number and a unit: `30m`, `24h`, `7d`, `2w`.
 

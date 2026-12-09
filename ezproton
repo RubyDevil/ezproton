@@ -61,6 +61,7 @@ CALL_TIMEOUT = float(os.environ.get("EZPROTON_CALL_TIMEOUT") or 300)
 # How long ezproton-drive gets to stop something, before it's stopped itself.
 CANCEL_TIMEOUT = float(os.environ.get("EZPROTON_CANCEL_TIMEOUT") or 10)
 HOSTNAME = os.uname().nodename
+RELEASES = os.environ.get("EZPROTON_RELEASES") or "https://api.github.com/repos/RubyDevil/ezproton/releases?per_page=30"
 
 # How a file or folder inside a sync pair can be synced (the rules file).
 MODES = ("two-way", "upload", "download", "offload", "ignore")
@@ -579,6 +580,8 @@ TEMPLATES = {
 # offload-after = 3d    # how long offloaded files stay on this computer first
 # drive-check   = 6h    # how soon the service looks through everything again after something was skipped
 # autolink      = on    # show a folder that's inside another on Drive there too, with a symlink
+# update-check  = on    # ask GitHub once a day for a newer ezproton, and tell you. Older ones stop
+#                         working when Proton changes Drive's encryption
 """,
 }
 
@@ -733,6 +736,7 @@ class Config:
     offload_after: int = 3 * 86400
     drive_check: int = 6 * 3600
     autolink: bool = True
+    update_check: bool = True
     rules: list = field(default_factory=list)
     pairs: list = field(default_factory=list)
     excludes: list = field(default_factory=list)
@@ -809,10 +813,10 @@ def load_config(overrides=None):
                 config.offload_after = seconds
             else:
                 config.drive_check = max(3600, seconds)   # Proton asks not to look through Drive often
-        elif key == "autolink":
-            config.autolink = value == "on"
+        elif key in ("autolink", "update-check"):
+            setattr(config, key.replace("-", "_"), value == "on")
             if value not in ("on", "off"):
-                problems.append(f"{where}: autolink must be on or off, got \"{value}\"")
+                problems.append(f"{where}: {key} must be on or off, got \"{value}\"")
         else:
             problems.append(f"{where}: unknown setting \"{key}\"")
 
@@ -4522,7 +4526,8 @@ def status_row(pair, rel, rule, totals):
 def cmd_status(paths, options):
     config = config_or_die()
     memory = load_memory()
-    out = {"service": service_status(memory), "free": None, "paths": [], "warnings": not_synced(config)}
+    out = {"service": service_status(memory), "free": None, "paths": [], "warnings": not_synced(config),
+           "update": known_update(config)}
     if paths:
         for pair, rel, path in find_targets(config, paths):
             rule = PairRules(pair, config.rules).find(rel)[1]
@@ -4567,6 +4572,8 @@ def cmd_status(paths, options):
         print(NO_PAIRS)
     for message in out["warnings"]:
         warn(message)
+    if out["update"]:
+        print(f"\n{YELLOW}{update_message(out['update'])}{RESET}")
     return OK
 
 
@@ -4723,6 +4730,12 @@ class Reports(threading.Thread):
                 drive.helper.process.kill()   # the next one notices if you signed in meanwhile
 
 
+def notify(message):
+    if shutil.which("notify-send"):
+        subprocess.run(["notify-send", "--app-name=ezproton", "ezproton", message], check=False,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 class Service:
     """Syncs by itself. It only decides what to sync and when; each sync is an ezproton of its own,
     so whatever happens to one, the service goes on, and memory is given back.
@@ -4733,6 +4746,7 @@ class Service:
     LONGEST = 60                                             # but no longer than this
     ASK_EVERY = float(os.environ.get("EZPROTON_ASK_EVERY") or 30)   # what changed on Drive
     LOOK_ANYWAY = 24 * 3600                                  # even if Drive reports all changes
+    UPDATE_CHECK = 24 * 3600                                 # for a newer ezproton
 
     def __init__(self):
         self.changed = {}        # pair -> {folder inside it: whether Drive reported it}
@@ -4755,6 +4769,8 @@ class Service:
         self.warning = ""        # stays until a sync clears it, also during a pause
         self.last_ok = read_json(service_path("service.json"), {}).get("last_ok", {})
         self.watcher = None
+        self.can_update = how_installed() in ("user", "system")
+        self.update_at = 0       # when to look for a newer ezproton, if that's still due then
         self.load()
         place = read_json(service_path("place.json"), {})
         if place.get("config") == self.about():
@@ -4909,6 +4925,15 @@ class Service:
         self.asked = True
         self.save_place()
 
+    def look_for_update(self):
+        """Once a day, and an hour after it didn't work. Never installs anything."""
+        now = clock()
+        if now < self.update_at or not self.can_update or not self.config.update_check:
+            return
+        self.update_at = now + 3600
+        if not 0 <= now - read_json(update_path(), {}).get("checked", 0) < self.UPDATE_CHECK:
+            threading.Thread(target=tell_about_update, daemon=True).start()
+
     def busy(self):
         return self.child is not None or lock_is_held()
 
@@ -5025,9 +5050,8 @@ class Service:
             self.warning = message
         self.state, self.message, self.since = state, message, time.time()
         self.write()
-        if tell and shutil.which("notify-send"):
-            subprocess.run(["notify-send", "--app-name=ezproton", "ezproton", message], check=False,
-                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if tell:
+            notify(message)
 
     def write(self):
         self.pending = bool(self.changed)
@@ -5040,6 +5064,7 @@ class Service:
         while True:
             self.notice()
             self.follow_drive()
+            self.look_for_update()
             if self.pending != bool(self.changed):
                 self.write()
             if self.child is not None:
@@ -5431,6 +5456,171 @@ def cmd_edit(names, options):
             os.unlink(tmp)
 
 
+# update --------------------------------------------------------------------------------------
+
+
+def how_installed():
+    """"user" or "system" (by install.sh), "clone", or "package" (by something else)."""
+    here = os.path.dirname(os.path.realpath(__file__))
+    if os.path.exists(os.path.join(here, "install.sh")):
+        return "clone"
+    marker = installed_files("installed-in")   # install.sh leaves it, and a package doesn't
+    if marker:
+        with open(marker) as handle:
+            if os.path.realpath(handle.read().strip()) == here:
+                return "system" if here == "/usr/local/bin" else "user"
+    return "package"
+
+
+def version_key(text):
+    """(1, 2, 3) for v1.2.3. None for anything else, such as a test version."""
+    match = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", text)
+    return tuple(map(int, match.groups())) if match else None
+
+
+def fetch_url(url, most=50 * 1024 ** 2):
+    """Download something small. It says nothing about this computer, not even the version."""
+    import http.client
+    import urllib.request
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "ezproton"}), timeout=30) as answer:
+            data = answer.read(most + 1)
+    except (OSError, http.client.HTTPException) as error:
+        raise EzError(f"GitHub can't be reached: {getattr(error, 'reason', None) or error}")
+    if len(data) > most:
+        raise EzError(f"{url} is much bigger than expected")
+    return data
+
+
+def newer_releases():
+    """The releases after this version, newest first."""
+    try:
+        answer = json.loads(fetch_url(RELEASES))
+        if not isinstance(answer, list):
+            raise ValueError
+        found = [(version_key(release["tag_name"]), release) for release in answer
+                 if not release["draft"] and not release["prerelease"]]
+    except (ValueError, KeyError, TypeError):
+        raise EzError("GitHub gave an answer that ezproton doesn't understand")
+    newer = [pair for pair in found if pair[0] and pair[0] > version_key(VERSION)]
+    newer.sort(key=lambda pair: pair[0], reverse=True)
+    releases = [dict(release, version=".".join(map(str, key))) for key, release in newer]
+    known = read_json(update_path(), {})
+    known.update(checked=clock(), latest=releases[0]["version"] if releases else VERSION)
+    atomic_write(update_path(), json.dumps(known), lasting=False)
+    return releases
+
+
+def update_path():
+    """What's known about newer versions: when it was checked, the latest, and which one you were told about."""
+    return os.path.join(STATE_DIR, "update.json")
+
+
+def known_update(config):
+    latest = read_json(update_path(), {}).get("latest", VERSION)
+    return latest if config.update_check and version_key(latest) > version_key(VERSION) else None
+
+
+def update_message(version):
+    return f"ezproton {version} is available. To update: ezproton update"
+
+
+def tell_about_update():
+    """For the service. Tells about each version once."""
+    with contextlib.suppress(EzError, OSError):
+        releases = newer_releases()
+        known = read_json(update_path(), {})
+        if releases and known.get("told") != known["latest"]:
+            atomic_write(update_path(), json.dumps(dict(known, told=known["latest"])), lasting=False)
+            notify(update_message(known["latest"]))
+
+
+def write_setting(name, value):
+    path = os.path.join(CONFIG_DIR, "settings")
+    try:
+        with open(path) as handle:
+            lines = handle.read().splitlines()
+    except FileNotFoundError:
+        lines = TEMPLATES["settings"].splitlines()
+    lines = [line for line in lines if line.partition("=")[0].strip() != name]
+    atomic_write(path, "\n".join([*lines, f"{name} = {value}"]) + "\n")
+
+
+def download_release(release, folder):
+    """Download a release and check it. Returns the folder with its files."""
+    import tarfile
+    name = f"ezproton-{release['version']}"
+    assets = {asset["name"]: asset["browser_download_url"] for asset in release["assets"]}
+    if f"{name}.tar.gz" not in assets or f"{name}.tar.gz.sha256" not in assets:
+        raise EzError(f"ezproton {release['version']} can't be downloaded this way. See {release['html_url']}")
+    print(f"Downloading ezproton {release['version']}...")
+    data = fetch_url(assets[f"{name}.tar.gz"])
+    wanted = fetch_url(assets[f"{name}.tar.gz.sha256"], 1000).decode("ascii", "replace").split()
+    if wanted[:1] != [hashlib.sha256(data).hexdigest()]:
+        raise EzError("the download doesn't match its checksum, so nothing was installed. Try again later.")
+    archive = os.path.join(folder, "release.tar.gz")
+    with open(archive, "wb") as handle:
+        handle.write(data)
+    try:
+        with tarfile.open(archive) as files:
+            files.extractall(folder, **({"filter": "data"} if hasattr(tarfile, "data_filter") else {}))
+    except (tarfile.TarError, OSError, EOFError) as error:
+        raise EzError(f"the download can't be unpacked: {error}")
+    return os.path.join(folder, name)
+
+
+def cmd_update(words, options):
+    if words in (["notify", "on"], ["notify", "off"]):
+        write_setting("update-check", words[1])
+        print("The service asks GitHub once a day for a newer version, and tells you." if words[1] == "on" else
+              "You won't be told about newer versions. To look yourself: ezproton update --check")
+        return OK
+    if words:
+        raise UsageError("use: ezproton update [notify on|off]")
+    releases = newer_releases()
+    if not releases:
+        print(f"ezproton {VERSION} is the latest version.")
+        return OK
+    latest = releases[0]["version"]
+    print(f"ezproton {latest} is available. This is {VERSION}.")
+    for release in releases:
+        notes = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", release.get("body") or "")
+        notes = "".join(c for c in notes if c.isprintable() or c == "\n").replace("### ", "").strip()
+        print(f"\n{BOLD}{release['version']}{RESET}\n{notes}")
+    print()
+    how = how_installed()
+    if how == "clone":
+        print("This ezproton is in a clone. To update: git pull, then ./install.sh")
+    elif how == "package":
+        print("ezproton was installed as a package. Update it the same way.")
+    elif "--check" in options:
+        print("To update: ezproton update")
+    if how in ("clone", "package") or "--check" in options:
+        return OK
+    if "--yes" not in options:
+        if not sys.stdin.isatty():
+            raise EzError("update needs confirmation: run it in a terminal, or add --yes.")
+        if ask(f"Update to {latest}? [Y/n] ", ["y", "n"]) == "n":
+            print("Nothing was changed.")
+            return OK
+    here = os.path.dirname(os.path.realpath(__file__))
+    units = "/usr/local/lib/systemd/user" if how == "system" else os.path.join(DATA_HOME, "systemd", "user")
+    command = ["--user"] if how == "user" else []
+    if not os.path.exists(os.path.join(units, "ezproton.service")):
+        command.append("--no-service")
+    with tempfile.TemporaryDirectory(prefix="ezproton-update-") as folder:
+        source = download_release(releases[0], folder)
+        # No sync may be running while the programs are replaced and the service is restarted.
+        with Lock(wait=True):
+            sys.stdout.flush()
+            code = subprocess.call([os.path.join(source, "install.sh"), *command],
+                                   env=dict(os.environ, EZPROTON_UPDATING="1",
+                                            **({"XDG_BIN_HOME": here} if how == "user" else {})))
+    if code != 0:
+        raise EzError("the update failed. To see which version is installed now: ezproton --version")
+    return OK
+
+
 # integrations --------------------------------------------------------------------------------
 #
 # They only use the ezproton command, and all that's specific to one is in integrations/. This runs that.
@@ -5584,6 +5774,13 @@ COMMANDS = {
         "  rules       How files and folders inside them are synced (see ezproton mode)\n"
         "  exclude     Names to skip\n"
         "  settings    Everything else"),
+    "update": Command(
+        cmd_update, "[notify on|off]", "Update ezproton",
+        "Shows what's new and asks first.\n"
+        "  notify on     The service asks GitHub once a day for a newer version, and tells you\n"
+        "  notify off    It doesn't",
+        {"--check": "Only show whether there's a newer version",
+         "--yes": "Don't ask"}),
     "integrations": Command(
         cmd_integrations, "[install NAME|uninstall NAME|update]", "Add ezproton to other programs",
         "\n".join(f"  {name:<11} {what[0].upper()}{what[1:]}" for name, (_, what) in INTEGRATIONS.items())
