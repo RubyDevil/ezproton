@@ -1,0 +1,30 @@
+name: Watch Proton's SDK
+
+# Every week, because both can happen without a change here: Proton publishes an SDK with Drive's new
+# encryption, or something that ezproton-drive is built from is no longer there. If a run fails, GitHub
+# sends an email.
+on:
+  schedule:
+    - cron: "23 7 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  news:
+    name: New versions and plans
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v7
+      - run: python3 .github/watch-sdk.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  build:
+    name: It can still be installed
+    uses: ./.github/workflows/ci.yml

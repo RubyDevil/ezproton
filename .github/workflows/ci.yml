@@ -46,4 +46,4 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: shellcheck install.sh sdk/build.sh integrations/install.sh
-      - run: pipx run ruff check --select E9,F ezproton integrations/folio/proton-drive/proton-drive tests
+      - run: pipx run ruff check --select E9,F ezproton .github/watch-sdk.py integrations/folio/proton-drive/proton-drive tests
