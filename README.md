@@ -49,7 +49,8 @@ This also installs:
 - **[`ezproton-drive`](docs/ezproton-drive.md),** which gives ezproton access to Drive. It's compiled on your
   computer, with Proton's SDK, and takes up 90 MB.
 
-`./install.sh --uninstall --user` signs out and removes ezproton, and leaves your settings and files alone.
+`ezproton uninstall` signs out and removes ezproton. Your files stay where they are, and so do your settings,
+unless you add `--purge`. Files you offloaded are only on Drive, so it warns you about those first.
 
 ### Updates
 
@@ -93,6 +94,7 @@ The first sync only merges both sides: nothing is deleted.
 | `ezproton check [PAIR...]` | Check the login and the configuration. Exits with 1 if there's a problem |
 | `ezproton edit [FILE]` | Edit the `sync`, `rules`, `exclude` or `settings` file |
 | `ezproton update` | Update ezproton. `--check` only shows what's new, `--yes` doesn't ask first. `notify on` or `notify off` sets whether the service [tells you](#updates) about new versions |
+| `ezproton uninstall` | Remove ezproton, but not your files. `--purge` also removes the settings and records, `--yes` doesn't ask first |
 | `ezproton integrations [install\|uninstall NAME]` | Add ezproton to [other programs](#integrations). `update` replaces outdated ones, and with `--quiet` says nothing if there are none |
 
 A *pair* is a local folder and its Drive folder, or a file and its copy on Drive. `ezproton COMMAND --help` says more about each command.

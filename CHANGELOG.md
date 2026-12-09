@@ -12,8 +12,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com), and versions 
   plans to change Drive's encryption around the end of 2026 or early 2027, and older versions stop working
   then. The installer asks about it, and `ezproton update notify off` or the `update-check` setting turns it
   off.
+- `ezproton uninstall` says what it removes, warns about offloaded files, and asks. It also removes the
+  integrations and the symlinks ezproton made, and with `--purge` the settings and records.
 - `ezproton integrations` shows, installs, updates and uninstalls the Folio menu and the Omarchy widget,
   without a clone. They're also updated together with ezproton, and the Folio menu when the pairs change.
+
+### Changed
+- `install.sh --uninstall` does the same as `ezproton uninstall`, so it asks first. In a script, add `--yes`.
 
 ## [1.0.2] - 2026-12-08
 

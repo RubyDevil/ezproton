@@ -4,7 +4,7 @@
 #   ./install.sh                 install for everyone into /usr/local/bin (uses sudo)
 #   ./install.sh --user          install just for you into ~/.local/bin
 #   ./install.sh --no-service    don't install the background service
-#   ./install.sh --uninstall [--user]
+#   ./install.sh --uninstall [--user] [--purge] [--yes]     the same as "ezproton uninstall"
 #
 # Without a clone:  curl -fsSL https://raw.githubusercontent.com/RubyDevil/ezproton/main/install.sh | bash -s -- --user
 #
@@ -14,15 +14,16 @@ set -euo pipefail
 
 usage() {
     sed -n '2,10p' "${BASH_SOURCE[0]:-/dev/null}" 2>/dev/null | sed 's/^# \{0,1\}//' ||
-        echo "Usage: install.sh [--user] [--no-service] [--uninstall]"
+        echo "Usage: install.sh [--user] [--no-service] [--uninstall [--purge] [--yes]]"
 }
 
-user=false service=true uninstall=false
+user=false service=true uninstall=false uninstall_options=()
 for arg in "$@"; do
     case "$arg" in
         --user) user=true ;;
         --no-service) service=false ;;
         --uninstall) uninstall=true ;;
+        --purge | --yes) uninstall_options+=("$arg") ;;
         -h | --help) usage; exit 0 ;;
         *) echo "install.sh: unknown option: $arg" >&2; usage >&2; exit 1 ;;
     esac
@@ -46,22 +47,9 @@ fi
 
 say() { printf '%s\n' "$*"; }
 
-if $uninstall; then
-    if [[ -e "$bin_dir/ezproton" ]]; then
-        systemctl --user disable --now ezproton.service 2>/dev/null || true
-        if [[ -e "$bin_dir/ezproton-drive" ]]; then
-            # Nothing else could sign out or clear its cache afterwards.
-            "$bin_dir/ezproton-drive" logout ||
-                echo "Couldn't sign out; you can still do that in your Proton account's list of sessions." >&2
-        fi
-        "${sudo[@]}" rm -f -- "$bin_dir/ezproton" "$bin_dir/ezproton-drive" "$unit_dir/ezproton.service"
-        "${sudo[@]}" rm -rf -- "$share_dir"
-        say "Removed ezproton and ezproton-drive from $bin_dir."
-    else
-        say "ezproton isn't installed in $bin_dir."
-    fi
-    say "Your files, and your settings and records in ~/.config/ezproton and ~/.local/state/ezproton, are still there."
-    exit 0
+if ! $uninstall && ((${#uninstall_options[@]})); then
+    echo "install.sh: ${uninstall_options[0]} is only for --uninstall" >&2
+    exit 1
 fi
 
 temporary=$(mktemp -d)
@@ -82,6 +70,17 @@ if [[ -z "$here" || ! -f "$here/ezproton" ]]; then
     say "Downloading ezproton..."
     here=$temporary/source
     git clone -q --depth 1 --branch "${EZPROTON_REF:-main}" https://github.com/RubyDevil/ezproton "$here"
+fi
+
+if $uninstall; then
+    # This ezproton does it, because an installed one from before 1.1.0 can't.
+    uninstall() { EZPROTON_BIN=$bin_dir "$here/ezproton" uninstall "${uninstall_options[@]}"; }
+    if [[ ! -t 0 && -t 1 ]] && { : </dev/tty; } 2>/dev/null; then
+        uninstall </dev/tty   # the script itself comes from stdin
+    else
+        uninstall
+    fi
+    exit
 fi
 
 first=true

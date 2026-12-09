@@ -5459,9 +5459,21 @@ def cmd_edit(names, options):
 # update --------------------------------------------------------------------------------------
 
 
+def installed_in():
+    """The folder of the installed programs. install.sh --uninstall runs the ezproton next to it for another one."""
+    return os.environ.get("EZPROTON_BIN") or os.path.dirname(os.path.realpath(__file__))
+
+
+def unit_file(how):
+    folder = "/usr/local/lib/systemd/user" if how == "system" else os.path.join(DATA_HOME, "systemd", "user")
+    return os.path.join(folder, "ezproton.service")
+
+
 def how_installed():
     """"user" or "system" (by install.sh), "clone", or "package" (by something else)."""
-    here = os.path.dirname(os.path.realpath(__file__))
+    here = installed_in()
+    if os.environ.get("EZPROTON_BIN"):
+        return "system" if here == "/usr/local/bin" else "user"
     if os.path.exists(os.path.join(here, "install.sh")):
         return "clone"
     marker = installed_files("installed-in")   # install.sh leaves it, and a package doesn't
@@ -5603,10 +5615,8 @@ def cmd_update(words, options):
         if ask(f"Update to {latest}? [Y/n] ", ["y", "n"]) == "n":
             print("Nothing was changed.")
             return OK
-    here = os.path.dirname(os.path.realpath(__file__))
-    units = "/usr/local/lib/systemd/user" if how == "system" else os.path.join(DATA_HOME, "systemd", "user")
     command = ["--user"] if how == "user" else []
-    if not os.path.exists(os.path.join(units, "ezproton.service")):
+    if not os.path.exists(unit_file(how)):
         command.append("--no-service")
     with tempfile.TemporaryDirectory(prefix="ezproton-update-") as folder:
         source = download_release(releases[0], folder)
@@ -5615,9 +5625,110 @@ def cmd_update(words, options):
             sys.stdout.flush()
             code = subprocess.call([os.path.join(source, "install.sh"), *command],
                                    env=dict(os.environ, EZPROTON_UPDATING="1",
-                                            **({"XDG_BIN_HOME": here} if how == "user" else {})))
+                                            **({"XDG_BIN_HOME": installed_in()} if how == "user" else {})))
     if code != 0:
         raise EzError("the update failed. To see which version is installed now: ezproton --version")
+    return OK
+
+
+# uninstall -----------------------------------------------------------------------------------
+
+
+def stop_service():
+    """Turn the service off. It stops a sync it's doing, which saves what's finished."""
+    with contextlib.suppress(FileNotFoundError):
+        subprocess.run(["systemctl", "--user", "disable", "--now", "ezproton.service"], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if service_is_running():
+        raise EzError("the service is still running. Stop it, then try again. Nothing was removed.")
+
+
+def remove_integrations():
+    try:
+        names = [name for name, state in integration_states().items() if state in ("current", "outdated")]
+    except EzError as error:
+        warn(str(error))
+        return
+    for name in names:
+        try:
+            run_integrations("uninstall", [name])
+        except EzError as error:
+            warn(str(error))
+
+
+def cmd_uninstall(words, options):
+    if words:
+        raise UsageError("uninstall takes no arguments")
+    how, folder, purge = how_installed(), installed_in(), "--purge" in options
+    if how == "clone":
+        print("This ezproton is in a clone. To uninstall the installed one: ./install.sh --uninstall, with --user if it's\n"
+              "only for you.")
+        return OK
+    if how == "package":
+        print("ezproton was installed as a package. Turn off the service with \"ezproton service off\", sign out with\n"
+              "\"ezproton-drive logout\", then uninstall it the way you installed it.")
+        return OK
+    programs = [os.path.join(folder, name) for name in ("ezproton", "ezproton-drive")]
+    if not os.path.exists(programs[0]):
+        print(f"ezproton isn't installed in {show(folder)}.")
+        return OK
+
+    config, memory = load_config(), load_memory()
+    records = f"{show(CONFIG_DIR)} and {show(STATE_DIR)}"
+    print(f"This signs out, and removes ezproton from {show(folder)}{' for everyone' if how == 'system' else ''}, with its "
+          "service, integrations and symlinks.")
+    print(f"It also removes your settings and records, in {records}." if purge else
+          f"Your settings and records stay, in {records}.")
+    print("Your files stay where they are, here and on Drive.")
+    found = add_totals(totals for pair in config.pairs for totals in look_at(pair, pair.top, config, memory).values())
+    if found["offloaded_files"]:
+        warn(f"{plural(found['offloaded_files'], 'file')} ({human(found['offloaded_bytes'])}) "
+             f"{'is' if found['offloaded_files'] == 1 else 'are'} offloaded, so only on Drive. Without ezproton, you can only "
+             "get them from Proton's website or apps. To have them here, stop now and use \"ezproton restore\" first.")
+    if config.problems:
+        warn("The config has problems, so there may be offloaded files that ezproton doesn't see now.")
+    if found["waiting_files"]:
+        warn(f"{plural(found['waiting_files'], 'file')} ({human(found['waiting_bytes'])}) still "
+             f"{'has' if found['waiting_files'] == 1 else 'have'} to be synced, so Drive doesn't have "
+             f"{'it' if found['waiting_files'] == 1 else 'them'} as {'it is' if found['waiting_files'] == 1 else 'they are'} here.")
+    elif service_is_running() and unfinished(memory):
+        why = unfinished(memory)
+        warn(f"{why[0].upper()}{why[1:]}. What isn't synced yet stays as it is.")
+    if "--yes" not in options:
+        if not sys.stdin.isatty():
+            raise EzError("uninstall needs confirmation: run it in a terminal, or add --yes.")
+        if ask("Uninstall ezproton? [y/N] ", ["n", "y"]) != "y":
+            print("Nothing was changed.")
+            return OK
+
+    sudo = ["sudo"] if how == "system" and os.geteuid() != 0 else []
+    if sudo:   # before anything changes
+        sys.stdout.flush()
+        if not shutil.which("sudo") or subprocess.call(["sudo", "-v"]) != 0:
+            raise EzError(f"removing it from {folder} needs sudo. Nothing was changed.")
+    stop_service()
+    with Lock(wait=True):
+        sys.stdout.flush()
+        remove_integrations()
+        update_links(replace(config, autolink=False))
+        # Nothing else could sign out or clear its cache afterwards.
+        if os.path.exists(programs[1]) and subprocess.call([programs[1], "logout"], stdin=subprocess.DEVNULL) != 0:
+            warn("Couldn't sign out. You can still do that in your Proton account's list of sessions.")
+        share = "/usr/local/share/ezproton" if how == "system" else os.path.join(DATA_HOME, "ezproton")
+        if subprocess.call([*sudo, "rm", "-rf", "--", *programs, unit_file(how), share]) != 0:
+            raise EzError("not everything could be removed: see above.")
+        with contextlib.suppress(FileNotFoundError):
+            subprocess.run(["systemctl", "--user", "daemon-reload"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL)
+    print(f"Removed ezproton and ezproton-drive from {show(folder)}.")
+    for path in (CONFIG_DIR, STATE_DIR) if purge else ():
+        try:
+            shutil.rmtree(path)
+            print(f"Removed {show(path)}.")
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            warn(f"{show(path)} couldn't be removed: {error.strerror or error}")
     return OK
 
 
@@ -5780,6 +5891,11 @@ COMMANDS = {
         "  notify on     The service asks GitHub once a day for a newer version, and tells you\n"
         "  notify off    It doesn't",
         {"--check": "Only show whether there's a newer version",
+         "--yes": "Don't ask"}),
+    "uninstall": Command(
+        cmd_uninstall, "", "Remove ezproton from this computer",
+        "Says what it removes and asks first. Your files stay where they are, here and on Drive.",
+        {"--purge": "Also remove the settings and records",
          "--yes": "Don't ask"}),
     "integrations": Command(
         cmd_integrations, "[install NAME|uninstall NAME|update]", "Add ezproton to other programs",
