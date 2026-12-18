@@ -3,7 +3,7 @@
 The format follows [Keep a Changelog](https://keepachangelog.com), and versions follow
 [Semantic Versioning](https://semver.org).
 
-## [Unreleased]
+## [1.1.1] - 2026-12-18
 
 ### Fixed
 - A folder could be deleted here and on Drive by mistake ([#45](https://github.com/RubyDevil/ezproton/issues/45)):
@@ -103,6 +103,7 @@ ezproton stops with a message if the settings file still has `backup-root` or `s
 - Offloading: files on Drive only, with placeholders here.
 - The background service, `status`, and the optional Folio and Omarchy integrations.
 
+[1.1.1]: https://github.com/RubyDevil/ezproton/releases/tag/v1.1.1
 [1.1.0]: https://github.com/RubyDevil/ezproton/releases/tag/v1.1.0
 [1.0.2]: https://github.com/RubyDevil/ezproton/releases/tag/v1.0.2
 [1.0.1]: https://github.com/RubyDevil/ezproton/releases/tag/v1.0.1
