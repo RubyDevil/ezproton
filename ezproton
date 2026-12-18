@@ -1619,7 +1619,7 @@ def memory_path():
 
 def load_memory():
     memory = read_json(memory_path(), {})
-    for key in ("rules", "wishes", "seen", "roots", "links"):
+    for key in ("rules", "wishes", "seen", "roots", "links", "unlinked"):
         memory.setdefault(key, {})
     memory.setdefault("todo", [])
     return memory
@@ -1765,6 +1765,7 @@ class Action:
     rel: str           # moves: where the item ends up
     new: bool = True   # upload/download: a new item (not a new version / not replacing)
     count: int = 1     # files affected (for deletion counting)
+    size: int = 0      # trash: bytes in it
     remote: Remote = None
     local: Local = None
     # Moves only:
@@ -1798,9 +1799,23 @@ class Plan:
     listed: list = field(default_factory=list)    # offloaded folders looked through on Drive
     modes: dict = field(default_factory=dict)     # the pair's rules, as {rel: mode}
 
+    recorded: int = 0   # files on record after the last run
+
     @property
     def deletions(self):
         return sum(a.count for a in self.actions if a.op in ("trash_remote", "trash_local"))
+
+    def emptied(self):
+        """[(side, files, bytes)] for each side this plan would leave without files: it trashes as many
+        as the pair had at the last run, and brings none there. Side is "on Drive" or "here"."""
+        out = []
+        for trash, bring, side in (("trash_remote", ("upload", "upload_dir"), "on Drive"),
+                                   ("trash_local", ("download", "download_dir"), "here")):
+            trashed = [a for a in self.actions if a.op == trash]
+            files = sum(a.count for a in trashed)
+            if self.recorded and files >= self.recorded and not any(a.op in bring for a in self.actions):
+                out.append((side, files, sum(a.size for a in trashed)))
+        return out
 
 
 LABELS = {
@@ -1848,6 +1863,10 @@ def untouchable(rels):
 def count_under(rel, items):
     files = sum(1 for r, v in items.items() if is_under(r, rel) and (v.get("type") if isinstance(v, dict) else v.type) == "file")
     return max(files, 1)
+
+
+def size_under(rel, items):
+    return sum(v.size for r, v in items.items() if is_under(r, rel) and v.type == "file")
 
 
 # Moves --------------------------------------------------------------------------------------
@@ -2175,17 +2194,33 @@ def not_synced(config):
             for place, pair in in_the_way(config) if os.path.lexists(pair.local)]
 
 
+def empty_folder(path):
+    try:
+        return os.path.isdir(path) and not os.path.islink(path) and not os.listdir(path)
+    except OSError:
+        return False
+
+
 def leads_to(link, target):
     return os.path.islink(link) and os.readlink(link) == target
 
 
 def update_links(config):
     """Show pairs that are inside another on Drive there too, with a symlink. Syncs skip symlinks, so
-    these are only for you. Links that ezproton didn't make are left alone."""
+    these are only for you. Links that ezproton didn't make are left alone.
+
+    A link is made once, and never where something else was: it would look like that thing, and what's
+    deleted in it is deleted in the pair's folder. So a place is given up for good (`unlinked`) when
+    the link made there is deleted while the folder around it stays, or when ezproton sees something
+    else there. With autolink off, ezproton forgets both."""
     wanted = {place: pair.local for place, pair in inner_places(config).items()} if config.autolink else {}
 
     def change(memory):
         made, links = memory["links"], {}
+        unlinked = {place: target for place, target in memory["unlinked"].items() if place in wanted}
+        for place, target in made.items():
+            if place in wanted and not os.path.lexists(place) and os.path.isdir(os.path.dirname(place)):
+                unlinked[place] = target   # deleted by you
         for place, target in made.items():
             if wanted.get(place) != target and leads_to(place, target):
                 try:
@@ -2194,15 +2229,19 @@ def update_links(config):
                     links[place] = target   # a read-only folder: next time
         for place, target in wanted.items():
             ours = target in made.values()   # it may have moved along with the folder it's in
-            if not os.path.lexists(place) and os.path.isdir(os.path.dirname(place)) and os.path.lexists(target):
+            if os.path.lexists(place) and not (ours and leads_to(place, target)):
+                unlinked[place] = target   # something else is there
+            elif not os.path.lexists(place) and place not in unlinked and os.path.isdir(os.path.dirname(place)) \
+                    and os.path.lexists(target):
                 with contextlib.suppress(OSError):
                     os.symlink(target, place)
                     ours = True
             if ours and leads_to(place, target):
                 links[place] = target
-        memory["links"] = links
+        memory["links"], memory["unlinked"] = links, unlinked
 
-    if wanted or load_memory()["links"]:
+    memory = load_memory()
+    if wanted or memory["links"] or memory["unlinked"]:
         change_memory(change)
 
 
@@ -2409,6 +2448,17 @@ def plan_sync(entry, config, drive, kind="full", rels=(), look_everywhere=False,
                                       for place, pair in in_the_way(config) if pair.local == entry.local))
     if entry.secret:
         raise PairProblem(secret_pair(entry))
+    if load_state(entry) is None:
+        # Its first sync would download a second copy of what's still in its old place. Deleting
+        # one of the two copies later then looks like it can't go wrong.
+        for place, pair in in_the_way(config):
+            if pair.local == entry.local and not empty_folder(place):
+                how = (f"mv {shlex.quote(place)} {shlex.quote(entry.local)}" if not os.path.lexists(entry.local) else
+                       f"rmdir {shlex.quote(entry.local)} && mv {shlex.quote(place)} {shlex.quote(entry.local)}"
+                       if empty_folder(entry.local) else f"move what you want to keep from there to {show(entry.local)}, "
+                       f"and delete {show(place)}")
+                raise PairProblem(f"{show(entry.local)} wasn't synced, because what's on Drive for it is still in its "
+                                  f"old place, {show(place)}, and a sync would make a second copy. Move it first: {how}")
     memory = load_memory()
     rules = PairRules(entry, config.rules)
     scan = scan_local(entry, config, rules=rules)
@@ -2495,6 +2545,7 @@ def plan_sync(entry, config, drive, kind="full", rels=(), look_everywhere=False,
     for rel in unopened:
         mark_dirty(f"{rel}/")
     whole = state = state or {}
+    plan.recorded = sum(1 for rec in whole.values() if rec.get("type") == "file")
     plan.outside = {rel: rec for rel, rec in state.items() if not scope.covers(rel)}
     state = {rel: rec for rel, rec in state.items() if rel not in plan.outside}
     scan.entries = local = {rel: item for rel, item in scan.entries.items() if scope.covers(rel)}
@@ -2772,10 +2823,12 @@ def plan_sync(entry, config, drive, kind="full", rels=(), look_everywhere=False,
     # What a run may delete: nothing when it was given paths, and on the laptop only what's certain.
     for rel in resolve(trash_remote, "remote"):
         if kind != "only":
-            actions.append(Action("trash_remote", rel, count=count_under(rel, remote), remote=remote.get(rel)))
+            actions.append(Action("trash_remote", rel, count=count_under(rel, remote), size=size_under(rel, remote),
+                                  remote=remote.get(rel)))
     for rel in resolve(trash_local, "local"):
         if all_known(rel):
-            actions.append(Action("trash_local", rel, count=count_under(rel, local), local=local.get(rel)))
+            actions.append(Action("trash_local", rel, count=count_under(rel, local), size=size_under(rel, local),
+                                  local=local.get(rel)))
 
     # Whatever goes to Drive needs its folder there, even when that folder's own mode wouldn't send it.
     sending = {a.rel for a in actions if a.op in ("upload", "mkdir_remote") or (a.op == "conflict" and not a.stays)}
@@ -3834,6 +3887,8 @@ def plan_lines(plan):
             size = action.local.size
         elif action.op == "download" and action.remote is not None:
             size = action.remote.size
+        elif action.op in ("trash_remote", "trash_local"):
+            size = action.size
         files = action.count if action.op in ("trash_remote", "trash_local") else 1
         lines.append((kind, show(rel_join(base, action.rel)) if action.rel else show(base), size, files))
     return sorted(lines, key=lambda line: (KIND_ORDER.index(line[0]) if line[0] in KIND_ORDER else 99, line[1]))
@@ -3958,6 +4013,7 @@ def sync(paths, options, run_log):
         drive = Drive(run_log)
         plans, left_out = make_plans(config, select_parts(config, paths), drive, True, "--full" in options)
         total = sum(p.deletions for p in plans)
+        emptied = [plan for plan in plans if plan.emptied()] if total > config.delete_limit else []
         if total > config.delete_limit and "--yes" not in options:
             texts, cut = [], False
             for plan in plans:
@@ -3970,7 +4026,15 @@ def sync(paths, options, run_log):
                 print(f"Every path: {show(listing)}")
             print(f"\n{RED}This sync would delete {plural(total, 'item')}, more than the limit of "
                   f"{config.delete_limit}. Nothing was changed.{RESET}")
-            print("Check the list above (or run \"ezproton preview\"), then repeat with --yes to go ahead.")
+            for line in emptying(emptied):
+                print(f"{RED}{line}{RESET}")
+            if emptied:
+                print("Check the list above (or run \"ezproton preview\"). If it's what you want, repeat with --yes "
+                      "in a terminal, and type the folder's name when asked.")
+            else:
+                print("Check the list above (or run \"ezproton preview\"), then repeat with --yes to go ahead.")
+            return LIMIT
+        if emptied and not confirm_emptying(emptied):
             return LIMIT
         PROGRESS.stage = "running"
         worst = PARTIAL if left_out else OK
@@ -3987,6 +4051,35 @@ def sync(paths, options, run_log):
         for message in not_synced(config):
             warn(message)
         return worst
+
+
+def emptying(plans):
+    """What it means when plans would leave a pair empty on one side."""
+    return [f"This empties {show(plan.entry.local)} {side}: all {plural(files, 'file')} ({human(size)}) go to "
+            + ("Drive's trash." if side == "on Drive" else "the desktop trash.")
+            for plan in plans for side, files, size in plan.emptied()]
+
+
+def confirm_emptying(plans):
+    """Over the deletion limit, leaving a pair empty takes more than --yes: its name, typed in a terminal.
+    That's what it looks like when the files were deleted by mistake, or through a symlink."""
+    for line in emptying(plans):
+        print(f"{RED}{line}{RESET}")
+    if not sys.stdin.isatty():
+        print("--yes isn't enough for that. Nothing was changed. If it's what you want, run "
+              "\"ezproton sync --yes\" in a terminal, and type the folder's name when asked.")
+        return False
+    for plan in plans:
+        name = os.path.basename(plan.entry.local)
+        with PROGRESS.lock:
+            try:
+                answer = input(f"To empty {show(plan.entry.local)} {plan.emptied()[0][0]}, type {name}: ").strip()
+            except EOFError:
+                answer = ""
+        if answer != name:
+            print("Nothing was changed.")
+            return False
+    return True
 
 
 def run_plan(plan, run_log):
@@ -4217,6 +4310,8 @@ def preview(paths, options, log):
     if deletions > config.delete_limit:
         print(f"{YELLOW}A sync would delete {plural(deletions, 'item')}, more than the limit of "
               f"{config.delete_limit}: it will stop and ask you to repeat it with --yes.{RESET}")
+        for line in emptying([plan for plan in plans if plan.emptied()]):
+            print(f"{RED}{line} --yes isn't enough for that: you'll be asked to type the folder's name.{RESET}")
     return PARTIAL if left_out else OK
 
 
@@ -4864,8 +4959,11 @@ class Service:
             if folder != STATE_DIR and not self.config.problems:
                 path = os.path.join(folder, name)
                 pair = self.pair_of(path)
-                if path in inner_places(self.config):
+                inner = inner_places(self.config).get(path)
+                if inner:
                     update_links(self.config)
+                    if not os.path.lexists(path):
+                        self.look_through(inner.local)   # it may have waited for its old folder to go
                 if pair is None or name.endswith(SUFFIX) or self.skips(pair, path):
                     continue
                 if is_folder and mask & (0x40 | 0x200):
@@ -5355,7 +5453,7 @@ def places_to_change(before, after):
     move their folder or file."""
     moves = []
     for place, pair in in_the_way(after):
-        if not os.path.lexists(pair.local):
+        if not os.path.lexists(pair.local) or (empty_folder(pair.local) and not empty_folder(place)):
             moves.append((place, pair.local, f"{show(place)} is still in its old place."))
     for outer in before.pairs:
         for rel, pair in outer.inner.items() if outer.key in [p.key for p in after.pairs] else ():
@@ -5377,6 +5475,8 @@ def change_place(source, target, rules):
     try:
         if leads_to(target, source):
             os.unlink(target)
+        if empty_folder(target):
+            os.rmdir(target)
         if os.path.lexists(target):
             raise OSError(errno.EEXIST, "something is already there")
         os.makedirs(os.path.dirname(target), exist_ok=True)
@@ -5386,6 +5486,7 @@ def change_place(source, target, rules):
 
     def change(memory):
         move_memory(memory, source, target)
+        memory["unlinked"].pop(source, None)   # ezproton moved it, so the link is expected there
         for rule in rules:
             if is_under(rule.path, source):
                 write_rule(rule.path, rule, target + rule.path[len(source):])
@@ -5830,7 +5931,8 @@ COMMANDS = {
         cmd_sync, "[PATH...]", "Sync your folders with Drive now",
         "Without PATH, every pair is synced. A PATH inside a pair syncs only that part, and then nothing\n"
         "is deleted or moved: that takes a look at the whole pair.",
-        {"--yes": "Go ahead even if it deletes more than the deletion limit",
+        {"--yes": "Go ahead even if it deletes more than the deletion limit. If that leaves a pair "
+                  "empty, you're also asked to type its name",
          "--full": "Also look through offloaded folders on Drive",
          "--quiet": "Show only errors and the result"}, progress=True),
     "preview": Command(
