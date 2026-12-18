@@ -519,6 +519,44 @@ class UploadTests(EzTestCase):
         self.assertFalse(self.drive_exists(f"{self.root}/f0.txt"))
         self.assertTrue(self.drive_exists(f"{self.root}/new.txt"))
 
+    def test_emptying_a_pair_takes_its_name_not_only_yes(self):
+        """Issue #45: everything in ~/Pictures was deleted through a symlink, and --yes sent it all to
+        Drive's trash."""
+        self.settings("delete-limit = 2\n")
+        for n in range(4):
+            self.mkfile(f"Documents/sub/f{n}.txt", "0123456789")
+        self.ok("sync")
+        shutil.rmtree(self.home / "Documents/sub")
+        said = "This empties ~/Documents on Drive: all 4 files (40 B) go to Drive's trash."
+        self.assertIn(said, self.ok("preview").stdout)
+        result = self.run_ez("sync")
+        self.assertEqual(result.returncode, 3)
+        self.assertRegex(result.stdout, r"trash on Drive\s+1 item \(4 files\), 40 B")
+        self.assertIn(said, result.stdout)
+        result = self.run_ez("sync", "--yes")   # no terminal to type the name in
+        self.assertEqual(result.returncode, 3)
+        self.assertIn("--yes isn't enough for that", result.stdout)
+        code, out = self.run_tty("sync", "--yes", answers=["yes"])
+        self.assertEqual(code, 3, out)
+        self.assertIn("Nothing was changed.", out)
+        self.assertTrue(self.drive_exists(f"{self.root}/sub/f0.txt"))
+        self.assertEqual(self.drive_trash_names(), [])
+        code, out = self.run_tty("sync", "--yes", answers=["Documents"])
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.drive_trash_names(), ["sub"])
+
+    def test_emptying_and_adding_something_only_takes_yes(self):
+        self.settings("delete-limit = 2\n")
+        for n in range(4):
+            self.mkfile(f"Documents/f{n}.txt")
+        self.ok("sync")
+        self.ok("preview")
+        for n in range(4):
+            (self.home / f"Documents/f{n}.txt").unlink()
+        self.mkfile("Documents/new.txt")
+        self.assertNotIn("This empties", self.run_ez("sync").stdout)
+        self.ok("sync", "--yes")
+
     def test_offline_fails_before_doing_anything(self):
         self.mkfile("Documents/a.txt")
         result = self.run_ez("sync", env={"FAKE_OFFLINE": "1"})
@@ -3976,20 +4014,37 @@ class NestedPairTests(RuleTestCase):
         self.assertEqual((self.link / "a").read_text(), "Year/CEGEP/a")
         self.assertIn("two-way", self.ok("mode", "School/Year/CEGEP/sub").stdout)
         self.assertEqual(self.status("School/Year/CEGEP/sub")["paths"][0]["path"], str(self.home / "CEGEP/sub"))
-        with self.subTest("deleted: it comes back, and nothing else happens"):
-            self.link.unlink()
-            self.assertQuiet()
-            self.assertTrue(self.link.is_symlink())
-        with self.subTest("moved: a new one is made, and the other is left alone"):
-            os.rename(self.link, self.home / "School/mine")
-            self.assertQuiet()
-            self.assertTrue(self.link.is_symlink() and (self.home / "School/mine").is_symlink())
         with self.subTest("the pair's folder is gone: nothing is deleted"):
             os.rename(self.home / "CEGEP", self.home / "unplugged")
             self.assertEqual(self.run_ez("sync").returncode, 2)
             self.assertEqual(self.drive_trash_names(), [])
             os.rename(self.home / "unplugged", self.home / "CEGEP")
             self.assertQuiet()
+        with self.subTest("moved: it isn't made again, and the other is left alone"):
+            os.rename(self.link, self.home / "School/mine")
+            self.assertQuiet()
+            self.assertTrue(not self.link.is_symlink() and (self.home / "School/mine").is_symlink())
+
+    def test_a_deleted_link_isnt_made_again(self):
+        """Issue #45: a link put back right away looks like what you deleted, and isn't."""
+        self.begin()
+        self.link.unlink()
+        self.assertQuiet()
+        self.assertFalse(os.path.lexists(self.link))
+        self.mkfile("CEGEP/new", "N")
+        self.ok("sync")
+        self.assertFalse(os.path.lexists(self.link))
+        with self.subTest("made yourself, it's left alone"):
+            os.symlink(self.home / "CEGEP", self.link)
+            self.assertQuiet()
+            self.assertTrue(self.link.is_symlink())
+            self.link.unlink()
+        with self.subTest("autolink off and on again: it's made again"):
+            self.settings("autolink = off\n")
+            self.ok("sync")
+            self.settings("autolink = on\n")
+            self.ok("sync")
+            self.assertTrue(self.link.is_symlink())
 
     def test_links_follow_the_config(self):
         self.begin()
@@ -4047,6 +4102,10 @@ class NestedPairTests(RuleTestCase):
         self.drive_trash(f"{self.remote}/Year/notes")
         self.ok("sync")
         self.assertEqual(self.read("School/Year/CEGEP/stray"), "S")
+        with self.subTest("deleted: no link takes its place"):
+            shutil.rmtree(self.home / "School/Year/CEGEP")
+            self.assertQuiet()
+            self.assertFalse(os.path.lexists(self.link))
 
     # Switching over
 
@@ -4107,6 +4166,37 @@ class NestedPairTests(RuleTestCase):
         self.assertEqual(self.local_names("CEGEP/old"), ["b.offloaded", "c"])
         self.ok("mode", "CEGEP/old", "offload", "9d")
         self.assertEqual(self.rule_lines(), ["~/CEGEP/old : offload : 9d"])
+
+    def test_edit_moves_the_folder_into_an_empty_one(self):
+        self.before()
+        (self.home / "CEGEP").mkdir()
+        self.assertIn("Moved ~/School/Year/CEGEP to ~/CEGEP.", self.edit(self.BOTH, "y"))
+        self.assertTrue(self.link.is_symlink())
+        self.settled()
+        self.assertEqual(self.local_names("CEGEP/old"), ["b.offloaded", "c"])
+
+    def test_no_second_copy_while_the_old_one_is_there(self):
+        """Issue #45: ~/Pictures was empty, and its first sync downloaded a second copy of
+        ~/Personnal/Pictures. Deleting that one then made room for the link, and the rest went
+        through it."""
+        self.before()
+        (self.home / "CEGEP").mkdir()
+        self.assertIn("~/School/Year/CEGEP is still in its old place", self.edit(self.BOTH))
+        for attempt in range(2):
+            result = self.run_ez("sync")
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn("a sync would make a second copy", result.stderr)
+            self.assertIn(f"rmdir {self.home}/CEGEP && mv {self.link} {self.home}/CEGEP", result.stderr)
+            self.assertEqual(self.local_names("CEGEP"), [])
+        self.mkfile("CEGEP/mine", "M")
+        result = self.run_ez("sync")
+        self.assertIn("move what you want to keep from there to ~/CEGEP, and delete ~/School/Year/CEGEP", result.stderr)
+        # Deleted instead of moved: no link in its place, and nothing is lost.
+        shutil.rmtree(self.link)
+        self.ok("sync")
+        self.assertFalse(os.path.lexists(self.link))
+        self.assertEqual(self.drive_trash_names(), [])
+        self.assertEqual(self.local_names("CEGEP"), ["a", "mine", "old"])
 
     def test_keeping_the_folder_where_it_is(self):
         self.begin()
@@ -5567,10 +5657,28 @@ class DriveReportsTests(ServiceTestCase):
         self.nest()
         link = self.home / "School/b/sub"
         self.assertTrue(link.is_symlink())
-        link.unlink()
-        self.wait(link.is_symlink, "the link to come back")
         self.settings("autolink = off\n")
         self.wait(lambda: not link.is_symlink(), "the link to go")
+        self.settings("autolink = on\n")
+        self.wait(link.is_symlink, "the link to come back")
+        link.unlink()   # issue #45: it stays deleted
+        self.mkfile("School/b/new", "N")
+        self.wait(lambda: self.drive_exists(f"{self.remote}/b/new"), "the sync")
+        self.settle()
+        self.assertFalse(os.path.lexists(link))
+
+    def test_no_link_where_a_folder_was_deleted(self):
+        """Issue #45: the old folder was deleted, and a link to the new one appeared in its place."""
+        (self.home / "Sub").mkdir()
+        self.sync(f"~/School : {self.remote}", f"~/Sub : {self.remote}/b/sub")
+        self.start()
+        self.wait(lambda: "a sync would make a second copy" in (self.service_state()["message"] or ""), "the warning")
+        self.assertEqual(self.local_names("Sub"), [])
+        shutil.rmtree(self.home / "School/b/sub")
+        self.wait(lambda: self.read("Sub/deep") == "b/sub/deep", "the download")
+        self.settle()
+        self.assertFalse(os.path.lexists(self.home / "School/b/sub"))
+        self.assertEqual(self.drive_trash_names(), [])
 
     def test_a_folder_that_comes_later_is_watched(self):
         self.sync(f"~/School : {self.remote}", "~/Later : /my-files/Later")

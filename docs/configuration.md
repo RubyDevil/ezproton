@@ -38,7 +38,8 @@ A folder can be inside another pair's on Drive, and somewhere else here:
 ```
 
 `~/School` then leaves `CEGEP` to the second line, and shows it with a symlink, `~/School/CEGEP`. If that
-folder already exists, `ezproton edit sync` offers to move it to `~/CEGEP`. See
+folder already exists, `ezproton edit sync` offers to move it to `~/CEGEP`, and `~/CEGEP` isn't synced
+until it's there. See
 [how it works](how-it-works.md#pairs-inside-each-other). This works for single files too. On this computer,
 pairs can't be inside each other.
 

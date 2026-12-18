@@ -47,10 +47,14 @@ next sync, together with everything inside it.
 With `~/School : /my-files/School` and `~/CEGEP : /my-files/School/CEGEP`, the first pair never touches
 what belongs to the second, on either side. Deleting the folder around it here doesn't delete it on Drive.
 
-- **The symlink** `~/School/CEGEP` is only there for you: ezproton never syncs through it. It's put back
-  when you delete it, and follows the config. Symlinks you made yourself are left alone.
-  `autolink = off` removes the ones ezproton made.
+- **The symlink** `~/School/CEGEP` is only there for you: ezproton never syncs through it. It follows the
+  config, but it's made only once: deleted, it isn't put back. It's also never made where something else
+  was, because it would look like what you deleted, and what you delete in it is deleted in `~/CEGEP`.
+  Symlinks you made yourself are left alone. `autolink = off` removes the ones ezproton made; turned on
+  again, it makes them all again.
 - **A real file or folder in its place** isn't synced. `sync`, `status` and `check` say so.
+- **A new pair whose folder is still in its old place** isn't synced until it's moved, so that there's never
+  a second copy. `ezproton edit sync` offers to move it, also into an empty folder.
 - **Paths** such as `~/School/CEGEP/notes.pdf` in a command or a rule mean `~/CEGEP/notes.pdf`.
 - **Moved or renamed on Drive:** a pair's Drive folder is recognised by its ID. If it, or a folder around
   it, gets another name or place, ezproton changes the line in `sync` and goes on.
@@ -133,7 +137,8 @@ alone and reported.
 - **Nothing is deleted for good,** except local copies of offloaded files that Drive has. Everything else
   goes to Drive's trash or the desktop trash.
 - **Deletion limit:** a sync that would delete more than `delete-limit` items stops before changing
-  anything.
+  anything. If it would also leave a pair empty on one side, `--yes` isn't enough: you're asked to type
+  the folder's name, in a terminal.
 - **A single file is never deleted** because it's gone from the other side.
 - **A missing folder never counts as emptied.** If a pair's folder doesn't exist, that pair isn't synced, and
   the others are.

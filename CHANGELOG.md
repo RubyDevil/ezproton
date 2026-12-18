@@ -3,6 +3,18 @@
 The format follows [Keep a Changelog](https://keepachangelog.com), and versions follow
 [Semantic Versioning](https://semver.org).
 
+## [Unreleased]
+
+### Fixed
+- A folder could be deleted here and on Drive by mistake ([#45](https://github.com/RubyDevil/ezproton/issues/45)):
+  - A new pair inside another on Drive downloaded a second copy when its folder existed but was empty,
+    while the old one was still in its place. It now waits until the old one is moved, and
+    `ezproton edit sync` offers to move it.
+  - The symlink to such a pair was put back as soon as it was deleted, also where a real folder had just
+    been deleted, so it looked like that folder. It's now made only once, and never where something else was.
+  - Over the deletion limit, a sync that leaves a pair empty on one side now says so, with the size, and
+    `--yes` isn't enough: you're asked to type the folder's name.
+
 ## [1.1.0] - 2026-12-08
 
 ### Added

@@ -81,7 +81,7 @@ The first sync only merges both sides: nothing is deleted.
 
 | Command | |
 |---|---|
-| `ezproton sync [PATH...]` | Sync now: everything, some pairs, or only a part of one. `--yes` goes past the deletion limit, `--full` also looks through offloaded folders on Drive, `--quiet` shows only the result |
+| `ezproton sync [PATH...]` | Sync now: everything, some pairs, or only a part of one. `--yes` goes past the deletion limit (to leave a pair empty you also type its name), `--full` also looks through offloaded folders on Drive, `--quiet` shows only the result |
 | `ezproton preview [PAIR...]` | Show what a sync would do. `--list` shows every path, `--excluded` also what's skipped |
 | `ezproton last [PAIR...]` | Show how the last sync went. `--log` shows its full log |
 | `ezproton undo [PAIR...]` | Reverse the last sync. `--yes` doesn't ask first, `--quiet` shows only the result |
