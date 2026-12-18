@@ -19,6 +19,8 @@ SDK = "https://github.com/ProtonDriveApps/sdk"
 RAW = "https://raw.githubusercontent.com/ProtonDriveApps/sdk/HEAD/"
 TITLE = "Watch Proton's SDK for Drive's new encryption"
 SEEN = re.compile(r"<!-- seen: (\d+\.\d+\.\d+) (\w+) -->")
+# How gh names the workflow: --author takes the second, and JSON gives the first.
+BOT = ("app/github-actions", "github-actions[bot]")
 TELLING = re.compile(r"crypt|migrat|breaking|deprecat", re.I)
 
 
@@ -74,7 +76,7 @@ def news(changelog, readme, used, seen):
 def last_seen(issue):
     """Only what the workflow wrote itself counts: anyone can comment."""
     texts = [issue["body"], *(comment["body"] for comment in issue["comments"]
-                              if comment["author"]["login"] in ("github-actions", "github-actions[bot]"))]
+                              if comment["author"]["login"] in BOT)]
     marks = [mark for text in texts for mark in SEEN.findall(text)]
     return marks[-1] if marks else None
 
@@ -91,7 +93,7 @@ def gh(*args, **kwargs):
 def main():
     build = (Path(__file__).resolve().parent.parent / "sdk/build.sh").read_text()
     used = re.search(r"(?m)^sdk_version=(\S+)", build)[1]
-    issues = json.loads(gh("issue", "list", "--author", "app/github-actions", "--state", "all", "--limit", "100",
+    issues = json.loads(gh("issue", "list", "--author", BOT[1], "--state", "all", "--limit", "100",
                            "--json", "number,title,state,body,comments"))
     issue = max((i for i in issues if i["title"] == TITLE), key=lambda i: i["number"], default=None)
     text = news(get("client/js/CHANGELOG.md"), get("README.md"), used, last_seen(issue) if issue else None)

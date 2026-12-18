@@ -5997,7 +5997,7 @@ class WatchSdkTests(unittest.TestCase):
         self.assertIn("New versions of the SDK: 1.0.0.", text)
         self.assertIn("**These lines may be about the new encryption:**\n\n```text\n- Support the new", text)
         fake = ("someone", "<!-- seen: 99.0.0 0123 -->")
-        self.assertEqual(last_seen(self.issue(first, ("github-actions", text), fake))[0], "1.0.0")
+        self.assertEqual(last_seen(self.issue(first, ("app/github-actions", text), fake))[0], "1.0.0")
 
     def test_a_changed_layout_is_an_error(self):
         for changelog, readme in (("", self.README), (self.CHANGELOG, "# SDK")):
